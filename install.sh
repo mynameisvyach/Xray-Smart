@@ -72,7 +72,16 @@ pkg_setup() (
     command -v ucode >/dev/null 2>&1 || missing="$missing ucode"
     apk info -e ucode-mod-fs >/dev/null 2>&1 || missing="$missing ucode-mod-fs"
     apk info -e rpcd-mod-ucode >/dev/null 2>&1 || missing="$missing rpcd-mod-ucode"
-    apk info -e luci-base >/dev/null 2>&1 || missing="$missing luci-base"
+    command -v fw4 >/dev/null 2>&1 || missing="$missing firewall4"
+    new_web=no
+    if ! apk info -e luci-base >/dev/null 2>&1; then
+        if [ -x /etc/init.d/nginx ] || [ -x /etc/init.d/lighttpd ]; then
+            missing="$missing luci-base luci-mod-admin-full luci-theme-bootstrap"
+        else
+            missing="$missing luci-light"
+            if [ ! -x /etc/init.d/uhttpd ]; then new_web=yes; fi
+        fi
+    fi
     apk info -e kmod-nft-tproxy >/dev/null 2>&1 || missing="$missing kmod-nft-tproxy"
     apk info -e kmod-nft-socket >/dev/null 2>&1 || missing="$missing kmod-nft-socket"
     if ! apk info -e dnsmasq >/dev/null 2>&1 && ! apk info -e dnsmasq-full >/dev/null 2>&1; then
@@ -83,18 +92,15 @@ pkg_setup() (
         if [ -d "$stale" ] && [ ! -L "$stale" ]; then rm -rf "$stale"; fi
     done
     [ -n "$missing" ] || return 0
-    PKGDIR=$(mktemp -d /tmp/xray-smart-apks.XXXXXX)
-    trap 'rm -rf "$PKGDIR"' EXIT
-    trap 'exit 1' INT TERM HUP
     echo "Скачиваю недостающие пакеты до изменения настроек:$missing"
     if [ -f "$SYSTEM/runtime.sh" ]; then . "$SYSTEM/runtime.sh"; fi
     if ! command -v smart_apk >/dev/null; then smart_apk() { apk "$@"; }; fi
     smart_apk update || fail 'Не удалось получить индексы пакетов. Проверь DNS и интернет.'
-    smart_apk fetch -R -o "$PKGDIR" $missing || fail 'Не удалось скачать зависимости до установки.'
-    # OpenWrt package files may rely on the signed repository index rather than
-    # standalone signatures. These exact bytes were fetched by trusted apk above.
-    apk --no-network --allow-untrusted add --simulate "$PKGDIR"/*.apk || fail 'Зависимости не подходят этому роутеру.'
-    apk --no-network --allow-untrusted add "$PKGDIR"/*.apk || fail 'Установка пакетов не завершилась.'
+    smart_apk add --simulate $missing || fail 'Зависимости не подходят этому роутеру. Проверь репозитории apk.'
+    smart_apk add $missing || fail 'Установка зависимостей не завершилась.'
+    if [ "$new_web" = yes ]; then
+        /etc/init.d/uhttpd enable && /etc/init.d/uhttpd start || fail 'Не удалось запустить веб-интерфейс LuCI.'
+    fi
 )
 
 ensure_assets() {
@@ -2265,7 +2271,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261221-v27';
+var UI_VERSION='20261221-v28';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -2707,8 +2713,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261221-v27' > "$ROOT/version"
-    echo 2026122127 > "$ROOT/release-sequence"
+    printf '%s\n' '20261221-v28' > "$ROOT/version"
+    echo 2026122128 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -3169,6 +3175,7 @@ install() {
         rm -f "$ROOT/enabled"
         finish_migration
         touch "$ROOT/installed"
+        echo 'Готово. Открой LuCI → Службы → Xray Smart → VLESS-ключи. Добавь подписку или ключ и включи службу.'
         return 0
     fi
     touch "$ROOT/enabled"
@@ -3329,7 +3336,11 @@ install_or_update() (
     case "$current" in ''|*[!0-9]*) fail 'Не удалось прочитать номер версии.';; esac
     target=$(awk '/^    echo [0-9]+ > "[$]ROOT\/release-sequence"/ {print $2; exit}' "$0")
     [ -n "$target" ] || fail 'Не найден номер сборки.'
-    [ "$current" -lt "$target" ] || { echo 'Установлена эта или более новая версия.'; return 0; }
+    if [ "$current" -ge "$target" ]; then
+        if [ "$current" = "$target" ]; then pkg_setup; fi
+        echo 'Установлена эта или более новая версия. Открой LuCI → Службы → Xray Smart.'
+        return 0
+    fi
     work=$(mktemp -d /tmp/xray-smart-upgrade.XXXXXX)
     cp "$SYSTEM/installer.sh" "$work/previous.sh"
     sh "$0" snapshot 2>/dev/null || fail 'Не удалось сохранить автобэкап. Обновление остановлено.'
