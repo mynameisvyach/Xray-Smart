@@ -1,0 +1,27 @@
+"""Refresh the public update manifest after editing install.sh."""
+from pathlib import Path
+import hashlib
+import json
+import re
+import subprocess
+
+root = Path(__file__).resolve().parents[1]
+script = root / 'install.sh'
+subprocess.run(['sh', '-n', str(script)], check=True)
+data = script.read_bytes()
+if len(data) > 1048576 or b'\r' in data:
+    raise SystemExit('Installer must be <= 1 MiB and use LF')
+source = data.decode()
+version = re.search(r"var UI_VERSION='([A-Za-z0-9.-]{1,40})';", source)[1]
+if f"""'{version}' > "$ROOT/version" """.strip() not in source:
+    raise SystemExit('Manager and LuCI versions differ')
+sequence = int(re.search(r'echo (\d+) > "\$ROOT/release-sequence"', source)[1])
+target = root / 'update.json'
+old = json.loads(target.read_text()) if target.exists() else {}
+sha = hashlib.sha256(data).hexdigest()
+if not 0 < sequence <= 2147483647:
+    raise SystemExit('Invalid sequence')
+if old and sha != old['sha256'] and (sequence <= old['sequence'] or version == old['version']):
+    raise SystemExit('Bump both the sequence and version before publishing')
+target.write_text(json.dumps(dict(schema=1, version=version, sequence=sequence, sha256=sha), indent=2)+'\n')
+print(version, sequence, sha)
