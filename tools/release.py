@@ -21,7 +21,11 @@ patterns = (
     r'(?i)https?://[^\s"\x27]+(?:[?&](?:token|auth|key|secret)=|/sub(?:scription)?/)[^\s"\x27]{6,}',
     r'(?i)"(?:publicKey|privateKey|shortId|password|token)"\s*:\s*"[a-z0-9_-]{6,}"',
 )
-for path in ('install.sh', 'README.md', 'LICENSE', '.gitignore', 'tools/release.py'):
+loader = root / 'get.sh'
+subprocess.run(['sh', '-n', str(loader)], check=True)
+if hashlib.sha256(loader.read_bytes()).hexdigest() not in (root / 'README.md').read_text():
+    raise SystemExit('Refresh the get.sh checksum in README.md')
+for path in ('install.sh', 'get.sh', 'README.md', 'LICENSE', '.gitignore', 'tools/release.py'):
     content = (root / path).read_text()
     if any(re.search(expr, content) for expr in patterns):
         raise SystemExit(f'Possible embedded credential in {path}. Review before publishing.')

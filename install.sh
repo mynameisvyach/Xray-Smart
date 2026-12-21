@@ -61,6 +61,13 @@ remove_old_agent() {
 }
 fail() { echo "ОШИБКА: $*" >&2; exit 1; }
 
+progress() {
+    printf '%s\n' "$*"
+    if [ "${XRAY_LUCI_UPDATE:-0}" = 1 ]; then
+        printf 'Обновление · %s\n' "$*" > /tmp/xray-smart-job-status
+    fi
+}
+
 pkg_setup() (
     command -v apk >/dev/null 2>&1 || fail 'Для установщика нужен OpenWrt 25.12 с apk.'
     missing=''
@@ -91,12 +98,14 @@ pkg_setup() (
     for stale in /tmp/xray-smart-apks.??????; do
         if [ -d "$stale" ] && [ ! -L "$stale" ]; then rm -rf "$stale"; fi
     done
-    [ -n "$missing" ] || return 0
+    [ -n "$missing" ] || { echo 'Все необходимые пакеты установлены.'; return 0; }
     echo "Скачиваю недостающие пакеты до изменения настроек:$missing"
     if [ -f "$SYSTEM/runtime.sh" ]; then . "$SYSTEM/runtime.sh"; fi
     if ! command -v smart_apk >/dev/null; then smart_apk() { apk "$@"; }; fi
+    echo 'Обновляю индексы apk…'
     smart_apk update || fail 'Не удалось получить индексы пакетов. Проверь DNS и интернет.'
     smart_apk add --simulate $missing || fail 'Зависимости не подходят этому роутеру. Проверь репозитории apk.'
+    echo 'Устанавливаю зависимости…'
     smart_apk add $missing || fail 'Установка зависимостей не завершилась.'
     if [ "$new_web" = yes ]; then
         /etc/init.d/uhttpd enable && /etc/init.d/uhttpd start || fail 'Не удалось запустить веб-интерфейс LuCI.'
@@ -1512,8 +1521,9 @@ valid_manifest(){
       (.version|type=="string" and length>0 and length<=40 and (explode|all(.[];(.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122) or .==45 or .==46))))' "$work/update.json" >/dev/null
 }
 if [ "$mode" = install ]; then
+    echo 'Обновление · [1/6] Сверяю выпуск с ночной проверкой' > /tmp/xray-smart-job-status
     offered=$(jq -r --argjson current "$(cat "$ROOT/release-sequence")" 'select(.available==true and .sequence>$current)|.digest' "$offer" 2>/dev/null || true)
-    [ -n "$offered" ] && [ "$offered" = "$pin" ] || { echo 'Сначала проверь версию и подтверди её SHA-256.'; exit 1; }
+    [ -n "$offered" ] && [ "$offered" = "$pin" ] || { echo 'Версия не совпадает с ночной проверкой.'; exit 1; }
 fi
 got=no
 for via in $(smart_ports); do
@@ -1531,17 +1541,30 @@ if [ "$pin" != "$digest" ] || [ "$(jq -r .sequence "$offer")" != "$sequence" ] |
     exit 1
 fi
 smart_storage_ready
+echo 'Обновление · [2/6] Загружаю установщик' > /tmp/xray-smart-job-status
 got=no
+failure='Не удалось загрузить установщик. Текущая версия сохранена.'
 for via in $(smart_ports); do
-    if smart_get "$via" --connect-timeout 5 --max-time 45 --max-filesize 1048576 "$base/install.sh" -o "$work/install.sh" &&
-       [ "$(sha256sum "$work/install.sh" | cut -d ' ' -f1)" = "$digest" ] && sh -n "$work/install.sh"; then got=yes;break;fi
+    rm -f "$work/install.sh"
+    if smart_get "$via" --connect-timeout 5 --max-time 45 --max-filesize 1048576 "$base/install.sh" -o "$work/install.sh"; then
+        echo 'Обновление · [3/6] Проверяю SHA-256' > /tmp/xray-smart-job-status
+        if [ "$(sha256sum "$work/install.sh" | cut -d ' ' -f1)" != "$pin" ]; then
+            failure='SHA-256 установщика не совпадает. Установка отменена.'
+            continue
+        fi
+        sh -n "$work/install.sh" || { failure='Ошибка синтаксиса установщика. Установка отменена.'; break; }
+        got=yes
+        break
+    fi
 done
-[ "$got" = yes ] || { report true 'Не удалось загрузить и проверить установщик. Старая версия сохранена.'; exit 1; }
+[ "$got" = yes ] || { report true "$failure"; exit 1; }
+echo 'Обновление · [4/6] SHA-256 совпадает. Сохраняю настройки' > /tmp/xray-smart-job-status
 cp "$SYSTEM/installer.sh" "$work/previous.sh"
-
-if XRAY_SMART_UPDATER=1 sh "$work/install.sh" repair-components && [ "$(cat "$ROOT/version")" = "$version" ]; then
+if XRAY_LUCI_UPDATE=1 XRAY_SMART_UPDATER=1 sh "$work/install.sh" repair-components &&
+   [ "$(cat "$ROOT/version")" = "$version" ] &&
+   [ "$(sha256sum "$SYSTEM/installer.sh" | cut -d ' ' -f1)" = "$pin" ]; then
     echo "$sequence" > "$ROOT/release-sequence"
-    report false "Установлена версия $version"
+    report false "Установлена версия $version · SHA-256 совпадает"
 else
     XRAY_SMART_ROLLBACK=1 XRAY_SMART_UPDATER=1 sh "$work/previous.sh" repair-components || true
     echo "$current" > "$ROOT/release-sequence"
@@ -1695,8 +1718,14 @@ case "$action" in
         printf '%s: %s\n' "$prefix" "$(cat /tmp/xray-smart-sub-status 2>/dev/null || echo 'Проверь подписку.')" > /tmp/xray-smart-job-status
         exit "$result" ;;
     manager-update)
+        rm -f /tmp/xray-smart-github.json
         sh /usr/libexec/xray-smart/github-update.sh install "$(cat /tmp/xray-smart-web-payload)"; result=$?
-        if [ "$result" = 0 ]; then echo 'Готово: manager-update'; else echo 'Ошибка: проверь журнал обновления.'; fi > /tmp/xray-smart-job-status
+        if [ "$result" = 0 ]; then
+            echo 'Готово: manager-update'
+        else
+            reason=$(jq -r '.message // empty' /tmp/xray-smart-github.json 2>/dev/null)
+            echo "Ошибка: ${reason:-проверь журнал обновления.}"
+        fi > /tmp/xray-smart-job-status
         exit "$result" ;;
     update-geo)
         rm -f /tmp/xray-smart-geo-message
@@ -2271,7 +2300,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261221-v28';
+var UI_VERSION='20261221-v29';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -2293,7 +2322,7 @@ return view.extend({
     var state=E('div',{class:'xs-grid'}),job=E('div',{class:'xs-job'}),notice=E('div'),core=E('pre',{class:'xs-core'}),links=E('div'),routeGrid=E('div');
     var githubText=E('p'),upgrade=call('upgrade',['digest']),installUpdate=E('button',{class:'btn cbi-button-action',click:function(){
         var g=latest.github||{};
-        if(!installUpdate.disabled&&g.available&&window.confirm('Перед обновлением на роутере сохранится одна копия настроек с ключами и подпиской. Установить '+g.version+' из mynameisvyach/Xray-Smart? Служба перезапустится. SHA-256: '+g.digest)){
+        if(!installUpdate.disabled&&g.available&&window.confirm('Перед обновлением на роутере сохранится одна копия настроек с ключами и подпиской. Установить '+g.version+' из mynameisvyach/Xray-Smart? SHA-256 проверится автоматически. Служба перезапустится.')){
             installUpdate.disabled=true;afterAction='manager-update';result(upgrade(g.digest));
         }
     }},'Обновить Xray Smart');
@@ -2377,7 +2406,7 @@ return view.extend({
         switcher.disabled=!!s.busy||!s.running||!s.enabled||!s.active_node||(s.nodes||[]).length<2;
         switcher.title=switcher.disabled?'Нужны активный ключ, резервный ключ и свободная служба':'Проверить резерв и временно исключить текущий ключ';
         var names={'restore-auto':'Автобэкап восстановлен','delete-link':'Ключ удалён','add-link':'Ключ добавлен','set-link':'Ключ заменён','set-routes':'Маршруты сохранены','set-exclusions':'Исключения сохранены','set-health-settings':'Параметры проверок сохранены','update-geo':'Базы DAT обновлены','enable':'Служба включена','disable':'Служба выключена','restart':'Служба перезапущена','repair':'Диагностика завершена'};
-        job.textContent=s.busy?'Выполняется операция…':names[(s.job||'').replace(/^Готово: /,'')]||s.job||'';
+        job.textContent=s.busy?((s.job||'').startsWith('Обновление ·')?s.job:'Выполняется операция…'):names[(s.job||'').replace(/^Готово: /,'')]||s.job||'';
         notice.textContent=[s.nodes&&!s.nodes.length?'Добавь ключ или подписку в разделе «VLESS-ключи», затем включи службу и обнови DAT.':'',s.enabled&&!s.intercept?'LAN работает напрямую. Правила Xray сейчас не действуют.':'',s.routes_pending?'Часть правил ожидает DAT. Обнови базы для применения всех категорий.':''].filter(Boolean).join(' ');
         notice.className='xs-alert';
         if(!s.busy&&s.job==='Готово: manager-update')job.textContent='Обновление завершено';
@@ -2713,8 +2742,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261221-v28' > "$ROOT/version"
-    echo 2026122128 > "$ROOT/release-sequence"
+    printf '%s\n' '20261221-v29' > "$ROOT/version"
+    echo 2026122129 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -3115,6 +3144,7 @@ install() {
     for lock in /tmp/xray-smart-update.lock /tmp/xray-smart-restore.lock /tmp/xray-smart-core.lock; do
         [ ! -d "$lock" ] || fail 'Дождись текущего обновления или восстановления.'
     done
+    progress '[5/6] Проверяю пакеты OpenWrt'
     pkg_setup
     mkdir -p "$ROOT" "$SYSTEM" /etc/profile.d
     if [ ! -e "$ROOT/installed" ]; then
@@ -3131,6 +3161,7 @@ install() {
     if [ -d /tmp/xray-smart-manager-update.lock ] && [ "${XRAY_SMART_UPDATER:-0}" != 1 ]; then fail 'Дождись завершения обновления.'; fi
     remove_old_agent
     if [ -f "$SYSTEM/runtime.sh" ]; then . "$SYSTEM/runtime.sh"; if command -v smart_storage_ready >/dev/null; then smart_storage_ready || fail 'Освободи место перед обновлением.'; fi; fi
+    progress '[6/6] Настраиваю компоненты Xray Smart и LuCI'
     install_components
     install_manager
     ensure_assets
@@ -3247,8 +3278,10 @@ repair_components() {
         sh "$0" snapshot 2>/dev/null || fail 'Не удалось сохранить автобэкап. Обновление остановлено.'
     fi
     remove_old_agent
+    progress '[5/6] Проверяю пакеты OpenWrt'
     pkg_setup
     if [ -f "$SYSTEM/runtime.sh" ]; then . "$SYSTEM/runtime.sh"; if command -v smart_storage_ready >/dev/null; then smart_storage_ready || fail 'Освободи место перед обновлением.'; fi; fi
+    progress '[6/6] Настраиваю компоненты Xray Smart и LuCI'
     install_components
     install_manager
     ensure_assets
@@ -3329,6 +3362,7 @@ install_or_update() (
     export XRAY_SMART_UPDATER=1
     if [ ! -f "$ROOT/installed" ]; then
         [ ! -s "$ROOT/links.txt" ] || fail 'Обнаружены настройки незавершённой установки. Проверь состояние панели.'
+        progress '[4/6] Первая установка Xray Smart'
         sh "$0" first-install
         return
     fi
@@ -3337,10 +3371,16 @@ install_or_update() (
     target=$(awk '/^    echo [0-9]+ > "[$]ROOT\/release-sequence"/ {print $2; exit}' "$0")
     [ -n "$target" ] || fail 'Не найден номер сборки.'
     if [ "$current" -ge "$target" ]; then
-        if [ "$current" = "$target" ]; then pkg_setup; fi
+        if [ "$current" = "$target" ]; then
+            progress '[4/6] Уже установлена актуальная версия'
+            progress '[5/6] Проверяю зависимости OpenWrt'
+            pkg_setup
+            progress '[6/6] Проверка завершена'
+        fi
         echo 'Установлена эта или более новая версия. Открой LuCI → Службы → Xray Smart.'
         return 0
     fi
+    progress '[4/6] Готовлю обновление и сохраняю настройки'
     work=$(mktemp -d /tmp/xray-smart-upgrade.XXXXXX)
     cp "$SYSTEM/installer.sh" "$work/previous.sh"
     sh "$0" snapshot 2>/dev/null || fail 'Не удалось сохранить автобэкап. Обновление остановлено.'
