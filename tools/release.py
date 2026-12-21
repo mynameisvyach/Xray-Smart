@@ -12,6 +12,19 @@ data = script.read_bytes()
 if len(data) > 1048576 or b'\r' in data:
     raise SystemExit('Installer must be <= 1 MiB and use LF')
 source = data.decode()
+# Check public inputs without echoing any matched value.
+patterns = (
+    r'(?i)\b(?:vless|trojan|ss|vmess|hysteria2|happ)://[a-z0-9_%+-]{6,}',
+    r'(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b',
+    r'-----BEGIN [A-Z ]*PRIVATE KEY-----',
+    r'\b(?:gh[pousr]_|github_pat_)[a-zA-Z0-9_]{16,}',
+    r'(?i)https?://[^\s"\x27]+(?:[?&](?:token|auth|key|secret)=|/sub(?:scription)?/)[^\s"\x27]{6,}',
+    r'(?i)"(?:publicKey|privateKey|shortId|password|token)"\s*:\s*"[a-z0-9_-]{6,}"',
+)
+for path in ('install.sh', 'README.md', 'LICENSE', '.gitignore', 'tools/release.py'):
+    content = (root / path).read_text()
+    if any(re.search(expr, content) for expr in patterns):
+        raise SystemExit(f'Possible embedded credential in {path}. Review before publishing.')
 version = re.search(r"var UI_VERSION='([A-Za-z0-9.-]{1,40})';", source)[1]
 if f"""'{version}' > "$ROOT/version" """.strip() not in source:
     raise SystemExit('Manager and LuCI versions differ')
