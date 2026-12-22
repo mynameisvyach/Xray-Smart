@@ -711,6 +711,7 @@ if [ -f "$ROOT/pending-routes.json" ];then routes=$ROOT/pending-routes.json;warn
 jq -c '{fallback:(.fallback|select(.=="proxy" or .=="direct" or .=="block")),counts:([.proxy,.direct,.block]|map([.geosite,.geoip,.domains,.ips]|map(length)))}' "$routes" 2>/dev/null
 echo 'counts: Proxy, Direct, Block. Внутри GeoSite, GeoIP, домены, IP.'
 echo "Исключения $(jq length "$ROOT/exclusions.json" 2>/dev/null), адресов VPN $(jq length /tmp/xray-smart-endpoints/addresses.json 2>/dev/null)"
+if [ -s /tmp/xray-smart-dat-memory ]; then echo "Последняя проверка Xray для DAT: $(cat /tmp/xray-smart-dat-memory)"; fi
 echo "Последние 200 строк: переключения $(tail -200 "$ROOT/manager.log" 2>/dev/null|grep -c failover), сбои DAT $(tail -200 "$ROOT/manager.log" 2>/dev/null|grep -Ec 'Killed|geo: .*сохранены'), отказы Reality $(tail -200 /tmp/xray-smart-error.log 2>/dev/null|grep -ic 'reality verification failed')"
 count=$(awk 'NF{n++} END{print n+0}' "$ROOT/links.txt")
 case "$count" in [1-8]) ;; *) warn 'Нет допустимого списка узлов.';count=0;;esac
@@ -1195,9 +1196,18 @@ LOCK=/tmp/xray-smart-update.lock
 selected=${1:-$ROOT/routes.json}
 if [ "$#" -eq 0 ] && [ -f "$ROOT/pending-routes.json" ]; then selected=$ROOT/pending-routes.json; fi
 log() { echo "$(date '+%F %T') geo: $*" >> "$ROOT/manager.log"; }
+phase='Подготовка'
+detail=''
+check_pid=
+monitor_pid=
+progress() {
+    phase=$1
+    printf '%s\n' "$phase" > /tmp/xray-smart-dat-phase || true
+}
 problem() {
-    log "$*"
-    if [ "${XRAY_DAT_BUTTON:-0}" = 1 ]; then printf '%s\n' "$*" > /tmp/xray-smart-geo-message; fi
+    detail=$*
+    log "$phase — $*"
+    if [ "${XRAY_DAT_BUTTON:-0}" = 1 ]; then printf '%s — %s\n' "$phase" "$*" > /tmp/xray-smart-geo-message; fi
     exit 1
 }
 free_kib() { df -Pk "$1" | awk 'END {print $4+0}'; }
@@ -1218,6 +1228,8 @@ installed=no
 committed=no
 cleanup() {
     result=$?
+    if [ -n "$check_pid" ]; then kill "$check_pid" 2>/dev/null || true; wait "$check_pid" 2>/dev/null || true; fi
+    if [ -n "$monitor_pid" ]; then kill "$monitor_pid" 2>/dev/null || true; wait "$monitor_pid" 2>/dev/null || true; fi
     if [ -n "$download_pid" ]; then kill "$download_pid" 2>/dev/null || true; wait "$download_pid" 2>/dev/null || true; fi
     trap - EXIT HUP INT TERM
     set +e
@@ -1234,6 +1246,11 @@ cleanup() {
         [ "$live" != yes ] || /etc/init.d/xray-smart restart >/dev/null 2>&1 || true
         if [ "$rollback_ok" = yes ]; then log 'Предыдущие DAT и конфиг возвращены.'; else log 'Откат не завершён. Проверь место и запусти диагностику.'; fi
     fi
+    if [ "$result" != 0 ]; then
+        progress "Ошибка · $phase — ${detail:-проверь журнал управления.}"
+    else
+        progress ''
+    fi
     if [ -d "$stage" ] && [ ! -L "$stage" ]; then
         rm -f "$stage/geosite.dat" "$stage/geoip.dat"
         if [ "$committed" = yes ]; then rm -f "$stage/geosite.old" "$stage/geoip.old"; fi
@@ -1249,6 +1266,7 @@ cleanup() {
 mkdir "$LOCK" 2>/dev/null || { log 'Обновление уже идёт.'; exit 1; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+progress 'Подготовка'
 TEMP=$(mktemp -d /tmp/xray-smart-update.XXXXXX)
 mkdir -p "$ASSET"
 [ ! -L "$stage" ] || problem 'Проверь каталог подготовки DAT.'
@@ -1268,6 +1286,7 @@ ports=$(smart_ports)
 # Only compact output is written to /tmp. Full DAT goes through a bounded FIFO.
 for kind in geosite geoip; do
     jq -c --arg k "$kind" '[.[$k][] | ascii_upcase]' "$TEMP/categories.json" > "$TEMP/$kind-requested.json"
+    progress "Загрузка и обработка $kind.dat"
     budget=$(dat_budget)
     downloaded=no
     for port in $ports; do
@@ -1325,16 +1344,71 @@ fi
 touch /tmp/xray-smart-dat-offer
 echo available > /tmp/xray-smart-dat-check
 [ "${XRAY_DAT_CHECK:-0}" != 1 ] || exit 0
-sh "$SYSTEM/installer.sh" candidate "$ROOT/links.txt" "$TEMP/routes.json" "$stage/" "$TEMP/config.json"
-rc=0
-GOGC=35 XRAY_LOCATION_ASSET="$stage" /usr/bin/xray run -test -c "$TEMP/config.json" > "$TEMP/test.log" 2>&1 || rc=$?
-if [ "$rc" != 0 ]; then
+progress 'Сборка конфигурации'
+rm -f "$TEMP/"*-requested.json "$TEMP/parse.log" "$TEMP/curl.log"
+sh "$SYSTEM/installer.sh" candidate "$ROOT/links.txt" "$TEMP/routes.json" "$stage/" "$TEMP/config.json" || problem 'Не удалось собрать конфигурацию.'
+# Sample the validator only. VmHWM may be unavailable for a short-lived process.
+sample_peak() {
+    peak=0
+    while [ -r "/proc/$1/status" ]; do
+        while read -r field value rest; do
+            if [ "$field" = VmHWM: ]; then
+                if [ "$value" -gt "$peak" ]; then
+                    peak=$value
+                    echo "$peak" > "$TEMP/peak"
+                fi
+                break
+            fi
+        done 2>/dev/null < "/proc/$1/status" || break
+        sleep 1
+    done
+}
+metrics=''
+for attempt in 1 2; do
+    available=$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo)
+    case "$available" in ''|*[!0-9]*) problem 'Не удалось определить доступную ОЗУ.';; esac
+    if [ "$attempt" = 1 ]; then
+        label='Проверка Xray'
+        gc=30
+        limit=$((available*65/100))
+    else
+        label='Экономная проверка Xray'
+        gc=12
+        limit=$((available*45/100))
+        [ "$limit" -lt "$previous" ] || limit=$((previous*7/10))
+    fi
+    progress "$label · доступно $available МиБ"
+    [ "$available" -ge 48 ] || problem 'Мало свободной ОЗУ для проверки. Прежние DAT сохранены.'
+    previous=$limit
+    rm -f "$TEMP/peak"
+    rc=0
+    GOMEMLIMIT="${limit}MiB" GOGC="$gc" GOMAXPROCS=1 XRAY_LOCATION_ASSET="$stage" /usr/bin/xray run -test -c "$TEMP/config.json" > "$TEMP/test.log" 2>&1 &
+    check_pid=$!
+    sample_peak "$check_pid" &
+    monitor_pid=$!
+    wait "$check_pid" || rc=$?
+    check_pid=
+    wait "$monitor_pid" || true
+    monitor_pid=
+    peak=$(cat "$TEMP/peak" 2>/dev/null || true)
+    if [ -n "$peak" ]; then peak="$peak КиБ"; else peak='нет замера'; fi
+    summary="№$attempt · доступно $available МиБ · GOMEMLIMIT $limit МиБ · пик RSS $peak · код $rc"
+    log "$label $summary"
+    metrics="${metrics:+$metrics / }$summary"
+    printf '%s\n' "$metrics" > /tmp/xray-smart-dat-memory || true
+    [ "$rc" != 0 ] || break
     tail -12 "$TEMP/test.log" >> "$ROOT/manager.log"
-    if [ "$rc" = 137 ] || grep -q 'Killed' "$TEMP/test.log"; then
-        problem 'Система остановила проверку Xray. Возможна нехватка ОЗУ. Сократи выбор GeoSite и GeoIP. Прежние DAT сохранены.'
+    if [ "$rc" = 137 ] || grep -Eiq 'out of memory|cannot allocate memory|Killed' "$TEMP/test.log"; then
+        if [ "$attempt" = 1 ]; then
+            progress 'Возможна нехватка ОЗУ · подготовка экономной проверки'
+            sleep 2
+            continue
+        fi
+        problem 'Обе проверки прерваны. Возможна нехватка ОЗУ. Прежние DAT сохранены.'
     fi
     problem 'Xray отклонил конфигурацию с новыми DAT. Прежние базы сохранены.'
-fi
+done
+progress 'Установка проверенных DAT'
 jq --arg path "$ASSET/" '.env.XRAY_LOCATION_ASSET=$path' "$TEMP/config.json" > "$TEMP/ready.json"
 for item in config.json routes.json categories.json geosite-catalog.json geoip-catalog.json; do
     [ ! -f "$ROOT/$item" ] || cp -p "$ROOT/$item" "$TEMP/$item.old"
@@ -1347,9 +1421,11 @@ for kind in geosite geoip; do
 done
 mv -f "$TEMP/ready.json" /etc/xray-smart/config.json
 if [ "$live" = yes ];then
+    progress 'Перезапуск Xray'
     /etc/init.d/xray-smart restart
     smart_wait && sleep 1 && smart_running || problem 'Xray не запустился с новыми DAT. Запущен откат.'
 fi
+progress 'Сохранение маршрутов'
 # Selection and DAT are committed together after the running config is valid.
 cp "$TEMP/routes.json" "$ROOT/routes.json.new"
 mv -f "$ROOT/routes.json.new" "$ROOT/routes.json"
@@ -1594,6 +1670,7 @@ jq -n --argjson github "$github" --slurpfile pauses "$work/pauses" --argjson act
     --arg core_message "$(cat "$ROOT/core-update-message" 2>/dev/null || true)" \
     --argjson core_offer "$(jq -r '.update_available==true' "$ROOT/core-status.json" 2>/dev/null || echo false)" \
     --argjson core_checked "$(if [ -s "$ROOT/core-status.json" ];then echo true;else echo false;fi)" \
+    --arg dat_phase "$(cat /tmp/xray-smart-dat-phase 2>/dev/null || true)" \
     --arg dat_check "$(cat /tmp/xray-smart-dat-check 2>/dev/null || true)" \
     --arg manager "$(cat "$ROOT/version" 2>/dev/null || true)" \
     --arg core "$(/usr/bin/xray version 2>/dev/null | head -n 1)" \
@@ -1601,7 +1678,7 @@ jq -n --argjson github "$github" --slurpfile pauses "$work/pauses" --argjson act
     --arg job "$(head -c 1024 /tmp/xray-smart-job-status 2>/dev/null || true)" \
     --arg restore "$(cat "$ROOT/restore-status" 2>/dev/null || true)" '
     def bytes($i;$direction): ([($stats[0].stat // [])[] | select(.name == ("outbound>>>proxy-ru"+($i|tostring)+">>>traffic>>>"+$direction)) | ((.value|tonumber?) // 0)]|add // 0);
-    {core_checked:$core_checked,core_offer:$core_offer,dat_check:$dat_check,github:$github,active_node:$active,running:$running,enabled:$enabled,intercept:$intercept,degraded:$degraded,busy:$busy,
+    {core_checked:$core_checked,core_offer:$core_offer,dat_phase:$dat_phase,dat_check:$dat_check,github:$github,active_node:$active,running:$running,enabled:$enabled,intercept:$intercept,degraded:$degraded,busy:$busy,
      core_update_message:$core_message,routes_pending:($pending=="yes"),manager_version:$manager,core:$core,last_update:$last,job:$job,restore_status:$restore,
      nodes:[range(1;$count+1) as $i | {index:$i,pause:($pauses[$i-1] // 0),delay:($probes|split("\n")|.[$i-1]),upload:bytes($i;"uplink"),download:bytes($i;"downlink")}]} '
 XRAY_STATUS
@@ -2232,7 +2309,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261222-v30';
+var UI_VERSION='20261222-v31';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -2333,7 +2410,7 @@ return view.extend({
         coreInstall.hidden=!s.core_offer;coreInstall.disabled=!!s.busy;
         datInstall.hidden=s.dat_check!=='available';datInstall.disabled=!!s.busy||!(s.nodes||[]).length;
         coreInfo.textContent=s.core_offer?'Есть обновление':s.core_checked?'Обновлений нет':'Проверка в 00:00';
-        datInfo.textContent=s.dat_check==='available'?((s.nodes||[]).length?'Есть изменения':'Добавь ключ для установки'):s.dat_check==='current'?'Базы актуальны':'Автообновление в 00:00';
+        datInfo.textContent=s.dat_phase || (s.dat_check==='available'?((s.nodes||[]).length?'Есть изменения':'Добавь ключ для установки'):s.dat_check==='current'?'Базы актуальны':'Автообновление в 00:00');
         function tile(name,value,tone){
             return E('div',{class:'xs-cell '+(tone||'')},[E('small',{},name),E('strong',{},document.createTextNode(String(value)))]);
         }
@@ -2714,8 +2791,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261222-v30' > "$ROOT/version"
-    echo 2026122230 > "$ROOT/release-sequence"
+    printf '%s\n' '20261222-v31' > "$ROOT/version"
+    echo 2026122231 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -3342,7 +3419,7 @@ uninstall() {
     # Keep a working DNS instead of restoring potentially broken old Podkop settings.
     /etc/init.d/firewall reload >/dev/null 2>&1 || true
     /etc/init.d/dnsmasq restart || true
-    rm -f /tmp/xray-smart-diagnostic.txt /tmp/xray-smart-geo-message /tmp/xray-smart-github.json /tmp/xray-smart-pauses /tmp/xray-smart-sub-status /tmp/xray-smart-sub-list
+    rm -f /tmp/xray-smart-diagnostic.txt /tmp/xray-smart-dat-phase /tmp/xray-smart-dat-memory /tmp/xray-smart-geo-message /tmp/xray-smart-github.json /tmp/xray-smart-pauses /tmp/xray-smart-sub-status /tmp/xray-smart-sub-list
     rm -rf "$ROOT" "$SYSTEM"
     echo 'Менеджер удалён; его конфигурация и правила откатаны. DNS проверка:'
     nslookup -type=A google.com 127.0.0.1 || true
