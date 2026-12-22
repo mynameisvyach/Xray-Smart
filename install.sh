@@ -2622,7 +2622,7 @@ return {
         let saved=parse(readfile(root+'saved-subscription.json')||'{}',{});
         let meta=activeMeta ? parse(activeMeta,{}) : (saved.meta||{});
         let profile=parse(readfile(root+'profile.json')||'[]',[]);
-        return {deviceOS:meta.device?.os||'',deviceModel:meta.device?.model||'',deviceVersion:meta.device?.version||'',active:!!activeMeta||length(profile)>0,saved:!!saved.links,manual:!!trim(readfile(root+'manual-links.txt')||''),linked:!!meta.url,name:meta.name||'Из бэкапа',only:!!meta.only,hwid:!!meta.hwid,customDevice:!!meta.device,userAgent:meta.userAgent||'',message:trim(readfile('/tmp/xray-smart-sub-status')||''),options:parse(readfile('/tmp/xray-smart-sub-list')||'[]',[])};
+        return {deviceID:meta.device?.id||'',deviceOS:meta.device?.os||'',deviceModel:meta.device?.model||'',deviceVersion:meta.device?.version||'',active:!!activeMeta||length(profile)>0,saved:!!saved.links,manual:!!trim(readfile(root+'manual-links.txt')||''),linked:!!meta.url,name:meta.name||'Из бэкапа',only:!!meta.only,hwid:!!meta.hwid,customDevice:!!meta.device,userAgent:meta.userAgent||'',message:trim(readfile('/tmp/xray-smart-sub-status')||''),options:parse(readfile('/tmp/xray-smart-sub-list')||'[]',[])};
     }},
     subscriptionAction:{args:{data:''},call:function(req){
         let s=req.args.data;
@@ -2654,7 +2654,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261222-v43';
+var UI_VERSION='20261222-v44';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -2895,7 +2895,8 @@ return view.extend({
             }
             var device={};
             Object.keys(deviceInputs).forEach(function(k){device[k]=deviceInputs[k].value.trim();});
-            payload.useSavedDevice=!!(savedDevice&&savedDevice.hasID&&!payload.url&&!device.id);
+            payload.useSavedDevice=!!(savedDevice&&savedDevice.hasID&&!payload.url&&!deviceInputs.id.edited);
+            if(payload.useSavedDevice)device.id='';
             var parts=/^(.+?)\s+([0-9][^\s]*)$/.exec(device.platform);
             device.os=parts?parts[1]:device.platform;
             device.version=parts?parts[2]:'';
@@ -2950,23 +2951,16 @@ return view.extend({
     var agentRow=E('div',{class:'xs-row'},[
         E('label',{class:'xs-row',style:'flex:1 1 300px'},['User-Agent',agentInput]),
         E('button',{class:'btn',type:'button',click:function(){
-            var prefix=agentInput.value.trim().replace(/\/+$/,'');
-            if(/\{(?:os|os_lower|hwid)\}/.test(prefix))return;
-            agentInput.value=(prefix?prefix+'/':'')+'{os_lower}/{hwid}';
-            agentEdited=true;
-            invalidateChoice();
-        }},'Добавить ОС и HWID'),
-        E('button',{class:'btn',type:'button',click:function(){
             agentInput.value='';
             agentEdited=true;
             invalidateChoice();
         }},'Очистить')
     ]);
-    var agentHint=E('small',{},'Готовая строка или шаблон. {os} → iOS, {os_lower} → ios, {hwid} → ваш HWID. Язык запроса — ru.');
+    var agentHint=E('small',{},'Вставь User-Agent целиком. Язык запроса — ru.');
     var savedDevice=null;
     var deviceInputs={},deviceFields=E('div',{class:'xs-device',style:'margin:12px 0'});
     function deviceInput(key,title,hint){
-        var field=E('input',{type:key==='id'?'password':'text',autocomplete:'off',spellcheck:false,
+        var field=E('input',{type:'text',autocomplete:'off',spellcheck:false,
             maxlength:key==='id'?64:80,placeholder:hint,style:'width:100%;box-sizing:border-box'});
         deviceInputs[key]=field;
         field.addEventListener('input',function(){field.edited=true;invalidateChoice();});
@@ -2981,8 +2975,8 @@ return view.extend({
     }
     function updateDeviceFields(){
         var reuse=savedDevice&&!subURL.value.trim();
-        deviceInputs.id.placeholder=reuse&&savedDevice.hasID?'Сохранён · введи для замены':'Только если требует провайдер';
-        ['platform','model'].forEach(function(k){
+        deviceInputs.id.placeholder='Только если требует провайдер';
+        ['platform','model','id'].forEach(function(k){
             if(!deviceInputs[k].edited)deviceInputs[k].value=reuse?savedDevice[k]:'';
         });
     }
@@ -3032,7 +3026,7 @@ return view.extend({
             subMessage.textContent=v.message||'';
             hasSaved=!!v.saved;
             savedAgent=v.userAgent||'';
-            savedDevice=v.customDevice?{hasID:!!v.hwid,model:v.deviceModel||'',platform:[v.deviceOS,v.deviceVersion].filter(Boolean).join(' ')}:null;
+            savedDevice=v.customDevice?{id:v.deviceID||'',hasID:!!v.hwid,model:v.deviceModel||'',platform:[v.deviceOS,v.deviceVersion].filter(Boolean).join(' ')}:null;
             useSub.textContent='Включить подписку · '+currentName;
             var resetView=!sourceMode||(!showList&&(latest.job||'').startsWith('Готово:'));
             showSource(resetView?(subActive?'subscription':'manual'):sourceMode,!resetView&&extracting,!resetView);
@@ -3314,8 +3308,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261222-v43' > "$ROOT/version"
-    echo 2026122243 > "$ROOT/release-sequence"
+    printf '%s\n' '20261222-v44' > "$ROOT/version"
+    echo 2026122244 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
