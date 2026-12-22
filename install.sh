@@ -1180,12 +1180,20 @@ fi
 
 trace=/tmp/xray-smart-sub-trace
 host_id=$(jq -er '.url|split("/")[2]|ascii_downcase' "$input" | sha256sum | cut -d ' ' -f1)
-jq -er '
-    (.userAgent // "") |
-    select(type=="string" and length<=256 and (explode|all(.[];.>=32 and .<=126))) |
-    select(startswith(" ")==false and endswith(" ")==false)
-' "$input"  >/dev/null 2>&1 || stop 'Проверь User-Agent. Допускается до 256 печатных символов ASCII.'
-jq -r '"user-agent = "+((.userAgent // "")|tojson)' "$input" >> "$work/curl"
+printf '%s\n' 'header = "X-Device-Locale: ru"' >> "$work/curl"
+# Resolve placeholders only in the private curl config. Keep the template in metadata.
+jq -er --slurpfile device "$work/device" '
+    $device[0] as $d |
+    def valid: type=="string" and length<=256 and (explode|all(.[];.>=32 and .<=126))
+        and (startswith(" ")|not) and (endswith(" ")|not);
+    (.userAgent // "") | select(valid) |
+    select(((contains("{os}") or contains("{os_lower}"))|not) or $d.os!="") |
+    select((contains("{hwid}")|not) or $d.id!="") |
+    split("{hwid}") | join($d.id) |
+    split("{os_lower}") | join($d.os|ascii_downcase) |
+    split("{os}") | join($d.os) |
+    select(valid) | "user-agent = "+tojson
+' "$input" >> "$work/curl" 2>/dev/null || stop 'Проверь поля шаблона User-Agent и длину строки после подстановки (до 256 символов ASCII).'
 request_id=$(sha256sum "$work/curl" | cut -d ' ' -f1)
 best_rank=0
 failure='Сервер подписки недоступен.'
@@ -2646,7 +2654,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261222-v42';
+var UI_VERSION='20261222-v43';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -2892,6 +2900,11 @@ return view.extend({
             device.os=parts?parts[1]:device.platform;
             device.version=parts?parts[2]:'';
             delete device.platform;
+            if((/\{os(?:_lower)?\}/.test(payload.userAgent)&&!device.os)||
+                (payload.userAgent.includes('{hwid}')&&!device.id&&!payload.useSavedDevice)){
+                notify({ok:false,message:'Для шаблона User-Agent заполни соответствующие поля платформы и HWID.'});
+                return;
+            }
             if(device.id&&!/^[A-Za-z0-9=-]{10,64}$/.test(device.id)){
                 notify({ok:false,message:'HWID от 10 до 64 символов. Допустимы латинские буквы, цифры, дефис и знак равенства.'});
                 return;
@@ -2937,12 +2950,19 @@ return view.extend({
     var agentRow=E('div',{class:'xs-row'},[
         E('label',{class:'xs-row',style:'flex:1 1 300px'},['User-Agent',agentInput]),
         E('button',{class:'btn',type:'button',click:function(){
+            var prefix=agentInput.value.trim().replace(/\/+$/,'');
+            if(/\{(?:os|os_lower|hwid)\}/.test(prefix))return;
+            agentInput.value=(prefix?prefix+'/':'')+'{os_lower}/{hwid}';
+            agentEdited=true;
+            invalidateChoice();
+        }},'Добавить ОС и HWID'),
+        E('button',{class:'btn',type:'button',click:function(){
             agentInput.value='';
             agentEdited=true;
             invalidateChoice();
         }},'Очистить')
     ]);
-    var advanced=E('details',{style:'margin:8px 0'},[E('summary',{},'Дополнительно · HWID')]);
+    var agentHint=E('small',{},'Готовая строка или шаблон. {os} → iOS, {os_lower} → ios, {hwid} → ваш HWID. Язык запроса — ru.');
     var savedDevice=null;
     var deviceInputs={},deviceFields=E('div',{class:'xs-device',style:'margin:12px 0'});
     function deviceInput(key,title,hint){
@@ -2950,11 +2970,11 @@ return view.extend({
             maxlength:key==='id'?64:80,placeholder:hint,style:'width:100%;box-sizing:border-box'});
         deviceInputs[key]=field;
         field.addEventListener('input',function(){field.edited=true;invalidateChoice();});
-        (key==='id'?advanced:deviceFields).appendChild(E('label',{},[title,field]));
+        deviceFields.appendChild(E('label',{},[title,field]));
     }
-    deviceInput('id','HWID','Только если требует провайдер');
     deviceInput('model','Модель','Необязательно');
-    deviceInput('platform','Платформа','Например, iOS 27.6.1');
+    deviceInput('platform','Платформа','Например, iOS 26.6.1');
+    deviceInput('id','HWID','Только если требует провайдер');
     function invalidateChoice(){
         subChoice.hidden=true;
         sourceURL='';
@@ -3001,7 +3021,7 @@ return view.extend({
         updateDeviceFields();
     });
     subChoice.append(subSelect,onlyLabel,applySub,importSub);
-    sourceForm.append(help,agentRow,deviceFields,advanced,E('div',{class:'xs-row'},[subURL,subBtn('Загрузить подключения','sub-list')]),subChoice);
+    sourceForm.append(help,deviceFields,agentRow,agentHint,E('div',{class:'xs-row'},[subURL,subBtn('Загрузить подключения','sub-list')]),subChoice);
     subPane.append(subTitle,sourceTabs,subActions,sourceForm,subMessage);
     function subLoad(showList){
         return subRead().then(function(v){
@@ -3294,8 +3314,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261222-v42' > "$ROOT/version"
-    echo 2026122242 > "$ROOT/release-sequence"
+    printf '%s\n' '20261222-v43' > "$ROOT/version"
+    echo 2026122243 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
