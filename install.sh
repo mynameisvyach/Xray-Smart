@@ -928,8 +928,10 @@ XRAY_PROFILE
 # Accept only link lists or Xray profiles. Never run a remote config.
 def compact: split("\r")|join("")|split("\n")|join("")|split(" ")|join("")|split("-")|join("+")|split("_")|join("/");
 def unpack:
+  (ltrimstr("\uFEFF")) |
   (try fromjson catch null) as $parsed |
-  if $parsed!=null then $parsed
+  if ($parsed|type)=="object" and ($parsed.profiles|type)=="array" then $parsed.profiles
+  elif $parsed!=null then $parsed
   else [split("\n")[]|(split("\r")[0] // "")|select(startswith("vless://"))] end;
 def nameok: type=="string" and length>0 and length<=192 and (explode|all(.[];.>=32 and .!=127));
 def link:
@@ -959,7 +961,7 @@ def profile:
       elif ($deny|index($r.outboundTag))!=null then del(.type,.outboundTag,.ruleTag)+{slot:0}
       elif ($direct|index($r.outboundTag))!=null then del(.type,.outboundTag,.ruleTag)+{slot:-1}
       else null end] as $rules |
-    {name:(.remarks // .remark // .name // $nodes[0].tag // ""),links:($nodes|map(link)),
+    {name:(.remarks // .remark // .name // .ps // $nodes[0].tag // "Xray"),links:($nodes|map(link)),
      rules:($rules|map(select(.!=null))),encoded:false,
      complex:(any($rules[]?; .!=null and any(.domain[]?,.ip[]?;ascii_downcase|startswith("geosite:") or startswith("geoip:") or startswith("regexp:") or startswith("ext:"))) or ($rules|index(null))!=null or ((.routing.balancers // [])|length)>0 or .routing.script!=null or
        any(.outbounds[];.protocol!="vless" and .protocol!="blackhole" and .protocol!="freedom"))}
@@ -968,7 +970,10 @@ def profile:
 (if type=="array" then . else [.] end) |
 [.[]|try profile catch empty|select((.name|nameok) and (.links|length)<=8 and
  all(.links[];nameok or (type=="string" and length<=2048 and (explode|all(.[];.>=32 and .!=127)))))] |
-select(length>0 and length<=256)
+select(length>0 and length<=256) |
+if length>1 and length<=8 and all(.[];.encoded) then
+  [{name:"Все узлы VLESS",links:[.[].links[]],rules:[],complex:false,encoded:false,group:true}] + .
+else . end
 XRAY_SUB_PARSER
     cat > "$SYSTEM/subscription.sh" <<'XRAY_SUB'
 #!/bin/sh
@@ -1063,7 +1068,7 @@ case "$mode" in
     daily|sub-refresh)
         [ -s "$meta" ] || stop 'Сначала включи источник «Подписка».'
         input=$meta ;;
-    sub-list|sub-apply)
+    sub-list|sub-apply|sub-import)
         if jq -e '.url==""' "$input" >/dev/null;then
             if [ -s "$meta" ];then
                 jq -c --slurpfile previous "$meta" '.url=$previous[0].url' "$input" > "$work/request"
@@ -1116,22 +1121,55 @@ jq -er '.url | select(type=="string" and startswith("https://") and length<=4096
     (explode|all(.[];.>=33 and .<=126 and .!=34 and .!=92 and .!=35)) and
     (split("/")[2]|length>0 and (contains("@")|not))) | "url = "+tojson' "$input" > "$work/curl" 2>/dev/null || stop 'Нужна прямая HTTPS-ссылка на подписку.'
 got=no
-for via in $(smart_ports);do
-    if smart_get "$via" --globoff --connect-timeout 4 --max-time 15 --max-filesize 524288 --max-redirs 3 --config "$work/curl" -o "$work/body" 2>/dev/null &&
-       [ "$(wc -c < "$work/body")" -le 524288 ] &&
-       jq -Rsec -f "$SYSTEM/subscription.jq" "$work/body" > "$work/options" 2>/dev/null;then got=yes;break;fi
+failure='Не удалось подключиться к серверу подписки по HTTPS.'
+for via in $(smart_ports); do
+    for format in compatible default; do
+        set -- --globoff --connect-timeout 4 --max-time 15 --max-filesize 524288 --max-redirs 3
+        if [ "$format" = compatible ]; then
+            set -- "$@" --user-agent 'Happ-compatible/1.0 (Xray Smart; OpenWrt)' \
+                --header 'Accept: application/json, text/plain, */*'
+        fi
+        rm -f "$work/body"
+        rc=0
+        http=$(smart_get "$via" "$@" --config "$work/curl" --write-out '%{http_code}' -o "$work/body" 2>/dev/null) || rc=$?
+        if [ "$rc" != 0 ]; then
+            case "$http" in
+                4??|5??) failure="Сервер подписки вернул HTTP $http."; continue ;;
+            esac
+            case "$rc" in
+                63) stop 'Размер подписки превышает 512 КиБ.' ;;
+                60) failure='Ошибка проверки сертификата HTTPS.' ;;
+                6) failure='Не удалось определить адрес сервера подписки.' ;;
+                28) failure='Истекло время ожидания ответа подписки.' ;;
+            esac
+            break
+        fi
+        if [ ! -s "$work/body" ]; then failure='Сервер вернул пустой ответ.'; continue; fi
+        [ "$(wc -c < "$work/body")" -le 524288 ] || stop 'Размер подписки превышает 512 КиБ.'
+        if jq -Rsec -f "$SYSTEM/subscription.jq" "$work/body" > "$work/options" 2>/dev/null; then
+            got=yes
+            break 2
+        fi
+        if jq -e 'type=="object" or type=="array"' "$work/body" >/dev/null 2>&1; then
+            failure='Получен JSON. Нужен профиль с 1–8 узлами VLESS Reality TCP Vision.'
+        elif head -c 512 "$work/body" | grep -qiE '<html|<!doctype html'; then
+            failure='Получена HTML-страница. Проверь прямую ссылку подписки.'
+        else
+            failure='Ответ получен. Не удалось распознать VLESS, Base64 или Xray JSON.'
+        fi
+    done
 done
-[ "$got" = yes ] || stop 'Не удалось получить открытый список VLESS или совместимый JSON по HTTPS.'
+[ "$got" = yes ] || stop "$failure"
 jq -c '[.[]|{name,encoded,complex,count:(.links|length),rules:(.rules|length)}]' "$work/options" > "$work/public"
 case "$mode" in
     sub-list)
         [ "$(wc -c < "$work/public")" -le 48000 ] || stop 'Слишком большой список профилей.'
         mv "$work/public" "$list"
-        note 'Выбери подключение и примени профиль.'
+        note 'Выбери подключение из списка.'
         exit 0 ;;
 esac
 jq -ec --slurpfile pick "$input" '[.[]|select(.name==$pick[0].name)]|select(length==1)|.[0]' "$work/options" > "$work/selected" || stop 'Имя отсутствует или повторяется. Обнови список подключений.'
-if jq -e '.only==true' "$input" >/dev/null;then
+if [ "$mode" = sub-import ] || jq -e '.only==true' "$input" >/dev/null;then
     echo '[]' > "$work/rules"
 else
     jq -ce 'select(.complex==false)|.rules' "$work/selected" > "$work/rules" || stop 'Сложный профиль. Доступен импорт только ключей с явным подтверждением.'
@@ -1139,6 +1177,14 @@ fi
 [ "$(wc -c < "$work/rules")" -le 16000 ] || stop 'Правила профиля больше 16 КБ.'
 jq -r '.links[]' "$work/selected" > "$work/links"
 sh "$SYSTEM/installer.sh" validate-links "$work/links" > "$work/check" 2>&1 || stop 'Поддерживаются только ключи VLESS Reality TCP Vision.'
+if [ "$mode" = sub-import ]; then
+    if has_profile; then stop 'Сначала включи ручной режим.'; fi
+    smart_storage_ready || stop 'Не хватает места.'
+    begin_change
+    prepare_source
+    complete_change 'Ключи выбранного подключения импортированы в ручной список.'
+    exit 0
+fi
 jq -c '{url,name,only:(.only==true)}' "$input" > "$work/meta"
 if cmp -s "$work/links" "$ROOT/links.txt" && cmp -s "$work/rules" "$ROOT/profile.json" && cmp -s "$work/meta" "$meta";then
     note 'Подписка проверена. Изменений нет.'
@@ -1785,7 +1831,7 @@ action=${1:-}
 path=${2:-}
 case "$action" in
     diagnose|manager-check|dat-check|enable|disable|restart|update-geo|uninstall|core-check|core-update|reset-settings|manager-update|switch-link|select-link) ;;
-    sub-list|sub-apply|sub-refresh|sub-forget|sub-manual|sub-use|set-health-settings|set-exclusions|set-routes|import-backup|add-link|set-link|delete-link) ;;
+    sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use|set-health-settings|set-exclusions|set-routes|import-backup|add-link|set-link|delete-link) ;;
     *) rmdir /tmp/xray-smart-web-job.lock 2>/dev/null; exit 2 ;;
 esac
 trap 'rm -f /tmp/xray-smart-web-payload; rmdir /tmp/xray-smart-web-job.lock 2>/dev/null || true' EXIT
@@ -1800,7 +1846,7 @@ case "$action" in
             printf 'Готово: %s\n' "$message" > /tmp/xray-smart-job-status
         else echo 'Ошибка: не удалось завершить диагностику.' > /tmp/xray-smart-job-status; fi
         exit "$result" ;;
-    sub-list|sub-apply|sub-refresh|sub-forget|sub-manual|sub-use)
+    sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use)
         sh /usr/libexec/xray-smart/subscription.sh "$action" >/dev/null 2>&1; result=$?
         if [ "$result" = 0 ]; then prefix=Готово; else prefix=Ошибка; fi
         printf '%s: %s\n' "$prefix" "$(cat /tmp/xray-smart-sub-status 2>/dev/null || echo 'Проверь подписку.')" > /tmp/xray-smart-job-status
@@ -2418,7 +2464,7 @@ return {
         let s=req.args.data;
         if(type(s)!='string'||length(s)>8192)return {ok:false,message:'Неверные данные подписки'};
         let b=parse(s,null);
-        if(type(b)!='object'||type(b.action)!='string'||index(['sub-list','sub-apply','sub-refresh','sub-forget','sub-manual','sub-use'],b.action)<0)return {ok:false,message:'Неверное действие'};
+        if(type(b)!='object'||type(b.action)!='string'||index(['sub-list','sub-apply','sub-import','sub-refresh','sub-forget','sub-manual','sub-use'],b.action)<0)return {ok:false,message:'Неверное действие'};
         return queued(b.action,s,null);
     }},
     exportBackup:{call:function() {
@@ -2444,7 +2490,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261222-v34';
+var UI_VERSION='20261222-v35';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -2565,7 +2611,7 @@ return view.extend({
         switcher.title=switcher.disabled?'Нужны активный ключ, резервный ключ и свободная служба':'Проверить резерв и временно исключить текущий ключ';
         var names={'manager-check':'Проверка Xray Smart завершена','core-check':'Проверка ядра завершена','dat-check':'Проверка DAT завершена','reset-settings':'Настройки сброшены','delete-link':'Ключ удалён','add-link':'Ключ добавлен','set-link':'Ключ заменён','set-routes':'Маршруты сохранены','set-exclusions':'Исключения сохранены','set-health-settings':'Параметры проверок сохранены','update-geo':'Базы DAT обновлены','enable':'Служба включена','disable':'Служба выключена','restart':'Служба перезапущена','repair':'Диагностика завершена'};
         job.textContent=s.busy?((s.job||'').startsWith('Обновление ·')?s.job:'Выполняется операция…'):names[(s.job||'').replace(/^Готово: /,'')]||s.job||'';
-        notice.textContent=[s.nodes&&!s.nodes.length?'Добавь ключ или подписку в разделе «VLESS-ключи», затем включи службу и обнови DAT.':'',s.enabled&&!s.intercept?'LAN работает напрямую. Правила Xray сейчас не действуют.':'',s.routes_pending?'Часть правил ожидает DAT. Обнови базы для применения всех категорий.':''].filter(Boolean).join(' ');
+        notice.textContent=[s.nodes&&!s.nodes.length?'Добавь ключ или подписку в разделе «Подключения», затем включи службу и обнови DAT.':'',s.enabled&&!s.intercept?'LAN работает напрямую. Правила Xray сейчас не действуют.':'',s.routes_pending?'Часть правил ожидает DAT. Обнови базы для применения всех категорий.':''].filter(Boolean).join(' ');
         notice.className='xs-alert';
         if(!s.busy&&s.job==='Готово: manager-update')job.textContent='Обновление завершено';
         if(!s.busy&&(s.job||'')==='Готово: core-update')job.textContent=s.core_update_message||s.job;
@@ -2577,7 +2623,7 @@ return view.extend({
                 subLoad(done==='sub-list').then(function(){
                     if(done!=='sub-list'){
                         if((s.job||'').startsWith('Готово:')){subChoice.hidden=true;subURL.value='';sourceURL='';}
-                        linksCall().then(function(v){renderLinks(v.links||[]);setStatus(latest);});
+                        loadManualLinks().then(function(v){renderLinks(v.links||[]);setStatus(latest);});
                     }
                 });
             }
@@ -2589,7 +2635,7 @@ return view.extend({
                 var what=reloadAfter;reloadAfter=false;
                 if((s.job||'').indexOf('Ошибка:')!==0){
                     if(what==='routes')routesCall().then(renderRoutes);
-                    else if(what==='links')linksCall().then(function(v){renderLinks(v.links||[]);setStatus(latest);});
+                    else if(what==='links')loadManualLinks().then(function(v){renderLinks(v.links||[]);setStatus(latest);});
                 }
             }
             if(deviceDirty){deviceDirty=false;renderDevices();}
@@ -2599,6 +2645,22 @@ return view.extend({
     function setCore(c){core.textContent=c.installed||data[0].core||'Версия неизвестна';if(c.repository)core.textContent+='\n'+c.repository;if(c.update_available)core.textContent+='\nДоступно обновление.';}
     function refresh(){return statusCall().then(setStatus).catch(function(e){switcher.disabled=true;installUpdate.disabled=true;state.textContent='Не удалось прочитать состояние: '+e;});}
     function label(v){var a=v.indexOf('#');try{return a>=0?decodeURIComponent(v.slice(a+1)):'без примечания';}catch(e){return 'без примечания';}}
+    function renameKey(index,link){
+        var field=E('input',{type:'text',maxlength:80,style:'width:100%',value:link.includes('#')?label(link):''});
+        ui.showModal('Название ключа №'+index,[field,E('div',{class:'xs-row'},[
+            E('button',{class:'btn cbi-button-action',click:function(){
+                var name=field.value.trim();
+                var updated=link.split('#')[0]+(name?'#'+encodeURIComponent(name):'');
+                if(updated.length>2048){notify({ok:false,message:'Сократи название ключа.'});return;}
+                ui.hideModal();
+                result(setLink(index,updated),'links');
+            }},'Сохранить название'),
+            E('button',{class:'btn',click:ui.hideModal},'Отмена')
+        ])]);
+    }
+    function loadManualLinks(){
+        return subActive ? Promise.resolve({links:[]}) : linksCall();
+    }
     function renderLinks(values){
         keysLoaded=true;
         links.replaceChildren();metrics={};selectButtons={};
@@ -2617,7 +2679,8 @@ return view.extend({
             remove.disabled=subActive||values.length<=1;input.readOnly=subActive;
             remove.title=values.length<=1?'Нужен хотя бы один ключ':'';
             links.appendChild(E('div',{class:'xs-key'},[
-                E('strong',{},'Ключ '+(i+1)),E('span',{style:'margin-left:10px'},document.createTextNode(label(v))),metrics[i+1],input,selectButtons[i+1],
+                E('strong',{},'Ключ '+(i+1)),E('span',{style:'margin-left:10px'},document.createTextNode(label(v))),
+                E('button',{class:'btn',hidden:subActive,click:function(){renameKey(i+1,v);}},'Переименовать'),metrics[i+1],input,selectButtons[i+1],
                 E('button',{class:'btn',click:function(e){input.type=input.type==='password'?'text':'password';e.currentTarget.textContent=input.type==='password'?'Показать':'Скрыть';}},'Показать'),                E('button',{class:'btn cbi-button-action',style:subActive?'display:none':'margin-right:8px',click:function(){result(setLink(i+1,input.value),'links');}},'Заменить'),
                 remove
             ]));
@@ -2633,13 +2696,15 @@ return view.extend({
     function subRun(action){
         if(latest.busy)return;
         var payload={action:action};
-        if(action==='sub-list'||action==='sub-apply'){
+        if(action==='sub-list'||action==='sub-apply'||action==='sub-import'){
             payload.url=subURL.value.trim();
             if(!(linked&&!payload.url)&&!/^https:\/\//i.test(payload.url)){notify({ok:false,message:'Введи ссылку HTTPS.'});return;}
             if(action==='sub-list'){sourceURL=payload.url;subChoice.hidden=true;}
             else{
                 if(sourceURL!==payload.url||!subSelect.value){notify({ok:false,message:'Загрузите список заново и выберите подключение.'});return;}
-                payload.name=subSelect.value;payload.only=subOnly.checked;
+                payload.name=subSelect.value;
+                payload.only=action==='sub-import'||subOnly.checked;
+                if(action==='sub-import'&&(latest.nodes||[]).length&&!window.confirm('Заменить ручной список всеми ключами выбранного подключения?'))return;
 
             }
         }
@@ -2648,14 +2713,44 @@ return view.extend({
         afterAction=action;subMessage.textContent='Выполняется…';result(subSend(JSON.stringify(payload)));
     }
     function subBtn(text,action){return E('button',{class:'btn',click:function(){subRun(action);}},text);}
-    var refreshSub=subBtn('Обновить сейчас','sub-refresh'),manualSub=subBtn('Ручные VLESS','sub-manual'),
+    var refreshSub=subBtn('Обновить сейчас','sub-refresh'),manualSub=subBtn('Включить ручной список','sub-manual'),
         useSub=subBtn('Включить подписку','sub-use'),forgetSub=subBtn('Удалить подписку','sub-forget');
-    subActions.append(refreshSub,manualSub,useSub,forgetSub);
-    subActions.hidden=true;subChoice.hidden=true;
+    var sourceMode='',extracting=false,hasSaved=false;
+    var sourceTabs=E('div',{class:'xs-row'}),sourceForm=E('div',{class:'xs-key'});
+    var manualTab=E('button',{class:'btn',click:function(){if(!latest.busy)showSource('manual');}},'VLESS-ключи');
+    var subscriptionTab=E('button',{class:'btn',click:function(){if(!latest.busy)showSource('subscription');}},'Подписка');
+    var extract=E('button',{class:'btn',click:function(){showSource('manual',true);}},'Извлечь из подписки');
+    var applySub=subBtn('Применить профиль','sub-apply'),importSub=subBtn('Импортировать ключи','sub-import');
+    var onlyLabel=E('label',{},[subOnly,' Только узлы, без правил профиля']);
+    var help=E('small');
+    function showSource(mode,oneTime,keep){
+        if(!keep){
+            subURL.value='';sourceURL='';subChoice.hidden=true;subOnly.checked=false;
+        }
+        sourceMode=mode;
+        extracting=!!oneTime;
+        var manual=mode==='manual';
+        manualTab.setAttribute('aria-pressed',String(manual));
+        subscriptionTab.setAttribute('aria-pressed',String(!manual));
+        links.hidden=!manual||subActive;
+        extract.hidden=!manual||subActive||extracting;
+        manualSub.hidden=!manual||!subActive;
+        sourceForm.hidden=manual&&!extracting;
+        refreshSub.hidden=manual||!subActive||!linked;
+        useSub.hidden=manual||subActive||!hasSaved;
+        forgetSub.hidden=manual||(!subActive&&!hasSaved);
+        onlyLabel.hidden=extracting;
+        applySub.hidden=extracting;
+        importSub.hidden=!extracting;
+        help.textContent=extracting?'Разовый импорт всех узлов выбранного подключения. Ссылка не сохраняется.':'Выбери подключение. Активная подписка обновляется дважды в сутки.';
+    }
+    sourceTabs.append(subscriptionTab,manualTab);
+    subActions.append(refreshSub,manualSub,useSub,forgetSub,extract);
+    subChoice.hidden=true;
     subURL.addEventListener('input',function(){subChoice.hidden=true;});
-    subChoice.append(subSelect,E('label',{style:'display:block;margin:8px 0'},[subOnly,' Только ключи, без правил выбора страны']),subBtn('Применить профиль','sub-apply'));
-    subPane.append(subTitle,subMessage,subActions,E('div',{class:'xs-row'},[subURL,subBtn('Загрузить подключения','sub-list')]),subChoice,
-        E('small',{},'HTTPS · Проверка дважды в сутки. Ссылка хранится на роутере и не входит в бэкап. Правила профиля действуют только для PROXY.'));
+    subChoice.append(subSelect,onlyLabel,applySub,importSub);
+    sourceForm.append(help,E('div',{class:'xs-row'},[subURL,subBtn('Загрузить подключения','sub-list')]),subChoice);
+    subPane.append(subTitle,sourceTabs,subActions,sourceForm,subMessage);
     function subLoad(showList){
         return subRead().then(function(v){
             subActive=!!v.active;linked=!!v.linked;hasManual=!!v.manual;
@@ -2663,12 +2758,11 @@ return view.extend({
             var currentName=v.name||'';try{currentName=decodeURIComponent(currentName);}catch(e){}
             subTitle.textContent='Источник подключений · '+(subActive?'Подписка '+currentName+(v.only?' · только ключи':''):'Ручные VLESS');
             subMessage.textContent=v.message||'';
-            subActions.hidden=!subActive&&!v.saved;
-            refreshSub.hidden=!subActive||!v.linked;
-            manualSub.hidden=!subActive;
-            useSub.hidden=subActive||!v.saved;
-            forgetSub.hidden=subActions.hidden;
-            if(showList){
+            hasSaved=!!v.saved;
+            useSub.textContent='Включить подписку · '+currentName;
+            var resetView=!sourceMode||(!showList&&(latest.job||'').startsWith('Готово:'));
+            showSource(resetView?(subActive?'subscription':'manual'):sourceMode,!resetView&&extracting,!resetView);
+            if(showList&&!(latest.job||'').startsWith('Ошибка:')){
                 subSelect.replaceChildren(E('option',{value:''},'Выбери подключение'));
                 (v.options||[]).forEach(function(x){
                     var name=x.name;
@@ -2871,6 +2965,8 @@ return view.extend({
     .xs .xs-danger summary{color:#e0746d}
     .xs input,.xs select,.xs .btn{border-radius:7px}
     .xs .xs-key{padding:14px;margin:10px 0;border:1px solid #8794a455;border-radius:12px;background:#8392a008}
+    .xs .xs-key .xs-row{margin:10px 0}
+    .xs .xs-key input{min-width:0;max-width:100%}
     .xs .xs-key .btn{margin:4px 6px 0 0}
     .xs table td{vertical-align:middle}
     .xs table .btn{margin:3px}
@@ -2882,7 +2978,7 @@ return view.extend({
     function activate(n){
         if(n===1&&!keysLoaded){
             keysLoaded=true;links.textContent='Загружаю ключи…';
-            subLoad(false).then(function(){return linksCall();}).then(function(v){
+            subLoad(false).then(loadManualLinks).then(function(v){
                 if(!Array.isArray(v.links))throw Error('Для просмотра ключей нужен доступ на запись.');
                 renderLinks(v.links);setStatus(latest);
             }).catch(function(e){keysLoaded=false;links.textContent=String(e);});
@@ -2905,7 +3001,7 @@ return view.extend({
 
         ])
     ]);
-    tab('VLESS-ключи',[subPane,E('h3',{},'VLESS-ключи'),E('p',{},'От 1 до 8 ключей. Пауза после ручной смены по умолчанию длится 30 минут и сбрасывается при перезагрузке роутера. Счётчики учитывают проверки и DAT.'),E('button',{class:'btn',click:openHealthSettings},'Проверки узлов и пауза'),links]);
+    tab('Подключения',[subPane,E('button',{class:'btn',click:openHealthSettings},'Проверки узлов и пауза'),links]);
     tab('Маршрутизация',[
         E('div',{class:'xs-line'},[E('h3',{},'Маршрутизация'),E('label',{},['Если нет совпадений ',fallbackSelect])]),
         E('p',{},'Правила общего блока сохраняются, но после применения работают только два других блока. Порядок проверки оставшихся правил — BLOCK → DIRECT → PROXY. Нажми ×, чтобы освободить пункт.'),
@@ -2938,8 +3034,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261222-v34' > "$ROOT/version"
-    echo 2026122234 > "$ROOT/release-sequence"
+    printf '%s\n' '20261222-v35' > "$ROOT/version"
+    echo 2026122235 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -3189,6 +3285,13 @@ set_link_file() {
         if [ "$line_number" -eq "$index" ]; then printf '%s\n' "$link"; else printf '%s\n' "$existing"; fi
         line_number=$((line_number+1))
     done < "$LINKS" > "$tmp"
+    original=$(sed -n "${index}p" "$LINKS")
+    if [ "${original%%#*}" = "${link%%#*}" ] && [ ! -f "$ROOT/subscription.json" ] &&
+       ! { [ -s "$ROOT/profile.json" ] && jq -e 'length>0' "$ROOT/profile.json" >/dev/null; }; then
+        chmod 600 "$tmp"
+        mv "$tmp" "$LINKS"
+        return 0
+    fi
     apply_links "$tmp"
 }
 
@@ -3429,7 +3532,7 @@ install() {
         rm -f "$ROOT/enabled"
         finish_migration
         touch "$ROOT/installed"
-        echo 'Готово. Открой LuCI → Службы → Xray Smart → VLESS-ключи. Добавь подписку или ключ и включи службу.'
+        echo 'Готово. Открой LuCI → Службы → Xray Smart → Подключения. Добавь подписку или ключ и включи службу.'
         return 0
     fi
     touch "$ROOT/enabled"
