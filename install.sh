@@ -315,7 +315,7 @@ node_json() {
     jq -cn --arg index "$index" --arg host "$host" --arg port "$port" \
        --arg uuid "$uuid" --arg flow "$flow" --arg sni "$sni" \
        --arg pbk "$pbk" --arg fp "$fp" --arg sid "$sid" '
-      {tag:("proxy-ru" + $index),protocol:"vless",
+      {tag:("proxy-ru" + (("0"+$index)[-2:])),protocol:"vless",
        settings:{vnext:[{address:$host,port:($port|tonumber),
                           users:[{id:$uuid,encryption:"none",flow:$flow}]}]},
        streamSettings:{network:"tcp",security:"reality",
@@ -327,8 +327,8 @@ validate_links() {
     linkfile=$1
     [ -s "$linkfile" ] || fail 'Нет VLESS-ссылок в бэкапе.'
     node_count=$(awk 'END {print NR+0}' "$linkfile")
-    [ "$node_count" -ge 1 ] && [ "$node_count" -le 8 ] ||
-        fail 'Бэкап должен содержать от 1 до 8 VLESS-ссылок.'
+    [ "$node_count" -ge 1 ] && [ "$node_count" -le 64 ] ||
+        fail 'Бэкап должен содержать от 1 до 64 VLESS-ссылок.'
     i=1
     while IFS= read -r link || [ -n "$link" ]; do
         [ -n "$link" ] || fail "Пустая ссылка №$i"
@@ -544,7 +544,7 @@ smart_ports() {
     echo 0
     [ -s /etc/xray-smart/links.txt ] && [ -f /etc/xray-smart/enabled ] && smart_running || return 0
     preferred=$(cat /tmp/xray-smart-active-node 2>/dev/null || echo 0)
-    awk -v p="$preferred" 'NF && NR<=8 {if(NR==p)print NR;else rest[NR]=1} END{for(i=1;i<=8;i++)if(rest[i])print i}' /etc/xray-smart/links.txt |
+    awk -v p="$preferred" 'NF && NR<=64 {if(NR==p)print NR;else rest[NR]=1} END{for(i=1;i<=64;i++)if(rest[i])print i}' /etc/xray-smart/links.txt |
     while read -r slot; do
         [ "$(smart_remaining "$slot")" -ne 0 ] || echo "$((10840+slot))"
     done
@@ -563,7 +563,7 @@ smart_apk() (
     apk "$@" && exit 0
     for via in $(smart_ports); do
         [ "$via" != 0 ] || continue
-        proxy=http://127.0.0.1:$((via+10))
+        proxy=http://127.0.0.1:$((via+160))
         HTTP_PROXY=$proxy HTTPS_PROXY=$proxy http_proxy=$proxy https_proxy=$proxy apk "$@" && exit 0
     done
     exit 1
@@ -676,7 +676,7 @@ enabled=no; running=no; fw=no
 smart_running && running=yes
 nft list table ip xray_smart 2>/dev/null | grep -q tproxy && fw=yes
 active=$(cat /tmp/xray-smart-active-node 2>/dev/null || true)
-case "$active" in [1-8]) ;; *) active=0;;esac
+case "$active" in [1-9]|[1-5][0-9]|6[0-4]) ;; *) active=0;;esac
 echo "Включено=$enabled процесс=$running TPROXY=$fw активный=$active"
 if [ "$enabled" = yes ]; then
  [ "$running" = yes ] || warn 'Служба включена, процесс не работает.'
@@ -724,7 +724,7 @@ fi
 if [ -s /tmp/xray-smart-dat-memory ]; then echo "Последняя проверка Xray для DAT: $(cat /tmp/xray-smart-dat-memory)"; fi
 echo "Последние 200 строк: переключения $(tail -200 "$ROOT/manager.log" 2>/dev/null|grep -c failover), сбои DAT $(tail -200 "$ROOT/manager.log" 2>/dev/null|grep -Ec 'Killed|geo: .*сохранены'), отказы Reality $(tail -200 /tmp/xray-smart-error.log 2>/dev/null|grep -ic 'reality verification failed')"
 count=$(awk 'NF{n++} END{print n+0}' "$ROOT/links.txt")
-case "$count" in [1-8]) ;; *) warn 'Нет допустимого списка узлов.';count=0;;esac
+case "$count" in [1-9]|[1-5][0-9]|6[0-4]) ;; *) warn 'Нет допустимого списка узлов.';count=0;;esac
 echo "Узлов $count. Проверка HTTPS 204 через SOCKS. Пауза в секундах."
 if [ "$running" = yes ];then
 index=1
@@ -914,19 +914,19 @@ def fields:
   ([.domain,.ip]|all(.[];.==null or (type=="array" and length>0 and length<=256 and all(.[];clean)))) and
   (.network==null or .network=="tcp" or .network=="udp" or .network=="tcp,udp" or .network=="udp,tcp") and
   (.port==null or (.port|tostring|length>0 and length<=128 and (explode|all(.[];(.>=48 and .<=57) or .==44 or .==45))));
-def auto: if $count==1 then {outboundTag:"proxy-ru1"} else {balancerTag:"auto-proxy"} end;
+def auto: if $count==1 then {outboundTag:"proxy-ru01"} else {balancerTag:"auto-proxy"} end;
 $profile[0] as $rules |
 if ($profile|length)!=1 or ($rules|type)!="array" or ($rules|length)>128 or (all($rules[]; fields)|not) then error("profile")
 elif ($rules|length)==0 then .
 else
   .outbounds += [{protocol:"loopback",tag:"selected-profile",settings:{inboundTag:"profile-request"}}] |
-  .routing.rules |= map(if (.balancerTag=="auto-proxy" or .outboundTag=="proxy-ru1") and .inboundTag==null then del(.balancerTag)+{outboundTag:"selected-profile"} else . end) |
+  .routing.rules |= map(if (.balancerTag=="auto-proxy" or .outboundTag=="proxy-ru01") and .inboundTag==null then del(.balancerTag)+{outboundTag:"selected-profile"} else . end) |
   .routing.rules = ([$rules[]|.slot as $i|del(.slot)|with_entries(select(.value!=null))|
     .+{type:"field",inboundTag:["profile-request"]}+
       (if $i==0 then {outboundTag:"block"} elif $i<0 or $count==1 then auto else {balancerTag:("country-"+($i|tostring))} end)] +
     [{type:"field",inboundTag:["profile-request"]}+auto] + .routing.rules) |
   if $count>1 then .routing.balancers += [($rules|map(.slot)|unique[]) as $i|select($i>0)|
-      {tag:("country-"+($i|tostring)),selector:[("proxy-ru"+($i|tostring))],strategy:{type:"random"}}] else . end
+      {tag:("country-"+($i|tostring)),selector:[("proxy-ru"+(("0"+($i|tostring))[-2:]))],strategy:{type:"random"}}] else . end
 end
 XRAY_PROFILE
     cat > "$SYSTEM/subscription.jq" <<'XRAY_SUB_PARSER'
@@ -979,7 +979,7 @@ def profile:
     {name:([.remarks,.remark,.name,.ps,.title,$nodes[0].tag,"Xray"]|map(select(nameok))|first),
      links:$supported,skipped:$skipped,
      issue:(if ($supported|length)==0 then "Нет совместимых VLESS"
-            elif ($supported|length)>8 then "Более 8 узлов" else null end),
+            elif ($supported|length)>64 then "Более 64 узлов" else null end),
      rules:($rules|map(select(.!=null))),encoded:false,
      complex:($skipped>0 or any($rules[]?; .!=null and any(.domain[]?,.ip[]?;ascii_downcase|startswith("geosite:") or startswith("geoip:") or startswith("regexp:") or startswith("ext:"))) or ($rules|index(null))!=null or ((.routing.balancers // [])|length)>0 or .routing.script!=null or
        any(.outbounds[];.protocol!="vless" and .protocol!="blackhole" and .protocol!="freedom"))}
@@ -998,7 +998,7 @@ def unavailable($reason):
     if all(.links[];type=="string" and length<=2048 and (explode|all(.[];.>=32 and .!=127)))
     then . else .links=[] | .issue="Недопустимая ссылка" end] |
 select(length>0 and length<=256) |
-if length>1 and length<=8 and all(.[];.encoded and .issue==null) then
+if length>1 and length<=64 and all(.[];.encoded and .issue==null) then
   [{name:"Все узлы VLESS",links:[.[].links[]],rules:[],complex:false,encoded:false,group:true}] + .
 else . end
 XRAY_SUB_PARSER
@@ -1166,7 +1166,7 @@ if jq -e '.device!=null' "$input" >/dev/null; then
             (explode|all(.[];(.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122) or .==45 or .==61));
         def field: type=="string" and length<=80 and
             (explode|all(.[];.>=32 and .<=126 and .!=34 and .!=92));
-        .device | select(type=="object" and (.id|identifier)) |
+        .device | select(type=="object" and (.id=="" or (.id|identifier))) |
         {id,model:(.model // ""),os:(.os // ""),version:(.version // "")} |
         select((.model|field) and (.os|field) and (.version|field))
     ' "$input" > "$work/device" 2>/dev/null || stop 'Проверь HWID и параметры устройства.'
@@ -1175,17 +1175,18 @@ if jq -e '.device!=null' "$input" >/dev/null; then
         | to_entries[] | select(.value!="") | "header = "+((.key+": "+.value)|tojson)
     ' "$work/device" >> "$work/curl"
 else
-    stop 'Укажи свой HWID в разделе «Подключения» и заново примени профиль.'
+    stop 'Открой «Подключения» и заново примени профиль с параметрами устройства.'
 fi
 
 trace=/tmp/xray-smart-sub-trace
 host_id=$(jq -er '.url|split("/")[2]|ascii_downcase' "$input" | sha256sum | cut -d ' ' -f1)
-client=$(jq -er '
+jq -er '
     (.userAgent // "") |
     select(type=="string" and length<=256 and (explode|all(.[];.>=32 and .<=126))) |
     select(startswith(" ")==false and endswith(" ")==false)
-' "$input" 2>/dev/null) || stop 'Проверь User-Agent. Допускается до 256 печатных символов ASCII.'
-request_id=$( { cat "$work/curl"; printf '%s' "$client"; } | sha256sum | cut -d ' ' -f1)
+' "$input"  >/dev/null 2>&1 || stop 'Проверь User-Agent. Допускается до 256 печатных символов ASCII.'
+jq -r '"user-agent = "+((.userAgent // "")|tojson)' "$input" >> "$work/curl"
+request_id=$(sha256sum "$work/curl" | cut -d ' ' -f1)
 best_rank=0
 failure='Сервер подписки недоступен.'
 record_failure(){
@@ -1205,7 +1206,7 @@ fetch_subscription(){
         fi
     fi
     set -- --globoff --connect-timeout 10 --max-time 35 --max-filesize 524288 --max-redirs "$redirects" \
-        --user-agent "$client" --header 'Accept: application/json, text/plain, */*' --dump-header "$work/headers"
+        --header 'Accept: application/json, text/plain, */*' --dump-header "$work/headers"
     for via in $(smart_ports); do
         if [ "$via" = 0 ]; then
             path_name='Напрямую'
@@ -1258,7 +1259,7 @@ fetch_subscription(){
             return 0
         fi
         if jq -e 'type=="object" or type=="array"' "$work/body" >/dev/null 2>&1; then
-            record_failure 5 'Получен JSON. Нужен профиль с 1–8 узлами VLESS Reality TCP Vision.'
+            record_failure 5 'Получен JSON. Нужен профиль с 1–64 узлами VLESS Reality TCP Vision.'
         elif head -c 512 "$work/body" | grep -qiE '<html|<!doctype html'; then
             record_failure 4 'Получена HTML-страница. Проверь прямую ссылку подписки.'
         else
@@ -1296,7 +1297,7 @@ if [ "$mode" = sub-list ]; then
 fi
 jq -ec --slurpfile pick "$input" '[.[]|select(.name==$pick[0].name)]|select(length==1)|.[0]' "$work/options" > "$work/selected" || stop 'Имя отсутствует или повторяется. Обнови список подключений.'
 if jq -e '.issue!=null' "$work/selected" >/dev/null; then
-    stop 'Профиль требует от 1 до 8 совместимых VLESS Reality TCP Vision.'
+    stop 'Профиль требует от 1 до 64 совместимых VLESS Reality TCP Vision.'
 fi
 if jq -e '(.skipped // 0)>0' "$work/selected" >/dev/null; then
     case "$mode" in
@@ -1323,8 +1324,8 @@ if [ "$mode" = sub-import ]; then
 fi
 device_file=/dev/null
 [ ! -s "$work/device" ] || device_file=$work/device
-jq -c --arg client "$client" --slurpfile selected "$work/selected" --slurpfile device "$device_file" '
-    {url,name,userAgent:$client,only:(.only==true),hwid:true}
+jq -c --slurpfile selected "$work/selected" --slurpfile device "$device_file" '
+    {url,name,userAgent:(.userAgent // ""),only:(.only==true),hwid:(($device[0].id // "")!="")}
     + (if ($device|length)>0 then {device:$device[0]} else {} end)
     + (if ($selected[0].skipped // 0)>0 then {skipped:$selected[0].skipped} else {} end)
 ' "$input" > "$work/meta"
@@ -1341,7 +1342,7 @@ XRAY_SUB
 # $routes, $nodes, $has_geo, $node_count and $assets are supplied by the renderer.
 def target($action):
   if $action == "proxy" then
-    if $node_count == 1 then {outboundTag:"proxy-ru1"} else {balancerTag:"auto-proxy"} end
+    if $node_count == 1 then {outboundTag:"proxy-ru01"} else {balancerTag:"auto-proxy"} end
   else {outboundTag:$action} end;
 def rules_for($action):
   $routes[0][$action] as $g |
@@ -1357,9 +1358,9 @@ def rules_for($action):
 .policy.system={statsOutboundUplink:true,statsOutboundDownlink:true} |
 .api={tag:"smart-api",listen:"127.0.0.1:10085",services:["StatsService","RoutingService"]} |
 .inbounds += [range(1;$node_count+1) | {tag:("probe-ru"+tostring),listen:"127.0.0.1",port:(10840+.),protocol:"socks",settings:{auth:"noauth",udp:false}}] |
-.inbounds += [range(1;$node_count+1) | {tag:("packages-ru"+tostring),listen:"127.0.0.1",port:(10850+.),protocol:"http",settings:{}}] |
+.inbounds += [range(1;$node_count+1) | {tag:("packages-ru"+tostring),listen:"127.0.0.1",port:(11000+.),protocol:"http",settings:{}}] |
 .routing.domainStrategy="IPOnDemand" |
-.routing.rules = ([{type:"field",inboundTag:["bootstrap-dns"],outboundTag:"direct"}] + [range(1;$node_count+1) | {type:"field",inboundTag:[("probe-ru"+tostring),("packages-ru"+tostring)],outboundTag:("proxy-ru"+tostring)}] +
+.routing.rules = ([{type:"field",inboundTag:["bootstrap-dns"],outboundTag:"direct"}] + [range(1;$node_count+1) | {type:"field",inboundTag:[("probe-ru"+tostring),("packages-ru"+tostring)],outboundTag:("proxy-ru"+(("0"+tostring)[-2:]))}] +
   rules_for("block") + rules_for("direct") + rules_for("proxy") +
   [{type:"field",network:"tcp,udp"} + target($routes[0].fallback // "direct")]) |
 if $node_count == 1 then del(.routing.balancers,.observatory)
@@ -1962,7 +1963,7 @@ jq -n --argjson github "$github" --slurpfile pauses "$work/pauses" --argjson act
     --arg last "$(cat "$ROOT/last-geo-update" 2>/dev/null || echo 'ещё не обновлялись')" \
     --arg job "$(head -c 1024 /tmp/xray-smart-job-status 2>/dev/null || true)" \
     --arg restore "$(cat "$ROOT/restore-status" 2>/dev/null || true)" '
-    def bytes($i;$direction): ([($stats[0].stat // [])[] | select(.name == ("outbound>>>proxy-ru"+($i|tostring)+">>>traffic>>>"+$direction)) | ((.value|tonumber?) // 0)]|add // 0);
+    def bytes($i;$direction): ([($stats[0].stat // [])[] | select(.name == ("outbound>>>proxy-ru"+(("0"+($i|tostring))[-2:])+">>>traffic>>>"+$direction)) | ((.value|tonumber?) // 0)]|add // 0);
     {core_checked:$core_checked,core_offer:$core_offer,dat_phase:$dat_phase,dat_check:$dat_check,github:$github,active_node:$active,running:$running,enabled:$enabled,intercept:$intercept,degraded:$degraded,busy:$busy,
      core_update_message:$core_message,routes_pending:($pending=="yes"),manager_version:$manager,core:$core,last_update:$last,job:$job,restore_status:$restore,
      nodes:[range(1;$count+1) as $i | {index:$i,pause:($pauses[$i-1] // 0),delay:($probes|split("\n")|.[$i-1]),upload:bytes($i;"uplink"),download:bytes($i;"downlink")}]} '
@@ -2077,7 +2078,7 @@ restore_backup() {
     if [ "$source" = "$ROOT/backup/before-manager-update.json" ]; then limit=262144; fi
     [ -s "$source" ] && [ "$(wc -c < "$source")" -le "$limit" ] || { say 'Бэкап пустой или превышает допустимый размер.'; return 1; }
     jq -e 'type=="object" and .format=="xray-smart-backup" and (.version==1 or .version==2) and
-        (.settings.enabled|type=="boolean") and (.links|type=="array" and length>=1 and length<=8 and all(.[];
+        (.settings.enabled|type=="boolean") and (.links|type=="array" and length>=1 and length<=64 and all(.[];
         type=="string" and length<=2048 and startswith("vless://") and (contains("\n")|not) and (contains("\r")|not)))' "$source" >/dev/null || return 1
     [ ! -d /tmp/xray-smart-update.lock ] && [ ! -d /tmp/xray-smart-core.lock ] || { say 'Дождись текущего обновления.'; return 1; }
     mkdir /tmp/xray-smart-restore.lock 2>/dev/null || { say 'Восстановление уже идёт.'; return 1; }
@@ -2143,7 +2144,7 @@ restore_backup() {
         {active:(if .subscription!=null then (.subscription|meta) else null end),
          saved:(if $saved==null then null else {links:$saved.links,profile:$saved.profile,meta:($saved.meta|meta)} end),
          manual:(.manual_links // [])} |
-        def list: type=="array" and length<=8 and all(.[];type=="string" and length<=2048 and startswith("vless://") and (contains("\n")|not) and (contains("\r")|not));
+        def list: type=="array" and length<=64 and all(.[];type=="string" and length<=2048 and startswith("vless://") and (contains("\n")|not) and (contains("\r")|not));
         select((.manual|list) and (.saved==null or ((.saved.links|list and length>0) and (.saved.profile|type=="array"))) and
                (.active==null or .saved==null))' "$source" > "$work/sources"
     jq -r '.manual[]' "$work/sources" > "$work/manual-links.txt"
@@ -2315,9 +2316,9 @@ fi
 printf '%s\n' "$pid" > /tmp/xray-smart-health-pid
 printf '%s\n' "$((now+active_interval))" > /tmp/xray-smart-health-next
 count=$(awk 'NF{n++}END{print n+0}' "$ROOT/links.txt")
-case "$count" in [1-8]) ;; *) smart_detach;exit 1;;esac
+case "$count" in [1-9]|[1-5][0-9]|6[0-4]) ;; *) smart_detach;exit 1;;esac
 current=$(cat /tmp/xray-smart-active-node 2>/dev/null || echo 0)
-case "$current" in [1-8]) [ "$current" -le "$count" ] || current=0;;*)current=0;;esac
+case "$current" in [1-9]|[1-5][0-9]|6[0-4]) [ "$current" -le "$count" ] || current=0;;*)current=0;;esac
 cp "$ROOT/links.txt" "$work/links"
 probe(){
  if { [ "$target" != "$1" ] && [ "$(smart_remaining "$1")" -gt 0 ]; } || { [ "$manual" = 1 ] && [ "$(smart_id "$1")" = "$previous_id" ]; }; then
@@ -2335,6 +2336,20 @@ probe(){
  else echo 'нет ответа' > "/tmp/xray-smart-node-probe-$index";fi
  touch "$work/done-$index"
 }
+# Eight workers keep probe memory bounded even for large subscriptions.
+probe_pool(){
+ worker=1
+ while [ "$worker" -le 8 ] && [ "$worker" -le "$count" ];do
+  (
+   next=$worker
+   while [ "$next" -le "$count" ];do
+    [ -f "$work/done-$next" ] || probe "$next"
+    next=$((next+8))
+   done
+  ) &
+  worker=$((worker+1))
+ done
+}
 apply(){
  chosen=$1;reason=$2
  [ -f "$ROOT/enabled" ] && [ "$(pidof xray 2>/dev/null || true)" = "$pid" ] && cmp -s "$ROOT/links.txt" "$work/links" || return 1
@@ -2345,10 +2360,10 @@ apply(){
     if [ "$(smart_remaining "$slot")" -gt 0 ] || { [ "$manual" = 1 ] && [ "$(smart_id "$slot")" = "$previous_id" ]; } ||
        { [ -f "$work/done-$slot" ] && [ ! -f "$work/value-$slot" ]; } ||
        { [ ! -f "$work/done-$slot" ] && [ "$(cat "/tmp/xray-smart-node-probe-$slot" 2>/dev/null || true)" = 'нет ответа' ]; };then route=$chosen;fi
-    /usr/bin/xray api bo --server=127.0.0.1:10085 -b "country-$slot" "proxy-ru$route" > "$work/api" 2>&1 || return 1
+    /usr/bin/xray api bo --server=127.0.0.1:10085 -b "country-$slot" "proxy-ru$(printf %02d "$route")" > "$work/api" 2>&1 || return 1
    done
   fi
-  /usr/bin/xray api bo --server=127.0.0.1:10085 -b auto-proxy "proxy-ru$chosen" > "$work/api" 2>&1 || return 1
+  /usr/bin/xray api bo --server=127.0.0.1:10085 -b auto-proxy "proxy-ru$(printf %02d "$chosen")" > "$work/api" 2>&1 || return 1
  fi
  if [ "$current" != "$chosen" ];then
   printf '%s failover: ключ %s → ключ %s (%s)\n' "$(date -Iseconds)" "$current" "$chosen" "$reason" >> "$ROOT/manager.log"
@@ -2370,7 +2385,7 @@ best_ready(){
  [ "$best" -gt 0 ]
 }
 if [ "$target" != 0 ]; then
- case "$target" in [1-8]) ;; *) exit 2 ;; esac
+ case "$target" in [1-9]|[1-5][0-9]|6[0-4]) ;; *) exit 2 ;; esac
  [ "$target" -le "$count" ] || abort_check 'Ключ больше не существует. Обнови список.'
  probe "$target"
  [ -f "$work/value-$target" ] || abort_check "Ключ №$target не прошёл проверку HTTPS. Переключение отменено."
@@ -2389,8 +2404,7 @@ if [ "$manual" = 1 ]; then
  [ "$count" -ge 2 ] || abort_check 'Добавь второй VLESS-ключ.'
  [ "$current" -gt 0 ] && [ "$pid" = "$oldpid" ] || abort_check 'Нет активного ключа. Дождись проверки.'
  previous_id=$(smart_id "$current")
- i=1
- while [ "$i" -le "$count" ]; do probe "$i" & i=$((i+1)); done
+ probe_pool
  wait
  best_ready || abort_check 'Нет доступной замены. Текущий ключ сохранён.'
  minutes=$(setting pause_minutes 30)
@@ -2416,13 +2430,12 @@ last_reserve=$(cat /tmp/xray-smart-reserve-last 2>/dev/null || echo 0)
 if [ "$current_ok" = yes ] && [ $((now-last_reserve)) -lt "$reserve_interval" ];then
  apply "$current" 'узел отвечает' && exit 0
 else
- i=1
- while [ "$i" -le "$count" ];do [ -f "$work/done-$i" ] || probe "$i" & i=$((i+1));done
+ probe_pool
  echo "$now" > /tmp/xray-smart-reserve-last
  # On failure/startup choose the first confirmed working candidate; no latency hopping within this round.
  if [ "$current_ok" != yes ];then
   round=0;selected=no
-  while [ "$round" -lt 8 ];do
+  while [ "$round" -lt $((8*((count+7)/8))) ];do
    if best_ready && apply "$best" 'отказ или запуск';then selected=yes;break;fi
    [ "$(find "$work" -name 'done-*' | wc -l)" -lt "$count" ] || break
    sleep 1;round=$((round+1))
@@ -2573,7 +2586,7 @@ return {
     }},
     setLink:{args:{index:0,link:''},call:function(req) {
         let i=req.args.index, v=req.args.link;
-        if (type(i)!='int'||i<1||i>8||type(v)!='string'||length(v)>2048||!match(v,/^vless:\/\/[^\r\n]+$/)) return {ok:false,message:'Нужна однострочная VLESS-ссылка.'};
+        if (type(i)!='int'||i<1||i>64||type(v)!='string'||length(v)>2048||!match(v,/^vless:\/\/[^\r\n]+$/)) return {ok:false,message:'Нужна однострочная VLESS-ссылка.'};
         return queued('set-link',v+'\n',i);
     }},
     addLink:{args:{link:''},call:function(req) {
@@ -2583,12 +2596,12 @@ return {
     }},
     selectLink:{args:{index:0},call:function(req) {
         let i=req.args.index;
-        if (type(i)!='int'||i<1||i>8) return {ok:false,message:'Неверный номер ключа.'};
+        if (type(i)!='int'||i<1||i>64) return {ok:false,message:'Неверный номер ключа.'};
         return queued('select-link',null,i);
     }},
     deleteLink:{args:{index:0},call:function(req) {
         let i=req.args.index;
-        if (type(i)!='int'||i<1||i>8) return {ok:false,message:'Неверный номер ключа.'};
+        if (type(i)!='int'||i<1||i>64) return {ok:false,message:'Неверный номер ключа.'};
         return queued('delete-link',null,i);
     }},
     setCategories:{args:{data:''},call:function(req) {
@@ -2633,7 +2646,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261222-v41';
+var UI_VERSION='20261222-v42';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -2856,7 +2869,7 @@ return view.extend({
         });
         var input=E('input',{type:'password',placeholder:'vless://…',autocomplete:'off',style:'width:min(100%,650px);margin:8px 0'});
         var add=E('button',{class:'btn cbi-button-action',click:function(){result(addLink(input.value),'links');}},'+ Добавить');
-        if(subActive)return;add.disabled=values.length>=8;
+        if(subActive)return;add.disabled=values.length>=64;
         links.appendChild(E('div',{},[input,add]));
     }
     var subRead=call('subscription'),subSend=call('subscriptionAction',['data']);
@@ -2874,8 +2887,12 @@ return view.extend({
             }
             var device={};
             Object.keys(deviceInputs).forEach(function(k){device[k]=deviceInputs[k].value.trim();});
-            payload.useSavedDevice=!!(savedDevice&&!payload.url&&!device.id);
-            if(!payload.useSavedDevice&&!/^[A-Za-z0-9=-]{10,64}$/.test(device.id)){
+            payload.useSavedDevice=!!(savedDevice&&savedDevice.hasID&&!payload.url&&!device.id);
+            var parts=/^(.+?)\s+([0-9][^\s]*)$/.exec(device.platform);
+            device.os=parts?parts[1]:device.platform;
+            device.version=parts?parts[2]:'';
+            delete device.platform;
+            if(device.id&&!/^[A-Za-z0-9=-]{10,64}$/.test(device.id)){
                 notify({ok:false,message:'HWID от 10 до 64 символов. Допустимы латинские буквы, цифры, дефис и знак равенства.'});
                 return;
             }
@@ -2912,7 +2929,7 @@ return view.extend({
     var onlyLabel=E('label',{},[subOnly,' Только узлы, без правил профиля']);
     var savedAgent='',agentEdited=false;
     var agentInput=E('input',{type:'text',maxlength:256,autocomplete:'off',spellcheck:false,
-        placeholder:'Необязательно',style:'flex:1 1 220px;min-width:0'});
+        placeholder:'Вся строка целиком, например App/1.0/ios/12345',style:'flex:1 1 220px;min-width:0'});
     agentInput.addEventListener('input',function(){
         agentEdited=true;
         invalidateChoice();
@@ -2925,6 +2942,7 @@ return view.extend({
             invalidateChoice();
         }},'Очистить')
     ]);
+    var advanced=E('details',{style:'margin:8px 0'},[E('summary',{},'Дополнительно · HWID')]);
     var savedDevice=null;
     var deviceInputs={},deviceFields=E('div',{class:'xs-device',style:'margin:12px 0'});
     function deviceInput(key,title,hint){
@@ -2932,20 +2950,19 @@ return view.extend({
             maxlength:key==='id'?64:80,placeholder:hint,style:'width:100%;box-sizing:border-box'});
         deviceInputs[key]=field;
         field.addEventListener('input',function(){field.edited=true;invalidateChoice();});
-        deviceFields.appendChild(E('label',{},[title,field]));
+        (key==='id'?advanced:deviceFields).appendChild(E('label',{},[title,field]));
     }
-    deviceInput('id','HWID','Идентификатор устройства');
+    deviceInput('id','HWID','Только если требует провайдер');
     deviceInput('model','Модель','Необязательно');
-    deviceInput('os','ОС','Необязательно');
-    deviceInput('version','Версия ОС','Необязательно');
+    deviceInput('platform','Платформа','Например, iOS 27.6.1');
     function invalidateChoice(){
         subChoice.hidden=true;
         sourceURL='';
     }
     function updateDeviceFields(){
         var reuse=savedDevice&&!subURL.value.trim();
-        deviceInputs.id.placeholder=reuse?'Сохранён · введи для замены':'Идентификатор устройства';
-        ['os','model','version'].forEach(function(k){
+        deviceInputs.id.placeholder=reuse&&savedDevice.hasID?'Сохранён · введи для замены':'Только если требует провайдер';
+        ['platform','model'].forEach(function(k){
             if(!deviceInputs[k].edited)deviceInputs[k].value=reuse?savedDevice[k]:'';
         });
     }
@@ -2984,7 +3001,7 @@ return view.extend({
         updateDeviceFields();
     });
     subChoice.append(subSelect,onlyLabel,applySub,importSub);
-    sourceForm.append(help,deviceFields,agentRow,E('div',{class:'xs-row'},[subURL,subBtn('Загрузить подключения','sub-list')]),subChoice);
+    sourceForm.append(help,agentRow,deviceFields,advanced,E('div',{class:'xs-row'},[subURL,subBtn('Загрузить подключения','sub-list')]),subChoice);
     subPane.append(subTitle,sourceTabs,subActions,sourceForm,subMessage);
     function subLoad(showList){
         return subRead().then(function(v){
@@ -2995,7 +3012,7 @@ return view.extend({
             subMessage.textContent=v.message||'';
             hasSaved=!!v.saved;
             savedAgent=v.userAgent||'';
-            savedDevice=v.customDevice?{model:v.deviceModel||'',os:v.deviceOS||'',version:v.deviceVersion||''}:null;
+            savedDevice=v.customDevice?{hasID:!!v.hwid,model:v.deviceModel||'',platform:[v.deviceOS,v.deviceVersion].filter(Boolean).join(' ')}:null;
             useSub.textContent='Включить подписку · '+currentName;
             var resetView=!sourceMode||(!showList&&(latest.job||'').startsWith('Готово:'));
             showSource(resetView?(subActive?'subscription':'manual'):sourceMode,!resetView&&extracting,!resetView);
@@ -3277,8 +3294,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261222-v41' > "$ROOT/version"
-    echo 2026122241 > "$ROOT/release-sequence"
+    printf '%s\n' '20261222-v42' > "$ROOT/version"
+    echo 2026122242 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -3540,7 +3557,7 @@ set_link_file() {
 
 add_link_file() {
     input=$1
-    [ "$(wc -l < "$LINKS")" -lt 8 ] || { echo 'Можно добавить не больше 8 ключей.'; return 1; }
+    [ "$(wc -l < "$LINKS")" -lt 64 ] || { echo 'Можно добавить не больше 64 ключей.'; return 1; }
     [ -f "$input" ] && [ "$(wc -c < "$input")" -le 2049 ] || return 1
     link=$(cat "$input")
     [ "${#link}" -le 2048 ] && [ "$(printf "%s" "$link" | wc -l)" -eq 0 ] || return 1
@@ -3663,7 +3680,7 @@ set_health_settings() {
 case "${1:-}" in
     set-exclusions) set_exclusions "$2" ;;
     set-health-settings) set_health_settings "$2" ;;
-    select-link) case "${2:-}" in [1-8]) XRAY_SELECT=$2 XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh" ;; *) exit 2 ;; esac ;;
+    select-link) case "${2:-}" in [1-9]|[1-5][0-9]|6[0-4]) XRAY_SELECT=$2 XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh" ;; *) exit 2 ;; esac ;;
     switch-link) XRAY_MANUAL=1 sh "$SYSTEM/health.sh" ;;
     manager-check) sh "$SYSTEM/github-update.sh" manual ;;
     dat-check) XRAY_DAT_CHECK=1 XRAY_DAT_BUTTON=1 sh "$SYSTEM/geo-update.sh" ;;
@@ -3822,7 +3839,7 @@ snapshot_settings() (
     sh "$SYSTEM/backup.sh" export - internal > "$tmp/settings"
     jq -ce --arg version "$(cat "$ROOT/version")" '
       select(.format=="xray-smart-backup" and (.version==1 or .version==2)
-        and (.links|type=="array" and length>0 and length<=8)
+        and (.links|type=="array" and length>0 and length<=64)
         and ((.routes // .categories)|type=="object")
         and (.settings.enabled|type=="boolean")) |
       .source_version=$version' "$tmp/settings" > "$dest.new"
