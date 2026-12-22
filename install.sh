@@ -1176,7 +1176,7 @@ host_id=$(jq -er '.url|split("/")[2]|ascii_downcase' "$input" | sha256sum | cut 
 client=$(jq -er '
     (.userAgent // "") |
     select(type=="string" and length<=256 and (explode|all(.[];.>=32 and .<=126))) |
-    if length==0 then "Happ/4.12.0/ios/2606121423535" else select(startswith(" ")==false and endswith(" ")==false) end
+    select(startswith(" ")==false and endswith(" ")==false)
 ' "$input" 2>/dev/null) || stop 'Проверь User-Agent. Допускается до 256 печатных символов ASCII.'
 request_id=$( { cat "$work/curl"; printf '%s' "$client"; } | sha256sum | cut -d ' ' -f1)
 best_rank=0
@@ -2615,7 +2615,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261222-v39';
+var UI_VERSION='20261222-v40';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -2870,16 +2870,20 @@ return view.extend({
     var extract=E('button',{class:'btn',click:function(){showSource('manual',true);}},'Извлечь из подписки');
     var applySub=subBtn('Применить профиль','sub-apply'),importSub=subBtn('Импортировать ключи','sub-import');
     var onlyLabel=E('label',{},[subOnly,' Только узлы, без правил профиля']);
-    var defaultAgent='Happ/4.12.0/ios/2606121423535',savedAgent=defaultAgent;
+    var savedAgent='',agentEdited=false;
     var agentInput=E('input',{type:'text',maxlength:256,autocomplete:'off',spellcheck:false,
-        placeholder:defaultAgent,style:'flex:1 1 220px;min-width:0'});
-    agentInput.addEventListener('input',invalidateChoice);
+        placeholder:'Необязательно',style:'flex:1 1 220px;min-width:0'});
+    agentInput.addEventListener('input',function(){
+        agentEdited=true;
+        invalidateChoice();
+    });
     var agentRow=E('div',{class:'xs-row'},[
         E('label',{class:'xs-row',style:'flex:1 1 300px'},['User-Agent',agentInput]),
         E('button',{class:'btn',type:'button',click:function(){
-            agentInput.value=defaultAgent;
+            agentInput.value='';
+            agentEdited=true;
             invalidateChoice();
-        }},'По умолчанию')
+        }},'Очистить')
     ]);
     var savedDeviceMode='off';
     var savedOption=E('option',{value:'saved'},'Сохранённые данные подписки');
@@ -2919,6 +2923,7 @@ return view.extend({
         if(!keep){
             subURL.value='';sourceURL='';subChoice.hidden=true;subOnly.checked=false;
             deviceMode.value=savedDeviceMode;
+            agentEdited=false;
             agentInput.value=savedAgent;
             Object.keys(deviceInputs).forEach(function(k){deviceInputs[k].value='';});
             updateDeviceFields();
@@ -2945,6 +2950,7 @@ return view.extend({
     subChoice.hidden=true;
     subURL.addEventListener('input',function(){
         invalidateChoice();
+        if(!agentEdited)agentInput.value=subURL.value.trim()?'':savedAgent;
         if(deviceMode.value==='saved'&&subURL.value.trim())deviceMode.value='off';
         updateDeviceFields();
     });
@@ -2959,7 +2965,7 @@ return view.extend({
             subTitle.textContent='Источник подключений · '+(subActive?'Подписка '+currentName+(v.only?' · только ключи':''):'Ручные VLESS');
             subMessage.textContent=v.message||'';
             hasSaved=!!v.saved;
-            savedAgent=v.userAgent||defaultAgent;
+            savedAgent=v.userAgent||'';
             savedDeviceMode=v.customDevice?'saved':v.hwid?'auto':'off';
             useSub.textContent='Включить подписку · '+currentName;
             var resetView=!sourceMode||(!showList&&(latest.job||'').startsWith('Готово:'));
@@ -3238,8 +3244,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261222-v39' > "$ROOT/version"
-    echo 2026122239 > "$ROOT/release-sequence"
+    printf '%s\n' '20261222-v40' > "$ROOT/version"
+    echo 2026122240 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -3793,6 +3799,28 @@ snapshot_settings() (
     mv -f "$dest.new" "$dest"
 )
 
+clear_previous_agent_default() (
+    # v39 wrote its built-in default to metadata, even on untouched forms.
+    [ "$(cat "$ROOT/version" 2>/dev/null)" = '20261222-v39' ] || exit 0
+    [ -s "$SYSTEM/subscription.sh" ] || exit 0
+    old_agent=$(awk -F '"' '/if length==0 then "/ {print $2;exit}' "$SYSTEM/subscription.sh")
+    [ -n "$old_agent" ] || exit 0
+    umask 077
+    for file in "$ROOT/subscription.json" "$ROOT/saved-subscription.json"; do
+        [ -s "$file" ] || continue
+        if jq -e --arg old "$old_agent" '.userAgent==$old or .meta.userAgent==$old' "$file" >/dev/null; then
+            tmp=$(mktemp "$ROOT/.agent.XXXXXX") || exit 1
+            if ! jq -c --arg old "$old_agent" '
+                if .userAgent==$old then del(.userAgent) else . end |
+                if .meta.userAgent==$old then del(.meta.userAgent) else . end
+            ' "$file" > "$tmp" || ! mv -f "$tmp" "$file"; then
+                rm -f "$tmp"
+                exit 1
+            fi
+        fi
+    done
+)
+
 repair_components() {
     [ "$(id -u)" = 0 ] || fail 'Запусти от root.'
     [ -f "$ROOT/installed" ] || fail 'Для первого запуска используй install.'
@@ -3806,6 +3834,7 @@ repair_components() {
     pkg_setup
     if [ -f "$SYSTEM/runtime.sh" ]; then . "$SYSTEM/runtime.sh"; if command -v smart_storage_ready >/dev/null; then smart_storage_ready || fail 'Освободи место перед обновлением.'; fi; fi
     progress '[6/6] Настраиваю компоненты Xray Smart и LuCI'
+    clear_previous_agent_default || fail 'Не удалось обновить настройки User-Agent.'
     install_components
     install_manager
     ensure_assets
