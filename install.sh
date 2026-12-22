@@ -980,10 +980,13 @@ SYSTEM=/usr/libexec/xray-smart
 mode=$1
 input=${2:-/tmp/xray-smart-web-payload}
 meta=$ROOT/subscription.json
+saved=$ROOT/saved-subscription.json
+manual=$ROOT/manual-links.txt
+source_files='links.txt subscription.json profile.json config.json saved-subscription.json manual-links.txt'
 list=/tmp/xray-smart-sub-list
 state=/tmp/xray-smart-sub-status
 if [ "$mode" = daily ]; then
-    [ -s "$meta" ] && [ -f "$ROOT/enabled" ] || exit 0
+    [ -s "$meta" ] && [ -f "$ROOT/enabled" ] && jq -e '(.url|type)=="string"' "$meta" >/dev/null || exit 0
     mkdir /tmp/xray-smart-web-job.lock 2>/dev/null || exit 0
 fi
 work=''
@@ -997,7 +1000,7 @@ finish(){
     trap - EXIT HUP INT TERM
     set +e
     if [ "$changing" = yes ];then
-        for f in links.txt subscription.json profile.json config.json;do
+        for f in $source_files;do
             if [ -f "$work/old/$f" ];then cp -p "$work/old/$f" "$ROOT/$f";else rm -f "$ROOT/$f";fi
         done
         if [ -f "$ROOT/enabled" ];then /etc/init.d/xray-smart restart >/dev/null 2>&1;fi
@@ -1024,26 +1027,86 @@ begin_change(){
     held=yes
     [ ! -d /tmp/xray-smart-update.lock ] || stop 'Дождись обновления DAT.'
     mkdir "$work/old"
-    for f in links.txt subscription.json profile.json config.json;do
+    for f in $source_files;do
         [ ! -f "$ROOT/$f" ] || cp -p "$ROOT/$f" "$work/old/$f"
     done
     changing=yes
 }
+has_profile(){
+    [ -f "$meta" ] || { [ -s "$ROOT/profile.json" ] && jq -e 'length>0' "$ROOT/profile.json" >/dev/null; }
+}
+prepare_source(){
+    XRAY_PROFILE_FILE=$work/rules sh "$SYSTEM/installer.sh" render "$work/links" > "$work/check" 2>&1 ||
+        stop 'Конфигурация источника отклонена. Прежний источник сохранён.'
+    mv "$work/links" "$ROOT/links.txt"
+}
+activate_subscription(){
+    smart_storage_ready || stop 'Не хватает места.'
+    begin_change
+    if ! has_profile && [ -f "$ROOT/links.txt" ]; then cp "$ROOT/links.txt" "$manual"; fi
+    prepare_source
+    mv "$work/rules" "$ROOT/profile.json"
+    mv "$work/meta" "$meta"
+    rm -f "$saved"
+}
+complete_change(){
+    changing=no
+    release_health
+    rm -f /tmp/xray-smart-pauses /tmp/xray-smart-miss /tmp/xray-smart-node-probe-* /tmp/xray-smart-health-next /tmp/xray-smart-reserve-last /tmp/xray-smart-better-node "$list"
+    if [ -f "$ROOT/enabled" ];then
+        XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh" >/dev/null 2>&1 ||
+            { note "$1 Проверь доступность узлов и перехват LAN."; exit 0; }
+    fi
+    note "$1"
+}
 case "$mode" in
-    daily|sub-refresh) [ -s "$meta" ] || stop 'Нет сохранённой подписки.';input=$meta ;;
+    daily|sub-refresh)
+        [ -s "$meta" ] || stop 'Сначала включи источник «Подписка».'
+        input=$meta ;;
     sub-list|sub-apply)
-        if jq -e '.url==""' "$input" >/dev/null && [ -s "$meta" ];then
-            jq -c --slurpfile previous "$meta" '.url=$previous[0].url' "$input" > "$work/request"
-            input=$work/request
+        if jq -e '.url==""' "$input" >/dev/null;then
+            if [ -s "$meta" ];then
+                jq -c --slurpfile previous "$meta" '.url=$previous[0].url' "$input" > "$work/request"
+                input=$work/request
+            elif [ -s "$saved" ];then
+                jq -c --slurpfile previous "$saved" '.url=$previous[0].meta.url' "$input" > "$work/request"
+                input=$work/request
+            fi
         fi ;;
-    sub-forget)
+    sub-use)
+        [ -s "$saved" ] && ! has_profile || stop 'Нет сохранённого профиля подписки.'
+        jq -r '.links[]' "$saved" > "$work/links"
+        jq -c '.profile' "$saved" > "$work/rules"
+        jq -c '.meta' "$saved" > "$work/meta"
+        activate_subscription
+        complete_change 'Используется сохранённый профиль подписки.'
+        exit 0 ;;
+    sub-manual|sub-forget)
+        if ! has_profile; then
+            [ "$mode" = sub-forget ] || stop 'Ручной список уже используется.'
+            rm -f "$saved" "$list"
+            note 'Сохранённая подписка удалена.'
+            exit 0
+        fi
+        smart_storage_ready || stop 'Не хватает места.'
         begin_change
+        if [ "$mode" = sub-manual ];then
+            jq -cn --rawfile links "$ROOT/links.txt" \
+                --slurpfile profile "$(test -s "$ROOT/profile.json" && echo "$ROOT/profile.json" || echo /dev/null)" \
+                --slurpfile meta "$(test -s "$meta" && echo "$meta" || echo /dev/null)" '
+                {links:($links|split("\n")|map(select(length>0))),profile:($profile[0] // []),meta:($meta[0] // {})}' > "$work/saved"
+        fi
+        if [ -s "$manual" ];then cp "$manual" "$work/links"; else cp "$ROOT/links.txt" "$work/links"; fi
         echo '[]' > "$work/rules"
-        XRAY_PROFILE_FILE=$work/rules sh "$SYSTEM/installer.sh" render "$ROOT/links.txt" > "$work/check" 2>&1 || stop 'Не удалось отключить профиль.'
-        rm -f "$meta" "$ROOT/profile.json" "$list"
-        changing=no
-        release_health
-        note 'Подписка отключена. Текущие ключи оставлены для ручного управления.'
+        prepare_source
+        rm -f "$manual" "$meta" "$ROOT/profile.json"
+        if [ "$mode" = sub-manual ];then
+            mv "$work/saved" "$saved"
+            complete_change 'Используется ручной список VLESS.'
+        else
+            rm -f "$saved"
+            complete_change 'Подписка удалена. Используется ручной список VLESS.'
+        fi
         exit 0 ;;
     *) exit 2 ;;
 esac
@@ -1064,7 +1127,7 @@ case "$mode" in
     sub-list)
         [ "$(wc -c < "$work/public")" -le 48000 ] || stop 'Слишком большой список профилей.'
         mv "$work/public" "$list"
-        note 'Выбери подключение и подтверди замену ключей.'
+        note 'Выбери подключение и примени профиль.'
         exit 0 ;;
 esac
 jq -ec --slurpfile pick "$input" '[.[]|select(.name==$pick[0].name)]|select(length==1)|.[0]' "$work/options" > "$work/selected" || stop 'Имя отсутствует или повторяется. Обнови список подключений.'
@@ -1081,20 +1144,8 @@ if cmp -s "$work/links" "$ROOT/links.txt" && cmp -s "$work/rules" "$ROOT/profile
     note 'Подписка проверена. Изменений нет.'
     exit 0
 fi
-smart_storage_ready || stop 'Не хватает места.'
-begin_change
-    XRAY_PROFILE_FILE=$work/rules sh "$SYSTEM/installer.sh" render "$work/links" > "$work/check" 2>&1 ||
-        stop 'Профиль не прошёл проверку Xray. Прежние ключи сохранены. Можно выбрать «Только ключи».'
-mv "$work/links" "$ROOT/links.txt"
-mv "$work/rules" "$ROOT/profile.json"
-mv "$work/meta" "$meta"
-changing=no
-release_health
-rm -f /tmp/xray-smart-node-probe-* /tmp/xray-smart-health-next /tmp/xray-smart-reserve-last "$list"
-if [ -f "$ROOT/enabled" ];then
-    XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh" >/dev/null 2>&1 || { note 'Профиль сохранён. Проверь доступность узлов и перехват LAN.'; exit 0; }
-fi
-note 'Подписка применена. Локальные правила сохранены.'
+activate_subscription
+complete_change 'Подписка применена. Локальные правила сохранены.'
 XRAY_SUB
     chmod 700 "$SYSTEM/subscription.sh"
     cat > "$SYSTEM/routing.jq" <<'XRAY_ROUTING_JQ'
@@ -1734,7 +1785,7 @@ action=${1:-}
 path=${2:-}
 case "$action" in
     diagnose|manager-check|dat-check|enable|disable|restart|update-geo|uninstall|core-check|core-update|reset-settings|manager-update|switch-link|select-link) ;;
-    sub-list|sub-apply|sub-refresh|sub-forget|set-health-settings|set-exclusions|set-routes|import-backup|add-link|set-link|delete-link) ;;
+    sub-list|sub-apply|sub-refresh|sub-forget|sub-manual|sub-use|set-health-settings|set-exclusions|set-routes|import-backup|add-link|set-link|delete-link) ;;
     *) rmdir /tmp/xray-smart-web-job.lock 2>/dev/null; exit 2 ;;
 esac
 trap 'rm -f /tmp/xray-smart-web-payload; rmdir /tmp/xray-smart-web-job.lock 2>/dev/null || true' EXIT
@@ -1749,7 +1800,7 @@ case "$action" in
             printf 'Готово: %s\n' "$message" > /tmp/xray-smart-job-status
         else echo 'Ошибка: не удалось завершить диагностику.' > /tmp/xray-smart-job-status; fi
         exit "$result" ;;
-    sub-list|sub-apply|sub-refresh|sub-forget)
+    sub-list|sub-apply|sub-refresh|sub-forget|sub-manual|sub-use)
         sh /usr/libexec/xray-smart/subscription.sh "$action" >/dev/null 2>&1; result=$?
         if [ "$result" = 0 ]; then prefix=Готово; else prefix=Ошибка; fi
         printf '%s: %s\n' "$prefix" "$(cat /tmp/xray-smart-sub-status 2>/dev/null || echo 'Проверь подписку.')" > /tmp/xray-smart-job-status
@@ -1816,9 +1867,19 @@ export_backup() {
     [ -f "$ROOT/health-settings.json" ] || ucode "$SYSTEM/health-settings.uc" defaults > "$ROOT/health-settings.json"
     profilefile="$ROOT/profile.json"
     [ -s "$profilefile" ] || profilefile=/dev/null
+    metafile=/dev/null
+    savedfile=/dev/null
+    manualfile=/dev/null
+    [ ! -s "$ROOT/subscription.json" ] || metafile=$ROOT/subscription.json
+    [ ! -s "$ROOT/saved-subscription.json" ] || savedfile=$ROOT/saved-subscription.json
+    [ ! -s "$ROOT/manual-links.txt" ] || manualfile=$ROOT/manual-links.txt
     jq -cn --slurpfile profile "$profilefile" --slurpfile health "$ROOT/health-settings.json" --slurpfile exclusions "$ROOT/exclusions.json" --rawfile links "$ROOT/links.txt" --slurpfile routes "$backup_routes" \
-        --arg date "$(date -Iseconds)" --argjson enabled "$enabled" \
-        '{format:"xray-smart-backup",version:2,profile:($profile[0] // []),created_at:$date,settings:{enabled:$enabled},links:($links|split("\n")|map(select(length>0))),routes:$routes[0],exclusions:$exclusions[0],health_settings:$health[0]}'
+        --slurpfile sub "$metafile" --slurpfile saved "$savedfile" --rawfile manual "$manualfile" \
+        --arg date "$(date -Iseconds)" --argjson enabled "$enabled" --arg scope "${2:-public}" '
+        def links: split("\n")|map(select(length>0));
+        {format:"xray-smart-backup",version:2,profile:($profile[0] // []),created_at:$date,settings:{enabled:$enabled},links:($links|links),routes:$routes[0],exclusions:$exclusions[0],health_settings:$health[0],
+         subscription:($sub[0] // null),saved_subscription:($saved[0] // null),manual_links:($manual|links)}
+        | if $scope=="internal" then . else del(.subscription.url?,.saved_subscription.meta.url?) end'
 }
 restore_backup() {
     smart_storage_ready || return 1
@@ -1838,7 +1899,7 @@ restore_backup() {
         trap - EXIT HUP INT TERM
         if [ "$changed" = yes ] && [ "$success" != yes ]; then
             smart_detach
-            for name in profile.json subscription.json health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
+            for name in profile.json subscription.json saved-subscription.json manual-links.txt health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
                 if [ -f "$work/old/$name" ]; then cp -p "$work/old/$name" "$ROOT/$name"; else rm -f "$ROOT/$name"; fi
             done
             if [ -f "$work/config.json" ]; then cp -p "$work/config.json" "$CONF"; else rm -f "$CONF"; fi
@@ -1863,7 +1924,7 @@ restore_backup() {
     ucode "$SYSTEM/health-settings.uc" validate "$work/health-input.json" "$work/health-settings.json"
     enabled=$(jq -r '.settings.enabled' "$source")
     mkdir -p "$work/old" "$ROOT/geo"
-    for name in profile.json subscription.json health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
+    for name in profile.json subscription.json saved-subscription.json manual-links.txt health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
         [ ! -f "$ROOT/$name" ] || cp -p "$ROOT/$name" "$work/old/$name"
     done
     [ ! -f "$CONF" ] || cp -p "$CONF" "$work/config.json"
@@ -1881,16 +1942,42 @@ restore_backup() {
     jq -c '.profile // []' "$source" > "$work/profile.json"
     XRAY_PROFILE_FILE=$work/profile.json sh "$SYSTEM/installer.sh" candidate "$work/links.txt" "$work/routes.json" "$ROOT/geo/" "$work/bootstrap.json" "$pending"
     XRAY_LOCATION_ASSET="$ROOT/geo" /usr/bin/xray run -test -c "$work/bootstrap.json"
+    scope=public
+    [ "$source" != "$ROOT/backup/before-manager-update.json" ] || scope=internal
+    jq -ce --arg scope "$scope" '
+        def meta:
+            if type!="object" then error("subscription metadata")
+            else {name:(.name // "Из бэкапа"),only:(.only == true)} +
+                (if $scope=="internal" and (.url|type=="string" and startswith("https://")) then {url} else {} end)
+            end;
+        (.saved_subscription // null) as $saved |
+        {active:(if .subscription!=null then (.subscription|meta) else null end),
+         saved:(if $saved==null then null else {links:$saved.links,profile:$saved.profile,meta:($saved.meta|meta)} end),
+         manual:(.manual_links // [])} |
+        def list: type=="array" and length<=8 and all(.[];type=="string" and length<=2048 and startswith("vless://") and (contains("\n")|not) and (contains("\r")|not));
+        select((.manual|list) and (.saved==null or ((.saved.links|list and length>0) and (.saved.profile|type=="array"))) and
+               (.active==null or .saved==null))' "$source" > "$work/sources"
+    jq -r '.manual[]' "$work/sources" > "$work/manual-links.txt"
+    if [ -s "$work/manual-links.txt" ];then sh "$SYSTEM/installer.sh" validate-links "$work/manual-links.txt"; fi
+    if jq -e '.active!=null' "$work/sources" >/dev/null;then
+        jq -c '.active' "$work/sources" > "$work/subscription.json"
+    fi
+    if jq -e '.saved!=null' "$work/sources" >/dev/null;then
+        jq -c '.saved' "$work/sources" > "$work/saved-subscription.json"
+        jq -r '.saved.links[]' "$work/sources" > "$work/saved-links"
+        jq -c '.saved.profile' "$work/sources" > "$work/saved-rules"
+        XRAY_PROFILE_FILE=$work/saved-rules sh "$SYSTEM/installer.sh" candidate "$work/saved-links" "$work/routes.json" "$ROOT/geo/" "$work/saved-config" "$pending"
+    fi
     changed=yes
     smart_detach
     cp "$work/health-settings.json" "$ROOT/health-settings.json"
     cp "$work/exclusions.json" "$ROOT/exclusions.json"
     cp "$work/profile.json" "$ROOT/profile.json"
-    rm -f "$ROOT/subscription.json" /tmp/xray-smart-sub-list /tmp/xray-smart-sub-status
-    if [ "$source" = "$ROOT/backup/before-manager-update.json" ] && jq -e '.subscription != null' "$source" >/dev/null; then
-        jq -ce '.subscription | select((.url|type=="string" and startswith("https://")) and (.name|type=="string") and (.only|type=="boolean"))' "$source" > "$work/subscription.json"
-        cp "$work/subscription.json" "$ROOT/subscription.json"
-    fi
+    for file in subscription.json saved-subscription.json manual-links.txt; do
+        rm -f "$ROOT/$file"
+        [ ! -s "$work/$file" ] || cp "$work/$file" "$ROOT/$file"
+    done
+    rm -f /tmp/xray-smart-sub-list /tmp/xray-smart-sub-status
     cp "$work/links.txt" "$ROOT/links.txt"
     cp "$work/routes.json" "$ROOT/routes.json"
     cp "$work/categories.json" "$ROOT/categories.json"
@@ -1913,7 +2000,7 @@ restore_backup() {
     if [ "$pending" = yes ]; then say 'Категории сохранены и ожидают DAT. Сейчас применены явные домены/IP; обнови DAT отдельно.'; fi
 }
 case "${1:-}" in
-    export) export_backup "${2:--}" ;;
+    export) export_backup "${2:--}" "${3:-public}" ;;
     restore) [ "$#" -eq 2 ] || exit 2; restore_backup "$2" ;;
     *) exit 2 ;;
 esac
@@ -2321,14 +2408,17 @@ return {
         return queued('set-routes',value,null);
     }},
     subscription:{call:function(){
-        let meta=parse(readfile(root+'subscription.json')||'{}',{});
-        let profile=parse(readfile(root+'profile.json')||'[]',[]);return {active:!!meta.url||length(profile)>0,linked:!!meta.url,name:meta.name||'Из бэкапа',only:!!meta.only,message:trim(readfile('/tmp/xray-smart-sub-status')||''),options:parse(readfile('/tmp/xray-smart-sub-list')||'[]',[])};
+        let activeMeta=readfile(root+'subscription.json');
+        let saved=parse(readfile(root+'saved-subscription.json')||'{}',{});
+        let meta=activeMeta ? parse(activeMeta,{}) : (saved.meta||{});
+        let profile=parse(readfile(root+'profile.json')||'[]',[]);
+        return {active:!!activeMeta||length(profile)>0,saved:!!saved.links,manual:!!trim(readfile(root+'manual-links.txt')||''),linked:!!meta.url,name:meta.name||'Из бэкапа',only:!!meta.only,message:trim(readfile('/tmp/xray-smart-sub-status')||''),options:parse(readfile('/tmp/xray-smart-sub-list')||'[]',[])};
     }},
     subscriptionAction:{args:{data:''},call:function(req){
         let s=req.args.data;
         if(type(s)!='string'||length(s)>8192)return {ok:false,message:'Неверные данные подписки'};
         let b=parse(s,null);
-        if(type(b)!='object'||type(b.action)!='string'||index(['sub-list','sub-apply','sub-refresh','sub-forget'],b.action)<0)return {ok:false,message:'Неверное действие'};
+        if(type(b)!='object'||type(b.action)!='string'||index(['sub-list','sub-apply','sub-refresh','sub-forget','sub-manual','sub-use'],b.action)<0)return {ok:false,message:'Неверное действие'};
         return queued(b.action,s,null);
     }},
     exportBackup:{call:function() {
@@ -2354,7 +2444,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261222-v33';
+var UI_VERSION='20261222-v34';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -2539,7 +2629,7 @@ return view.extend({
     }
     var subRead=call('subscription'),subSend=call('subscriptionAction',['data']);
     var subPane=E('section'),subURL=E('input',{type:'password',autocomplete:'off',spellcheck:false,placeholder:'https://…',style:'flex:1 1 240px'}),
-        subSelect=E('select',{style:'width:100%'}),subOnly=E('input',{type:'checkbox'}),subMessage=E('p'),subTitle=E('strong'),subActions=E('div'),subChoice=E('div'),subActive=false,linked=false,sourceURL='';
+        subSelect=E('select',{style:'width:100%'}),subOnly=E('input',{type:'checkbox'}),subMessage=E('p'),subTitle=E('strong'),subActions=E('div'),subChoice=E('div'),hasManual=false,subActive=false,linked=false,sourceURL='';
     function subRun(action){
         if(latest.busy)return;
         var payload={action:action};
@@ -2550,14 +2640,17 @@ return view.extend({
             else{
                 if(sourceURL!==payload.url||!subSelect.value){notify({ok:false,message:'Загрузите список заново и выберите подключение.'});return;}
                 payload.name=subSelect.value;payload.only=subOnly.checked;
-                if(!window.confirm('Заменить текущий список ключей выбранным профилем? Сохрани ручные ключи на ПК. Маршруты Xray Smart сохранятся.'))return;
+
             }
         }
-        if(action==='sub-forget'&&!window.confirm('Забыть ссылку и правила провайдера? Текущие ключи станут ручными.'))return;
+        if(action==='sub-manual'&&!hasManual&&!window.confirm('Ручной список пуст. Скопировать в него текущие узлы подписки без правил профиля?'))return;
+        if(action==='sub-forget'&&!window.confirm('Удалить сохранённую подписку?'))return;
         afterAction=action;subMessage.textContent='Выполняется…';result(subSend(JSON.stringify(payload)));
     }
     function subBtn(text,action){return E('button',{class:'btn',click:function(){subRun(action);}},text);}
-    subActions.append(subBtn('Обновить сейчас','sub-refresh'),subBtn('Отключить подписку','sub-forget'));
+    var refreshSub=subBtn('Обновить сейчас','sub-refresh'),manualSub=subBtn('Ручные VLESS','sub-manual'),
+        useSub=subBtn('Включить подписку','sub-use'),forgetSub=subBtn('Удалить подписку','sub-forget');
+    subActions.append(refreshSub,manualSub,useSub,forgetSub);
     subActions.hidden=true;subChoice.hidden=true;
     subURL.addEventListener('input',function(){subChoice.hidden=true;});
     subChoice.append(subSelect,E('label',{style:'display:block;margin:8px 0'},[subOnly,' Только ключи, без правил выбора страны']),subBtn('Применить профиль','sub-apply'));
@@ -2565,11 +2658,16 @@ return view.extend({
         E('small',{},'HTTPS · Проверка дважды в сутки. Ссылка хранится на роутере и не входит в бэкап. Правила профиля действуют только для PROXY.'));
     function subLoad(showList){
         return subRead().then(function(v){
-            subActive=!!v.active;linked=!!v.linked;
+            subActive=!!v.active;linked=!!v.linked;hasManual=!!v.manual;
             subURL.placeholder=linked?'Оставь пустым для текущей подписки':'https://…';
             var currentName=v.name||'';try{currentName=decodeURIComponent(currentName);}catch(e){}
-            subTitle.textContent=subActive?'Подписка · '+currentName+(v.only?' · только ключи':''):'Подписка';
-            subMessage.textContent=v.message||'';subActions.hidden=!subActive;subActions.children[0].hidden=!v.linked;
+            subTitle.textContent='Источник подключений · '+(subActive?'Подписка '+currentName+(v.only?' · только ключи':''):'Ручные VLESS');
+            subMessage.textContent=v.message||'';
+            subActions.hidden=!subActive&&!v.saved;
+            refreshSub.hidden=!subActive||!v.linked;
+            manualSub.hidden=!subActive;
+            useSub.hidden=subActive||!v.saved;
+            forgetSub.hidden=subActions.hidden;
             if(showList){
                 subSelect.replaceChildren(E('option',{value:''},'Выбери подключение'));
                 (v.options||[]).forEach(function(x){
@@ -2840,8 +2938,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261222-v33' > "$ROOT/version"
-    echo 2026122233 > "$ROOT/release-sequence"
+    printf '%s\n' '20261222-v34' > "$ROOT/version"
+    echo 2026122234 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -3028,7 +3126,7 @@ repair_dns() (
 
 apply_links() {
     if [ -f "$ROOT/subscription.json" ] || { [ -s "$ROOT/profile.json" ] && jq -e 'length>0' "$ROOT/profile.json" >/dev/null; }; then
-        rm -f "$1"; echo 'Сначала отключи профиль в разделе VLESS.';return 1
+        rm -f "$1"; echo 'Сначала переключись на «Ручные VLESS».';return 1
     fi
     smart_storage_ready || return 1
     candidate=$1
@@ -3174,7 +3272,7 @@ reset_settings() {
     echo '[]' > "$ROOT/exclusions.json"
     rm -rf /tmp/xray-smart-endpoints
     rm -f /tmp/xray-smart-dat-comparison /tmp/xray-smart-dat-phase /tmp/xray-smart-dat-memory /tmp/xray-smart-dat-check /tmp/xray-smart-dat-offer /tmp/xray-smart-active-node
-    rm -f "$ROOT"/subscription.json "$ROOT"/profile.json "$ROOT"/pending-routes.json "$ROOT"/categories.json "$CONF" /tmp/xray-smart-pauses /tmp/xray-smart-sub-* /tmp/xray-smart-node-probe-* /tmp/xray-smart-miss
+    rm -f "$ROOT"/subscription.json "$ROOT"/saved-subscription.json "$ROOT"/manual-links.txt "$ROOT"/profile.json "$ROOT"/pending-routes.json "$ROOT"/categories.json "$CONF" /tmp/xray-smart-pauses /tmp/xray-smart-sub-* /tmp/xray-smart-node-probe-* /tmp/xray-smart-miss
     smart_detach
     echo 'Настройки сброшены.'
 }
@@ -3375,19 +3473,13 @@ snapshot_settings() (
     trap 'rm -rf "$tmp"; rm -f "$dest.new"' EXIT
     trap 'exit 1' HUP INT TERM
     rm -f "$dest.new"
-    sh "$SYSTEM/backup.sh" export - > "$tmp/settings"
-    subfile=/dev/null
-    if [ -f "$ROOT/subscription.json" ]; then
-        subfile=$ROOT/subscription.json
-        jq -e '(.url|type=="string" and startswith("https://")) and (.name|type=="string") and (.only|type=="boolean")' "$subfile" >/dev/null
-    fi
-    jq -sce --slurpfile sub "$subfile" --arg version "$(cat "$ROOT/version")" '
-      select(length==1 and ($sub|length)<=1) | .[0] |
+    sh "$SYSTEM/backup.sh" export - internal > "$tmp/settings"
+    jq -ce --arg version "$(cat "$ROOT/version")" '
       select(.format=="xray-smart-backup" and (.version==1 or .version==2)
         and (.links|type=="array" and length>0 and length<=8)
         and ((.routes // .categories)|type=="object")
         and (.settings.enabled|type=="boolean")) |
-      .source_version=$version | .subscription=($sub[0] // null)' "$tmp/settings" > "$dest.new"
+      .source_version=$version' "$tmp/settings" > "$dest.new"
     [ "$(wc -c < "$dest.new")" -le 262144 ] || exit 1
     jq -e '.format=="xray-smart-backup"' "$dest.new" >/dev/null
     chmod 600 "$dest.new"
