@@ -994,6 +994,8 @@ saved=$ROOT/saved-subscription.json
 manual=$ROOT/manual-links.txt
 source_files='links.txt subscription.json profile.json config.json saved-subscription.json manual-links.txt'
 list=/tmp/xray-smart-sub-list
+preview=/tmp/xray-smart-sub-preview
+cooldown=/tmp/xray-smart-sub-cooldown
 state=/tmp/xray-smart-sub-status
 if [ "$mode" = daily ]; then
     [ -s "$meta" ] && [ -f "$ROOT/enabled" ] && jq -e '(.url|type)=="string"' "$meta" >/dev/null || exit 0
@@ -1062,7 +1064,7 @@ activate_subscription(){
 complete_change(){
     changing=no
     release_health
-    rm -f /tmp/xray-smart-pauses /tmp/xray-smart-miss /tmp/xray-smart-node-probe-* /tmp/xray-smart-health-next /tmp/xray-smart-reserve-last /tmp/xray-smart-better-node "$list"
+    rm -f /tmp/xray-smart-pauses /tmp/xray-smart-miss /tmp/xray-smart-node-probe-* /tmp/xray-smart-health-next /tmp/xray-smart-reserve-last /tmp/xray-smart-better-node "$list" "$preview"
     if [ -f "$ROOT/enabled" ];then
         XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh" >/dev/null 2>&1 ||
             { note "$1 Проверь доступность узлов и перехват LAN."; exit 0; }
@@ -1100,7 +1102,7 @@ case "$mode" in
     sub-manual|sub-forget)
         if ! has_profile; then
             [ "$mode" = sub-forget ] || stop 'Ручной список уже используется.'
-            rm -f "$saved" "$list"
+            rm -f "$saved" "$list" "$preview"
             note 'Сохранённая подписка удалена.'
             exit 0
         fi
@@ -1126,7 +1128,7 @@ case "$mode" in
         exit 0 ;;
     *) exit 2 ;;
 esac
-[ "$mode" != sub-list ] || rm -f "$list"
+[ "$mode" != sub-list ] || rm -f "$list" "$preview"
 # No URL in process arguments, log output or preview responses.
 jq -er '.url | select(type=="string" and startswith("https://") and length<=4096 and
     (explode|all(.[];.>=33 and .<=126 and .!=34 and .!=92 and .!=35)) and
@@ -1168,31 +1170,37 @@ elif jq -e '.hwid==true' "$input" >/dev/null; then
     } >> "$work/curl"
 fi
 
+trace=/tmp/xray-smart-sub-trace
+host_id=$(jq -er '.url|split("/")[2]|ascii_downcase' "$input" | sha256sum | cut -d ' ' -f1)
+request_id=$(sha256sum < "$work/curl" | cut -d ' ' -f1)
 best_rank=0
 failure='Сервер подписки недоступен.'
-trace=/tmp/xray-smart-sub-trace
-: > "$trace"
 record_failure(){
-    printf '%s · %s · %s\n' "$path_name" "$format" "$2" >> "$trace"
+    printf '%s · %s\n' "$path_name" "$2" >> "$trace"
     if [ "$1" -gt "$best_rank" ]; then
         best_rank=$1
         failure="$path_name · $2"
     fi
 }
-got=no
-for via in $(smart_ports); do
-    if [ "$via" = 0 ]; then
-        path_name='Напрямую'
-    else
-        path_name="VLESS №$((via-10840))"
-    fi
-    for format in compatible default; do
-        set -- --globoff --connect-timeout 10 --max-time 35 --max-filesize 524288 --max-redirs "$redirects"
-        if [ "$format" = compatible ]; then
-            set -- "$@" --user-agent 'Happ-compatible/1.0 (Xray Smart; OpenWrt)' \
-                --header 'Accept: application/json, text/plain, */*'
+fetch_subscription(){
+    : > "$trace"
+    now=$(date +%s)
+    if [ -s "$cooldown" ]; then
+        read -r blocked_until blocked_host < "$cooldown" || true
+        if [ "$blocked_host" = "$host_id" ] && [ "$blocked_until" -gt "$now" ]; then
+            stop "HTTP 429 · повтори через $((blocked_until-now)) с."
         fi
-        rm -f "$work/body"
+    fi
+    client='Happ/4.12.0/ios/2606121423535'
+    set -- --globoff --connect-timeout 10 --max-time 35 --max-filesize 524288 --max-redirs "$redirects" \
+        --user-agent "$client" --header 'Accept: application/json, text/plain, */*' --dump-header "$work/headers"
+    for via in $(smart_ports); do
+        if [ "$via" = 0 ]; then
+            path_name='Напрямую'
+        else
+            path_name="VLESS №$((via-10840))"
+        fi
+        rm -f "$work/body" "$work/headers"
         rc=0
         timing='%{http_code} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer}'
         stats=$(XRAY_SUB_DUAL_STACK=1 smart_get "$via" "$@" --config "$work/curl" --write-out "$timing" -o "$work/body" 2>/dev/null) || rc=$?
@@ -1202,7 +1210,12 @@ for via in $(smart_ports); do
                 if [ "$redirects" = 0 ]; then
                     stop 'Для регистрации устройства нужна конечная HTTPS-ссылка без перенаправления.'
                 fi ;;
-            429) stop 'HTTP 429 · сервер ограничил частоту запросов. Повтори позже.' ;;
+            429)
+                retry=$(awk 'tolower($1)=="retry-after:" {gsub(/\r/,"",$2); if($2~/^[0-9]+$/ && length($2)<=8) wait_s=$2} END {print wait_s+0}' "$work/headers" 2>/dev/null || echo 0)
+                [ "$retry" -gt 0 ] || retry=60
+                echo "$(( $(date +%s) + retry )) $host_id" > "$cooldown"
+                record_failure 6 "HTTP 429 · повтори через $retry с."
+                stop "$failure" ;;
             [45][0-9][0-9])
                 record_failure 3 "Сервер подписки вернул HTTP $http."
                 continue ;;
@@ -1221,17 +1234,16 @@ for via in $(smart_ports); do
                         else print "DNS или начало соединения"
                     }')
                     record_failure 1 "Тайм-аут · $phase."
-                    [ "$via" = 0 ] && continue ;;
+                    ;;
                 *) record_failure 1 "Ошибка соединения curl $rc." ;;
             esac
-            break
+            continue
         fi
         if [ ! -s "$work/body" ]; then record_failure 3 'Сервер вернул пустой ответ.'; continue; fi
         [ "$(wc -c < "$work/body")" -le 524288 ] || stop 'Размер подписки превышает 512 КиБ.'
         if jq -Rsec -f "$SYSTEM/subscription.jq" "$work/body" > "$work/options" 2>/dev/null; then
-            printf '%s · %s · профили получены\n' "$path_name" "$format" >> "$trace"
-            got=yes
-            break 2
+            printf '%s · профили получены\n' "$path_name" >> "$trace"
+            return 0
         fi
         if jq -e 'type=="object" or type=="array"' "$work/body" >/dev/null 2>&1; then
             record_failure 5 'Получен JSON. Нужен профиль с 1–8 узлами VLESS Reality TCP Vision.'
@@ -1241,16 +1253,35 @@ for via in $(smart_ports); do
             record_failure 4 'Ответ получен. Не удалось распознать VLESS, Base64 или Xray JSON.'
         fi
     done
-done
-[ "$got" = yes ] || stop "$failure"
-jq -c '[.[]|{name,encoded,complex,count:(.links|length),rules:(.rules|length)}]' "$work/options" > "$work/public"
+    stop "$failure"
+}
+use_preview(){
+    [ -s "$preview" ] || return 1
+    jq -ce --arg request "$request_id" --argjson now "$(date +%s)" '
+        select(.request==$request and .expires>$now) | .options
+    ' "$preview" > "$work/options" 2>/dev/null
+}
 case "$mode" in
-    sub-list)
-        [ "$(wc -c < "$work/public")" -le 48000 ] || stop 'Слишком большой список профилей.'
-        mv "$work/public" "$list"
-        note 'Выбери подключение из списка.'
-        exit 0 ;;
+    sub-apply|sub-import) use_preview || fetch_subscription ;;
+    *) fetch_subscription ;;
 esac
+if [ "$mode" = sub-list ]; then
+    jq -c '[.[]|{name,encoded,complex,count:(.links|length),rules:(.rules|length)}]' "$work/options" > "$work/public"
+    [ "$(wc -c < "$work/public")" -le 48000 ] || stop 'Слишком большой список профилей.'
+    expires=$(( $(date +%s) + 180 ))
+    jq -c --arg request "$request_id" --argjson expires "$expires" '
+        {request:$request,expires:$expires,options:.}
+    ' "$work/options" > "$work/preview"
+    mv "$work/preview" "$preview"
+    mv "$work/public" "$list"
+    (trap - EXIT HUP INT TERM
+     sleep 181
+     if [ -s "$preview" ] && jq -e --argjson end "$expires" '.expires==$end' "$preview" >/dev/null 2>&1; then
+         rm -f "$preview"
+     fi) </dev/null >/dev/null 2>&1 &
+    note 'Выбери подключение из списка.'
+    exit 0
+fi
 jq -ec --slurpfile pick "$input" '[.[]|select(.name==$pick[0].name)]|select(length==1)|.[0]' "$work/options" > "$work/selected" || stop 'Имя отсутствует или повторяется. Обнови список подключений.'
 if [ "$mode" = sub-import ] || jq -e '.only==true' "$input" >/dev/null;then
     echo '[]' > "$work/rules"
@@ -1275,6 +1306,7 @@ jq -c --slurpfile device "$device_file" '
     + (if ($device|length)>0 then {device:$device[0]} else {} end)
 ' "$input" > "$work/meta"
 if cmp -s "$work/links" "$ROOT/links.txt" && cmp -s "$work/rules" "$ROOT/profile.json" && cmp -s "$work/meta" "$meta";then
+    [ "$mode" != sub-apply ] || rm -f "$preview" "$list"
     note 'Подписка проверена. Изменений нет.'
     exit 0
 fi
@@ -2111,7 +2143,7 @@ restore_backup() {
         rm -f "$ROOT/$file"
         [ ! -s "$work/$file" ] || cp "$work/$file" "$ROOT/$file"
     done
-    rm -f /tmp/xray-smart-sub-list /tmp/xray-smart-sub-status
+    rm -f /tmp/xray-smart-sub-list /tmp/xray-smart-sub-status /tmp/xray-smart-sub-preview
     cp "$work/links.txt" "$ROOT/links.txt"
     cp "$work/routes.json" "$ROOT/routes.json"
     cp "$work/categories.json" "$ROOT/categories.json"
@@ -2578,7 +2610,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261222-v37';
+var UI_VERSION='20261222-v38';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -3183,8 +3215,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261222-v37' > "$ROOT/version"
-    echo 2026122237 > "$ROOT/release-sequence"
+    printf '%s\n' '20261222-v38' > "$ROOT/version"
+    echo 2026122238 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -3812,7 +3844,7 @@ uninstall() {
     # Keep a working DNS instead of restoring potentially broken old Podkop settings.
     /etc/init.d/firewall reload >/dev/null 2>&1 || true
     /etc/init.d/dnsmasq restart || true
-    rm -f /tmp/xray-smart-diagnostic.txt /tmp/xray-smart-sub-trace /tmp/xray-smart-dat-comparison /tmp/xray-smart-dat-phase /tmp/xray-smart-dat-memory /tmp/xray-smart-geo-message /tmp/xray-smart-github.json /tmp/xray-smart-pauses /tmp/xray-smart-sub-status /tmp/xray-smart-sub-list
+    rm -f /tmp/xray-smart-diagnostic.txt /tmp/xray-smart-sub-preview /tmp/xray-smart-sub-cooldown /tmp/xray-smart-sub-trace /tmp/xray-smart-dat-comparison /tmp/xray-smart-dat-phase /tmp/xray-smart-dat-memory /tmp/xray-smart-geo-message /tmp/xray-smart-github.json /tmp/xray-smart-pauses /tmp/xray-smart-sub-status /tmp/xray-smart-sub-list
     rm -rf "$ROOT" "$SYSTEM"
     echo 'Менеджер удалён; его конфигурация и правила откатаны. DNS проверка:'
     nslookup -type=A google.com 127.0.0.1 || true
