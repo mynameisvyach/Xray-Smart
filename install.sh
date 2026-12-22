@@ -552,7 +552,8 @@ smart_ports() {
 smart_get() {
     via=$1;shift
     if [ "$via" = 0 ]; then
-        curl -q --proxy '' --noproxy '*' --proto '=https' --proto-redir '=https' -4 -fsSL "$@"
+        if [ "${XRAY_SUB_DUAL_STACK:-0}" != 1 ]; then set -- -4 "$@"; fi
+        curl -q --proxy '' --noproxy '*' --proto '=https' --proto-redir '=https' -fsSL "$@"
     else
         curl -q --proxy '' --noproxy '' --socks5-hostname "127.0.0.1:$via" --proto '=https' --proto-redir '=https' -4 -fsSL "$@"
     fi
@@ -712,6 +713,10 @@ if [ -f "$ROOT/pending-routes.json" ];then routes=$ROOT/pending-routes.json;warn
 jq -c '{fallback:(.fallback|select(.=="proxy" or .=="direct" or .=="block")),counts:([.proxy,.direct,.block]|map([.geosite,.geoip,.domains,.ips]|map(length)))}' "$routes" 2>/dev/null
 echo 'counts: Proxy, Direct, Block. Внутри GeoSite, GeoIP, домены, IP.'
 echo "Исключения $(jq length "$ROOT/exclusions.json" 2>/dev/null), адресов VPN $(jq length /tmp/xray-smart-endpoints/addresses.json 2>/dev/null)"
+if [ -s /tmp/xray-smart-sub-trace ]; then
+    echo 'Последняя загрузка подписки'
+    tail -18 /tmp/xray-smart-sub-trace
+fi
 if [ -s /tmp/xray-smart-dat-comparison ]; then
     jq -r '"Сравнение DAT " + .stamp, (["geosite","geoip"][] as $k | .[$k] |
         "\($k) до → кандидат (байт): \(if .old==null then "?" else ([.old[]]|add // 0) end) → \([.new[]]|add // 0); категорий \(.new|length); пропущено по умолчанию \(.covered|length); 5 крупнейших (байт): \([.new[]]|sort|reverse|.[:5])")' /tmp/xray-smart-dat-comparison || true
@@ -1120,42 +1125,99 @@ esac
 jq -er '.url | select(type=="string" and startswith("https://") and length<=4096 and
     (explode|all(.[];.>=33 and .<=126 and .!=34 and .!=92 and .!=35)) and
     (split("/")[2]|length>0 and (contains("@")|not))) | "url = "+tojson' "$input" > "$work/curl" 2>/dev/null || stop 'Нужна прямая HTTPS-ссылка на подписку.'
+redirects=3
+if jq -e '.hwid==true' "$input" >/dev/null; then
+    # Keep one local seed across upgrades. Scope the public ID to the provider.
+    seed=$ROOT/device-seed
+    if [ ! -s "$seed" ]; then
+        cat /proc/sys/kernel/random/uuid > "$seed.new" && mv "$seed.new" "$seed" ||
+            stop 'Не удалось сохранить ID роутера.'
+    fi
+    [ -s "$seed" ] || stop 'Нет ID роутера.'
+    provider=$(jq -er '.url|split("/")[2]|ascii_downcase' "$input")
+    device_id=$( { cat "$seed"; printf '%s' "$provider"; } | sha256sum | cut -c1-32)
+    [ "${#device_id}" = 32 ] || stop 'Ошибка ID роутера.'
+    # Do not forward the ID to a redirect target.
+    redirects=0
+    {
+        printf 'header = "x-hwid: %s"\n' "$device_id"
+        echo 'header = "x-device-os: Linux"'
+        echo 'header = "x-device-model: OpenWrt"'
+        printf 'header = "x-ver-os: %s"\n' "$(uname -r | tr -cd 'A-Za-z0-9._-')"
+    } >> "$work/curl"
+fi
+
+best_rank=0
+failure='Сервер подписки недоступен.'
+trace=/tmp/xray-smart-sub-trace
+: > "$trace"
+record_failure(){
+    printf '%s · %s · %s\n' "$path_name" "$format" "$2" >> "$trace"
+    if [ "$1" -gt "$best_rank" ]; then
+        best_rank=$1
+        failure="$path_name · $2"
+    fi
+}
 got=no
-failure='Не удалось подключиться к серверу подписки по HTTPS.'
 for via in $(smart_ports); do
+    if [ "$via" = 0 ]; then
+        path_name='Напрямую'
+    else
+        path_name="VLESS №$((via-10840))"
+    fi
     for format in compatible default; do
-        set -- --globoff --connect-timeout 4 --max-time 15 --max-filesize 524288 --max-redirs 3
+        set -- --globoff --connect-timeout 10 --max-time 35 --max-filesize 524288 --max-redirs "$redirects"
         if [ "$format" = compatible ]; then
             set -- "$@" --user-agent 'Happ-compatible/1.0 (Xray Smart; OpenWrt)' \
                 --header 'Accept: application/json, text/plain, */*'
         fi
         rm -f "$work/body"
         rc=0
-        http=$(smart_get "$via" "$@" --config "$work/curl" --write-out '%{http_code}' -o "$work/body" 2>/dev/null) || rc=$?
+        timing='%{http_code} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer}'
+        stats=$(XRAY_SUB_DUAL_STACK=1 smart_get "$via" "$@" --config "$work/curl" --write-out "$timing" -o "$work/body" 2>/dev/null) || rc=$?
+        http=${stats%% *}
+        case "$http" in
+            3[0-9][0-9])
+                if [ "$redirects" = 0 ]; then
+                    stop 'Для регистрации устройства нужна конечная HTTPS-ссылка без перенаправления.'
+                fi ;;
+            429) stop 'HTTP 429 · сервер ограничил частоту запросов. Повтори позже.' ;;
+            [45][0-9][0-9])
+                record_failure 3 "Сервер подписки вернул HTTP $http."
+                continue ;;
+        esac
         if [ "$rc" != 0 ]; then
-            case "$http" in
-                4??|5??) failure="Сервер подписки вернул HTTP $http."; continue ;;
-            esac
             case "$rc" in
                 63) stop 'Размер подписки превышает 512 КиБ.' ;;
-                60) failure='Ошибка проверки сертификата HTTPS.' ;;
-                6) failure='Не удалось определить адрес сервера подписки.' ;;
-                28) failure='Истекло время ожидания ответа подписки.' ;;
+                60) record_failure 2 'Ошибка проверки сертификата HTTPS.' ;;
+                6) record_failure 2 'Ошибка DNS сервера подписки.' ;;
+                28)
+                    phase=$(printf '%s\n' "$stats" | awk '{
+                        if ($5+0>0) print "загрузка ответа"
+                        else if ($4+0>0) print "ожидание ответа HTTP"
+                        else if ($3+0>0) print "подключение через прокси или TLS"
+                        else if ($2+0>0) print "подключение TCP"
+                        else print "DNS или начало соединения"
+                    }')
+                    record_failure 1 "Тайм-аут · $phase."
+                    [ "$via" = 0 ] && continue ;;
+                *) record_failure 1 "Ошибка соединения curl $rc." ;;
             esac
             break
         fi
-        if [ ! -s "$work/body" ]; then failure='Сервер вернул пустой ответ.'; continue; fi
+        if [ ! -s "$work/body" ]; then record_failure 3 'Сервер вернул пустой ответ.'; continue; fi
         [ "$(wc -c < "$work/body")" -le 524288 ] || stop 'Размер подписки превышает 512 КиБ.'
         if jq -Rsec -f "$SYSTEM/subscription.jq" "$work/body" > "$work/options" 2>/dev/null; then
+            printf '%s · %s · профили получены\n' "$path_name" "$format" >> "$trace"
             got=yes
             break 2
         fi
         if jq -e 'type=="object" or type=="array"' "$work/body" >/dev/null 2>&1; then
-            failure='Получен JSON. Нужен профиль с 1–8 узлами VLESS Reality TCP Vision.'
+            record_failure 5 'Получен JSON. Нужен профиль с 1–8 узлами VLESS Reality TCP Vision.'
         elif head -c 512 "$work/body" | grep -qiE '<html|<!doctype html'; then
-            failure='Получена HTML-страница. Проверь прямую ссылку подписки.'
+            record_failure 4 'Получена HTML-страница. Проверь прямую ссылку подписки.'
         else
-            failure='Ответ получен. Не удалось распознать VLESS, Base64 или Xray JSON.'
+            record_failure 4 'Ответ получен. Не удалось распознать VLESS, Base64 или Xray JSON.'
         fi
     done
 done
@@ -1185,7 +1247,7 @@ if [ "$mode" = sub-import ]; then
     complete_change 'Ключи выбранного подключения импортированы в ручной список.'
     exit 0
 fi
-jq -c '{url,name,only:(.only==true)}' "$input" > "$work/meta"
+jq -c '{url,name,only:(.only==true),hwid:(.hwid==true)}' "$input" > "$work/meta"
 if cmp -s "$work/links" "$ROOT/links.txt" && cmp -s "$work/rules" "$ROOT/profile.json" && cmp -s "$work/meta" "$meta";then
     note 'Подписка проверена. Изменений нет.'
     exit 0
@@ -1993,7 +2055,7 @@ restore_backup() {
     jq -ce --arg scope "$scope" '
         def meta:
             if type!="object" then error("subscription metadata")
-            else {name:(.name // "Из бэкапа"),only:(.only == true)} +
+            else {name:(.name // "Из бэкапа"),only:(.only == true),hwid:($scope=="internal" and .hwid==true)} +
                 (if $scope=="internal" and (.url|type=="string" and startswith("https://")) then {url} else {} end)
             end;
         (.saved_subscription // null) as $saved |
@@ -2458,7 +2520,7 @@ return {
         let saved=parse(readfile(root+'saved-subscription.json')||'{}',{});
         let meta=activeMeta ? parse(activeMeta,{}) : (saved.meta||{});
         let profile=parse(readfile(root+'profile.json')||'[]',[]);
-        return {active:!!activeMeta||length(profile)>0,saved:!!saved.links,manual:!!trim(readfile(root+'manual-links.txt')||''),linked:!!meta.url,name:meta.name||'Из бэкапа',only:!!meta.only,message:trim(readfile('/tmp/xray-smart-sub-status')||''),options:parse(readfile('/tmp/xray-smart-sub-list')||'[]',[])};
+        return {active:!!activeMeta||length(profile)>0,saved:!!saved.links,manual:!!trim(readfile(root+'manual-links.txt')||''),linked:!!meta.url,name:meta.name||'Из бэкапа',only:!!meta.only,hwid:!!meta.hwid,message:trim(readfile('/tmp/xray-smart-sub-status')||''),options:parse(readfile('/tmp/xray-smart-sub-list')||'[]',[])};
     }},
     subscriptionAction:{args:{data:''},call:function(req){
         let s=req.args.data;
@@ -2490,7 +2552,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261222-v35';
+var UI_VERSION='20261222-v36';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -2698,6 +2760,7 @@ return view.extend({
         var payload={action:action};
         if(action==='sub-list'||action==='sub-apply'||action==='sub-import'){
             payload.url=subURL.value.trim();
+            payload.hwid=deviceID.checked;
             if(!(linked&&!payload.url)&&!/^https:\/\//i.test(payload.url)){notify({ok:false,message:'Введи ссылку HTTPS.'});return;}
             if(action==='sub-list'){sourceURL=payload.url;subChoice.hidden=true;}
             else{
@@ -2722,6 +2785,9 @@ return view.extend({
     var extract=E('button',{class:'btn',click:function(){showSource('manual',true);}},'Извлечь из подписки');
     var applySub=subBtn('Применить профиль','sub-apply'),importSub=subBtn('Импортировать ключи','sub-import');
     var onlyLabel=E('label',{},[subOnly,' Только узлы, без правил профиля']);
+    var deviceID=E('input',{type:'checkbox'});
+    var deviceLabel=E('label',{style:'display:block;margin:10px 0'},[deviceID,' Отправлять ID роутера (HWID) · может занять одно место в подписке']);
+    deviceID.addEventListener('change',function(){subChoice.hidden=true;sourceURL='';});
     var help=E('small');
     function showSource(mode,oneTime,keep){
         if(!keep){
@@ -2749,7 +2815,7 @@ return view.extend({
     subChoice.hidden=true;
     subURL.addEventListener('input',function(){subChoice.hidden=true;});
     subChoice.append(subSelect,onlyLabel,applySub,importSub);
-    sourceForm.append(help,E('div',{class:'xs-row'},[subURL,subBtn('Загрузить подключения','sub-list')]),subChoice);
+    sourceForm.append(help,deviceLabel,E('div',{class:'xs-row'},[subURL,subBtn('Загрузить подключения','sub-list')]),subChoice);
     subPane.append(subTitle,sourceTabs,subActions,sourceForm,subMessage);
     function subLoad(showList){
         return subRead().then(function(v){
@@ -2759,6 +2825,7 @@ return view.extend({
             subTitle.textContent='Источник подключений · '+(subActive?'Подписка '+currentName+(v.only?' · только ключи':''):'Ручные VLESS');
             subMessage.textContent=v.message||'';
             hasSaved=!!v.saved;
+            if(!sourceMode||(!showList&&(latest.job||'').startsWith('Готово:')))deviceID.checked=!!v.hwid;
             useSub.textContent='Включить подписку · '+currentName;
             var resetView=!sourceMode||(!showList&&(latest.job||'').startsWith('Готово:'));
             showSource(resetView?(subActive?'subscription':'manual'):sourceMode,!resetView&&extracting,!resetView);
@@ -3034,8 +3101,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261222-v35' > "$ROOT/version"
-    echo 2026122235 > "$ROOT/release-sequence"
+    printf '%s\n' '20261222-v36' > "$ROOT/version"
+    echo 2026122236 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -3663,7 +3730,7 @@ uninstall() {
     # Keep a working DNS instead of restoring potentially broken old Podkop settings.
     /etc/init.d/firewall reload >/dev/null 2>&1 || true
     /etc/init.d/dnsmasq restart || true
-    rm -f /tmp/xray-smart-diagnostic.txt /tmp/xray-smart-dat-comparison /tmp/xray-smart-dat-phase /tmp/xray-smart-dat-memory /tmp/xray-smart-geo-message /tmp/xray-smart-github.json /tmp/xray-smart-pauses /tmp/xray-smart-sub-status /tmp/xray-smart-sub-list
+    rm -f /tmp/xray-smart-diagnostic.txt /tmp/xray-smart-sub-trace /tmp/xray-smart-dat-comparison /tmp/xray-smart-dat-phase /tmp/xray-smart-dat-memory /tmp/xray-smart-geo-message /tmp/xray-smart-github.json /tmp/xray-smart-pauses /tmp/xray-smart-sub-status /tmp/xray-smart-sub-list
     rm -rf "$ROOT" "$SYSTEM"
     echo 'Менеджер удалён; его конфигурация и правила откатаны. DNS проверка:'
     nslookup -type=A google.com 127.0.0.1 || true
