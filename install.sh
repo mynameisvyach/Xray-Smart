@@ -1075,13 +1075,19 @@ case "$mode" in
         input=$meta ;;
     sub-list|sub-apply|sub-import)
         if jq -e '.url==""' "$input" >/dev/null;then
-            if [ -s "$meta" ];then
-                jq -c --slurpfile previous "$meta" '.url=$previous[0].url' "$input" > "$work/request"
-                input=$work/request
-            elif [ -s "$saved" ];then
-                jq -c --slurpfile previous "$saved" '.url=$previous[0].meta.url' "$input" > "$work/request"
-                input=$work/request
+            previous=$meta
+            if [ ! -s "$meta" ] && [ -s "$saved" ];then
+                jq -c '.meta' "$saved" > "$work/previous"
+                previous=$work/previous
             fi
+            [ -s "$previous" ] || stop 'Введи ссылку подписки.'
+            jq -ce --slurpfile previous "$previous" '
+                .url=$previous[0].url |
+                if .useSavedDevice==true then .device=($previous[0].device // empty) else . end
+            ' "$input" > "$work/request" || stop 'Загрузи параметры устройства заново.'
+            input=$work/request
+        elif jq -e '.useSavedDevice==true' "$input" >/dev/null; then
+            stop 'Сохранённые данные устройства доступны только для прежней подписки.'
         fi ;;
     sub-use)
         [ -s "$saved" ] && ! has_profile || stop 'Нет сохранённого профиля подписки.'
@@ -1126,7 +1132,22 @@ jq -er '.url | select(type=="string" and startswith("https://") and length<=4096
     (explode|all(.[];.>=33 and .<=126 and .!=34 and .!=92 and .!=35)) and
     (split("/")[2]|length>0 and (contains("@")|not))) | "url = "+tojson' "$input" > "$work/curl" 2>/dev/null || stop 'Нужна прямая HTTPS-ссылка на подписку.'
 redirects=3
-if jq -e '.hwid==true' "$input" >/dev/null; then
+if jq -e '.device!=null' "$input" >/dev/null; then
+    redirects=0
+    jq -ce '
+        def identifier: type=="string" and length>=10 and length<=64 and
+            (explode|all(.[];(.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122) or .==45 or .==61));
+        def field: type=="string" and length<=80 and
+            (explode|all(.[];.>=32 and .<=126 and .!=34 and .!=92));
+        .device | select(type=="object" and (.id|identifier)) |
+        {id,model:(.model // ""),os:(.os // ""),version:(.version // "")} |
+        select((.model|field) and (.os|field) and (.version|field))
+    ' "$input" > "$work/device" 2>/dev/null || stop 'Проверь HWID и параметры устройства.'
+    jq -r '
+        {"x-hwid":.id,"x-device-model":.model,"x-device-os":.os,"x-ver-os":.version}
+        | to_entries[] | select(.value!="") | "header = "+((.key+": "+.value)|tojson)
+    ' "$work/device" >> "$work/curl"
+elif jq -e '.hwid==true' "$input" >/dev/null; then
     # Keep one local seed across upgrades. Scope the public ID to the provider.
     seed=$ROOT/device-seed
     if [ ! -s "$seed" ]; then
@@ -1247,7 +1268,12 @@ if [ "$mode" = sub-import ]; then
     complete_change 'Ключи выбранного подключения импортированы в ручной список.'
     exit 0
 fi
-jq -c '{url,name,only:(.only==true),hwid:(.hwid==true)}' "$input" > "$work/meta"
+device_file=/dev/null
+[ ! -s "$work/device" ] || device_file=$work/device
+jq -c --slurpfile device "$device_file" '
+    {url,name,only:(.only==true),hwid:(.hwid==true or ($device|length)>0)}
+    + (if ($device|length)>0 then {device:$device[0]} else {} end)
+' "$input" > "$work/meta"
 if cmp -s "$work/links" "$ROOT/links.txt" && cmp -s "$work/rules" "$ROOT/profile.json" && cmp -s "$work/meta" "$meta";then
     note 'Подписка проверена. Изменений нет.'
     exit 0
@@ -1987,7 +2013,7 @@ export_backup() {
         def links: split("\n")|map(select(length>0));
         {format:"xray-smart-backup",version:2,profile:($profile[0] // []),created_at:$date,settings:{enabled:$enabled},links:($links|links),routes:$routes[0],exclusions:$exclusions[0],health_settings:$health[0],
          subscription:($sub[0] // null),saved_subscription:($saved[0] // null),manual_links:($manual|links)}
-        | if $scope=="internal" then . else del(.subscription.url?,.saved_subscription.meta.url?) end'
+        | if $scope=="internal" then . else del(.subscription.url?,.subscription.device?,.saved_subscription.meta.url?,.saved_subscription.meta.device?) end'
 }
 restore_backup() {
     smart_storage_ready || return 1
@@ -2056,7 +2082,7 @@ restore_backup() {
         def meta:
             if type!="object" then error("subscription metadata")
             else {name:(.name // "Из бэкапа"),only:(.only == true),hwid:($scope=="internal" and .hwid==true)} +
-                (if $scope=="internal" and (.url|type=="string" and startswith("https://")) then {url} else {} end)
+                (if $scope=="internal" and (.url|type=="string" and startswith("https://")) then ({url} + (if .device then {device} else {} end)) else {} end)
             end;
         (.saved_subscription // null) as $saved |
         {active:(if .subscription!=null then (.subscription|meta) else null end),
@@ -2520,7 +2546,7 @@ return {
         let saved=parse(readfile(root+'saved-subscription.json')||'{}',{});
         let meta=activeMeta ? parse(activeMeta,{}) : (saved.meta||{});
         let profile=parse(readfile(root+'profile.json')||'[]',[]);
-        return {active:!!activeMeta||length(profile)>0,saved:!!saved.links,manual:!!trim(readfile(root+'manual-links.txt')||''),linked:!!meta.url,name:meta.name||'Из бэкапа',only:!!meta.only,hwid:!!meta.hwid,message:trim(readfile('/tmp/xray-smart-sub-status')||''),options:parse(readfile('/tmp/xray-smart-sub-list')||'[]',[])};
+        return {active:!!activeMeta||length(profile)>0,saved:!!saved.links,manual:!!trim(readfile(root+'manual-links.txt')||''),linked:!!meta.url,name:meta.name||'Из бэкапа',only:!!meta.only,hwid:!!meta.hwid,customDevice:!!meta.device,message:trim(readfile('/tmp/xray-smart-sub-status')||''),options:parse(readfile('/tmp/xray-smart-sub-list')||'[]',[])};
     }},
     subscriptionAction:{args:{data:''},call:function(req){
         let s=req.args.data;
@@ -2552,7 +2578,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261222-v36';
+var UI_VERSION='20261222-v37';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -2760,7 +2786,24 @@ return view.extend({
         var payload={action:action};
         if(action==='sub-list'||action==='sub-apply'||action==='sub-import'){
             payload.url=subURL.value.trim();
-            payload.hwid=deviceID.checked;
+            payload.hwid=deviceMode.value!=='off';
+            if(deviceMode.value==='saved'){
+                if(payload.url){notify({ok:false,message:'Для нового адреса выбери параметры устройства.'});return;}
+                payload.useSavedDevice=true;
+            }
+            if(deviceMode.value==='manual'){
+                var device={};
+                Object.keys(deviceInputs).forEach(function(k){device[k]=deviceInputs[k].value.trim();});
+                if(!/^[A-Za-z0-9=-]{10,64}$/.test(device.id)){
+                    notify({ok:false,message:'HWID от 10 до 64 символов. Допустимы латинские буквы, цифры, дефис и знак равенства.'});
+                    return;
+                }
+                if([device.os,device.version,device.model].some(function(v){return /[^ -~]|["\\]/.test(v);})){
+                    notify({ok:false,message:'Для модели и ОС используй печатные символы ASCII без двойных кавычек и обратной косой черты.'});
+                    return;
+                }
+                payload.device=device;
+            }
             if(!(linked&&!payload.url)&&!/^https:\/\//i.test(payload.url)){notify({ok:false,message:'Введи ссылку HTTPS.'});return;}
             if(action==='sub-list'){sourceURL=payload.url;subChoice.hidden=true;}
             else{
@@ -2785,13 +2828,46 @@ return view.extend({
     var extract=E('button',{class:'btn',click:function(){showSource('manual',true);}},'Извлечь из подписки');
     var applySub=subBtn('Применить профиль','sub-apply'),importSub=subBtn('Импортировать ключи','sub-import');
     var onlyLabel=E('label',{},[subOnly,' Только узлы, без правил профиля']);
-    var deviceID=E('input',{type:'checkbox'});
-    var deviceLabel=E('label',{style:'display:block;margin:10px 0'},[deviceID,' Отправлять ID роутера (HWID) · может занять одно место в подписке']);
-    deviceID.addEventListener('change',function(){subChoice.hidden=true;sourceURL='';});
+    var savedDeviceMode='off';
+    var savedOption=E('option',{value:'saved'},'Сохранённые данные подписки');
+    var deviceMode=E('select',{},[
+        E('option',{value:'off'},'Без HWID'),
+        E('option',{value:'auto'},'ID роутера'),
+        E('option',{value:'manual'},'Ввести свои данные'),
+        savedOption
+    ]);
+    var deviceLabel=E('label',{class:'xs-row',style:'margin:10px 0'},['Устройство ',deviceMode]);
+    var deviceInputs={},deviceFields=E('div',{class:'xs-device'});
+    function deviceInput(key,title,hint){
+        var field=E('input',{type:key==='id'?'password':'text',autocomplete:'off',spellcheck:false,
+            maxlength:key==='id'?64:80,placeholder:hint,style:'width:100%;box-sizing:border-box'});
+        deviceInputs[key]=field;
+        field.addEventListener('input',invalidateChoice);
+        deviceFields.appendChild(E('label',{},[title,field]));
+    }
+    deviceInput('id','HWID','Идентификатор устройства');
+    deviceInput('model','Модель','Необязательно');
+    deviceInput('os','ОС','Необязательно');
+    deviceInput('version','Версия ОС','Необязательно');
+    function invalidateChoice(){
+        subChoice.hidden=true;
+        sourceURL='';
+    }
+    function updateDeviceFields(){
+        deviceFields.hidden=deviceMode.value!=='manual';
+        savedOption.hidden=savedDeviceMode!=='saved'||!!subURL.value.trim();
+    }
+    deviceMode.addEventListener('change',function(){
+        invalidateChoice();
+        updateDeviceFields();
+    });
     var help=E('small');
     function showSource(mode,oneTime,keep){
         if(!keep){
             subURL.value='';sourceURL='';subChoice.hidden=true;subOnly.checked=false;
+            deviceMode.value=savedDeviceMode;
+            Object.keys(deviceInputs).forEach(function(k){deviceInputs[k].value='';});
+            updateDeviceFields();
         }
         sourceMode=mode;
         extracting=!!oneTime;
@@ -2813,9 +2889,13 @@ return view.extend({
     sourceTabs.append(subscriptionTab,manualTab);
     subActions.append(refreshSub,manualSub,useSub,forgetSub,extract);
     subChoice.hidden=true;
-    subURL.addEventListener('input',function(){subChoice.hidden=true;});
+    subURL.addEventListener('input',function(){
+        invalidateChoice();
+        if(deviceMode.value==='saved'&&subURL.value.trim())deviceMode.value='off';
+        updateDeviceFields();
+    });
     subChoice.append(subSelect,onlyLabel,applySub,importSub);
-    sourceForm.append(help,deviceLabel,E('div',{class:'xs-row'},[subURL,subBtn('Загрузить подключения','sub-list')]),subChoice);
+    sourceForm.append(help,deviceLabel,deviceFields,E('div',{class:'xs-row'},[subURL,subBtn('Загрузить подключения','sub-list')]),subChoice);
     subPane.append(subTitle,sourceTabs,subActions,sourceForm,subMessage);
     function subLoad(showList){
         return subRead().then(function(v){
@@ -2825,7 +2905,7 @@ return view.extend({
             subTitle.textContent='Источник подключений · '+(subActive?'Подписка '+currentName+(v.only?' · только ключи':''):'Ручные VLESS');
             subMessage.textContent=v.message||'';
             hasSaved=!!v.saved;
-            if(!sourceMode||(!showList&&(latest.job||'').startsWith('Готово:')))deviceID.checked=!!v.hwid;
+            savedDeviceMode=v.customDevice?'saved':v.hwid?'auto':'off';
             useSub.textContent='Включить подписку · '+currentName;
             var resetView=!sourceMode||(!showList&&(latest.job||'').startsWith('Готово:'));
             showSource(resetView?(subActive?'subscription':'manual'):sourceMode,!resetView&&extracting,!resetView);
@@ -3032,6 +3112,8 @@ return view.extend({
     .xs .xs-danger summary{color:#e0746d}
     .xs input,.xs select,.xs .btn{border-radius:7px}
     .xs .xs-key{padding:14px;margin:10px 0;border:1px solid #8794a455;border-radius:12px;background:#8392a008}
+    .xs .xs-device{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr));gap:10px}
+    .xs .xs-device label{display:grid;gap:4px;min-width:0}
     .xs .xs-key .xs-row{margin:10px 0}
     .xs .xs-key input{min-width:0;max-width:100%}
     .xs .xs-key .btn{margin:4px 6px 0 0}
@@ -3101,8 +3183,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261222-v36' > "$ROOT/version"
-    echo 2026122236 > "$ROOT/release-sequence"
+    printf '%s\n' '20261222-v37' > "$ROOT/version"
+    echo 2026122237 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
