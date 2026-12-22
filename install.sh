@@ -193,6 +193,7 @@ XRAY_BASE_GEO
 {
   "version": 1,
   "fallback": "direct",
+  "skipFallback": true,
   "direct": {
     "geosite": [],
     "geoip": [],
@@ -713,7 +714,7 @@ echo 'counts: Proxy, Direct, Block. Внутри GeoSite, GeoIP, домены, I
 echo "Исключения $(jq length "$ROOT/exclusions.json" 2>/dev/null), адресов VPN $(jq length /tmp/xray-smart-endpoints/addresses.json 2>/dev/null)"
 if [ -s /tmp/xray-smart-dat-comparison ]; then
     jq -r '"Сравнение DAT " + .stamp, (["geosite","geoip"][] as $k | .[$k] |
-        "\($k) до → кандидат (байт): \(if .old==null then "?" else ([.old[]]|add // 0) end) → \([.new[]]|add // 0); категорий \(.new|length); покрыто Proxy \(.covered|length); 5 крупнейших (байт): \([.new[]]|sort|reverse|.[:5])")' /tmp/xray-smart-dat-comparison || true
+        "\($k) до → кандидат (байт): \(if .old==null then "?" else ([.old[]]|add // 0) end) → \([.new[]]|add // 0); категорий \(.new|length); пропущено по умолчанию \(.covered|length); 5 крупнейших (байт): \([.new[]]|sort|reverse|.[:5])")' /tmp/xray-smart-dat-comparison || true
 fi
 if [ -s /tmp/xray-smart-dat-memory ]; then echo "Последняя проверка Xray для DAT: $(cat /tmp/xray-smart-dat-memory)"; fi
 echo "Последние 200 строк: переключения $(tail -200 "$ROOT/manager.log" 2>/dev/null|grep -c failover), сбои DAT $(tail -200 "$ROOT/manager.log" 2>/dev/null|grep -Ec 'Killed|geo: .*сохранены'), отказы Reality $(tail -200 /tmp/xray-smart-error.log 2>/dev/null|grep -ic 'reality verification failed')"
@@ -837,6 +838,8 @@ if (input.version != 1) die('Неизвестная версия маршрут�
 let fallback = input.fallback ?? 'direct';
 if (index(['direct','proxy','block'], fallback) < 0) die('Неверный маршрут для трафика без совпадений');
 let result = { version:1, fallback:fallback };
+// Preserve older overlapping rules until the user saves the new layout.
+if (input.skipFallback == true) result.skipFallback = true;
 let requested = { geosite:[], geoip:[] };
 let assigned={domains:[],ips:[],geosite:[],geoip:[]};
 for (let action in ['block','direct','proxy']) {
@@ -881,13 +884,15 @@ for (let action in ['block','direct','proxy']) {
 }
 if (length(requested.geosite)>100 || length(requested.geoip)>100)
     die('Можно выбрать не больше 100 разных категорий каждого вида');
-// The final Proxy rule and the catch-all have the same target. Keep UI choices intact.
-if (ARGV[0] == 'categories' && fallback == 'proxy') {
+// Do not modify the saved selection or backups.
+if (ARGV[0] == 'categories' && (fallback == 'proxy' || result.skipFallback)) {
     for (let kind in ['geosite','geoip'])
     {
         requested[kind] = [];
-        for (let action in ['block','direct'])
+        for (let action in ['block','direct','proxy']) {
+            if (action == fallback) continue;
             for (let code in result[action][kind]) push(requested[kind],code);
+        }
     }
 }
 if (ARGV[0] != 'normalize' && ARGV[0] != 'categories') die('Неизвестная операция');
@@ -1100,10 +1105,12 @@ def target($action):
   else {outboundTag:$action} end;
 def rules_for($action):
   $routes[0][$action] as $g |
+  if $action == $routes[0].fallback and ($action=="proxy" or $routes[0].skipFallback==true) then []
+  else
   ($g.domains + (if $has_geo then [$g.geosite[] | "geosite:" + .] else [] end)) as $domains |
   ($g.ips + (if $has_geo then [$g.geoip[] | "geoip:" + .] else [] end)) as $ips |
   (if ($domains|length)>0 then [{type:"field",domain:$domains} + target($action)] else [] end) +
-  (if ($ips|length)>0 then [{type:"field",ip:$ips} + target($action)] else [] end);
+  (if ($ips|length)>0 then [{type:"field",ip:$ips} + target($action)] else [] end) end;
 .outbounds = [.outbounds[] | select(.tag=="direct")] + [{tag:"block",protocol:"blackhole",settings:{}}] + $nodes |
 .env.XRAY_LOCATION_ASSET=$assets |
 .stats={} |
@@ -1113,7 +1120,7 @@ def rules_for($action):
 .inbounds += [range(1;$node_count+1) | {tag:("packages-ru"+tostring),listen:"127.0.0.1",port:(10850+.),protocol:"http",settings:{}}] |
 .routing.domainStrategy="IPOnDemand" |
 .routing.rules = ([{type:"field",inboundTag:["bootstrap-dns"],outboundTag:"direct"}] + [range(1;$node_count+1) | {type:"field",inboundTag:[("probe-ru"+tostring),("packages-ru"+tostring)],outboundTag:("proxy-ru"+tostring)}] +
-  rules_for("block") + rules_for("direct") + (if $routes[0].fallback=="proxy" then [] else rules_for("proxy") end) +
+  rules_for("block") + rules_for("direct") + rules_for("proxy") +
   [{type:"field",network:"tcp,udp"} + target($routes[0].fallback // "direct")]) |
 if $node_count == 1 then del(.routing.balancers,.observatory)
 else .routing.balancers=[{tag:"auto-proxy",selector:["proxy-ru"],strategy:{type:"random"}}] | del(.observatory,.burstObservatory)
@@ -1362,7 +1369,9 @@ jq -cn --arg stamp "$(date -Iseconds)" --slurpfile routes "$TEMP/routes.json" \
     --slurpfile so "$TEMP/geosite-old.json" --slurpfile sn "$TEMP/geosite-new.json" \
     --slurpfile io "$TEMP/geoip-old.json" --slurpfile inn "$TEMP/geoip-new.json" '
     def group($kind;$old;$new):
-        {old:$old,new:$new,covered:(if $routes[0].fallback=="proxy" then ($routes[0].proxy[$kind] // []) else [] end)};
+        $routes[0] as $r |
+        {old:($old|if .==null then null else [.[]] end),new:[$new[]],
+         covered:(if $r.fallback=="proxy" or $r.skipFallback==true then (($r[$r.fallback][$kind] // [])|length) else 0 end)};
     {stamp:$stamp,geosite:group("geosite";$so[0];$sn[0]),geoip:group("geoip";$io[0];$inn[0])}' > "$TEMP/comparison" &&
     mv "$TEMP/comparison" /tmp/xray-smart-dat-comparison || log 'Не удалось сохранить сравнение DAT.'
 if [ "$changed" = no ] && [ ! -f "$ROOT/pending-routes.json" ]; then
@@ -1434,7 +1443,7 @@ for attempt in 1 2; do
     if [ "$rc" = 137 ] || grep -Eiq 'out of memory|cannot allocate memory|Killed' "$TEMP/test.log"; then
         if [ "$attempt" = 1 ]; then
             if [ "$peak_kib" -ge "$((available*1024))" ]; then
-                problem "Пик Xray $((peak_kib/1024)) МиБ достиг доступной ОЗУ. Повтор пропущен. Прежние DAT сохранены. Открой «Сравнение DAT»."
+                problem "Пик Xray $((peak_kib/1024)) МиБ достиг доступной ОЗУ. Повтор пропущен. Прежние DAT сохранены. Подробности в диагностике."
             fi
             progress 'Возможна нехватка ОЗУ · подготовка экономной проверки'
             sleep 2
@@ -2258,7 +2267,7 @@ return {
     diagnosticReport:{call:function() { let text=readfile('/tmp/xray-smart-diagnostic.txt'); return text ? {ok:true,report:text} : {ok:false,message:'Сначала запусти диагностику.'}; }},
     status:{call:function() { return parse(command('/bin/sh /usr/libexec/xray-smart/status.sh') || '{}',{}); }},
     links:{call:function() { let s=trim(readfile(root+'links.txt')||''); return {links:s?split(s,'\n'):[]}; }},
-    categories:{call:function() { return {comparison:parse(readfile('/tmp/xray-smart-dat-comparison')||'{}',{}),routes:parse(readfile(root+'pending-routes.json')||readfile(root+'routes.json')||'{}',{}),pending:access(root+'pending-routes.json'),
+    categories:{call:function() { return {routes:parse(readfile(root+'pending-routes.json')||readfile(root+'routes.json')||'{}',{}),pending:access(root+'pending-routes.json'),
         geosite:parse(readfile(root+'geosite-catalog.json')||'[]',[]),geoip:parse(readfile(root+'geoip-catalog.json')||'[]',[])}; }},
     core:{call:function() { return parse(readfile(root+'core-status.json')||'{}',{}); }},
     configuration:{call:function() {
@@ -2345,7 +2354,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261222-v32';
+var UI_VERSION='20261222-v33';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -2572,27 +2581,6 @@ return view.extend({
             }
         });
     }
-    function showDatComparison(){
-        routesCall().then(function(info){
-            var data=info.comparison||{};
-            if(!data.stamp){notify({ok:false,message:'Сначала нажми «Проверить» в строке «Базы DAT».'});return;}
-            function size(n){return n==null?'—':n.toLocaleString('ru-RU')+' Б';}
-            function total(o){return o?size(Object.keys(o).reduce(function(n,k){return n+o[k];},0)):'нет данных';}
-            var body=E('div',{style:'max-height:60vh;overflow:auto'},[
-                E('p',{},data.stamp+' · До проверки → новый набор. Размер в файле не равен расходу ОЗУ.')]);
-            ['geosite','geoip'].forEach(function(kind){
-                var g=data[kind],old=g.old||{},next=g.new||{};
-                body.appendChild(E('h4',{},kind+'.dat · '+total(g.old)+' → '+total(next)));
-                if(g.covered.length)body.appendChild(E('p',{},'Уже покрыто общим Proxy · '+g.covered.length));
-                var keys=Array.from(new Set(Object.keys(next).concat(Object.keys(old))));
-                keys.sort(function(a,b){return (next[b]||0)-(next[a]||0);});
-                keys.forEach(function(k){
-                    body.appendChild(E('div',{class:'xs-line'},[E('span',{},k),E('span',{},size(old[k])+' → '+size(next[k]))]));
-                });
-            });
-            ui.showModal('Сравнение DAT',[body,E('button',{class:'btn',click:ui.hideModal},'Закрыть')]);
-        }).catch(function(e){notify({ok:false,message:String(e)});});
-    }
     var fallbackSelect=E('select',{},[E('option',{value:'direct'},'Direct — напрямую'),E('option',{value:'proxy'},'Proxy — через VPN'),E('option',{value:'block'},'Block — блокировать')]);
     var collect;
     function renderRoutes(info){
@@ -2663,7 +2651,7 @@ return view.extend({
             });
             Object.keys(cards).forEach(function(a){
                 var c=cards[a],k=active,arr=values(a,k);
-                c.items.replaceChildren();c.count.textContent=kinds[k]+' · '+arr.length+' / '+limit(k);
+                c.items.replaceChildren();c.count.textContent=kinds[k]+' · '+arr.length+' / '+limit(k)+(a===fallbackSelect.value?' · по умолчанию, правила пропускаются':'');
                 if(!arr.length)c.items.appendChild(E('small',{},'Пока пусто'));
                 arr.forEach(function(v){
                     var tag=E('button',{type:'button',class:'xs-tag',title:'Освободить '+v,click:function(){
@@ -2674,16 +2662,20 @@ return view.extend({
             });
         }
         collect=function(){
-            var out={version:1,fallback:fallbackSelect.value};
+            var out={version:1,fallback:fallbackSelect.value,skipFallback:true};
             Object.keys(titles).forEach(function(a){out[a]={};Object.keys(kinds).forEach(function(k){out[a][k]=values(a,k);});});
             return out;
         };
+        fallbackSelect.onchange=refreshBoard;
+        if(!saved.skipFallback && saved.fallback && saved.fallback!=='proxy' && Object.keys(kinds).some(function(k){return values(saved.fallback,k).length;})){
+            warning.textContent+=' До сохранения действуют прежние приоритеты. После сохранения совпадения в других блоках получат приоритет над общим действием.';
+        }
         refreshBoard();routeGrid.replaceChildren(bar,board,warning);
     }
     var save=E('button',{class:'btn cbi-button-action',style:'margin:12px 0',click:function(){
         try{result(saveRoutes(JSON.stringify(collect())),'routes');}catch(e){notify({ok:false,message:e.message});}
     }},'Сохранить маршруты');
-    var configButton=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){configCall().then(function(r){if(!r.ok){notify(r);return;}var text=JSON.stringify({awaiting_dat:r.pending,configured_categories:r.configured_categories,xray:r.configuration},null,2);ui.showModal('Конфигурация Xray Smart',[E('p',{},'Сохранённый конфиг и выбранные категории. Данные доступа скрыты. Приоритет: Block → Direct → Proxy.'),E('textarea',{readonly:true,rows:24,style:'width:100%;font-family:monospace'},text),E('button',{class:'btn',click:function(){download('xray-smart-config-redacted.json',text);}},'Скачать JSON'),E('button',{class:'btn',click:ui.hideModal},'Закрыть')]);}).catch(function(e){notify({ok:false,message:String(e)});});}},'Показать конфигурацию');
+    var configButton=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){configCall().then(function(r){if(!r.ok){notify(r);return;}var text=JSON.stringify({awaiting_dat:r.pending,configured_categories:r.configured_categories,xray:r.configuration},null,2);ui.showModal('Конфигурация Xray Smart',[E('p',{},'Сохранённый конфиг и выбранные категории. Данные доступа скрыты. Сохранённый выбор может включать пропущенный блок.'),E('textarea',{readonly:true,rows:24,style:'width:100%;font-family:monospace'},text),E('button',{class:'btn',click:function(){download('xray-smart-config-redacted.json',text);}},'Скачать JSON'),E('button',{class:'btn',click:ui.hideModal},'Закрыть')]);}).catch(function(e){notify({ok:false,message:String(e)});});}},'Показать конфигурацию');
     var upload=E('input',{type:'file',accept:'.json,application/json',style:'display:none',change:function(){
         var f=upload.files&&upload.files[0];if(!f)return;
         if(!window.confirm('Заменить текущие настройки данными из файла? Автоматическая копия на роутере не создаётся.')){upload.value='';return;}
@@ -2810,7 +2802,7 @@ return view.extend({
             E('section',{},[E('h3',{},'Настройки'),configButton,button('Сбросить все настройки','reset-settings','Выключить службу, удалить ключи и подписку, сбросить маршруты, исключения и проверки? Сначала сделай экспорт копии. LAN пойдёт напрямую.'),
                 E('h4',{},'Резервные копии'),backupDownload,backupUpload,upload,
                 E('details',{class:'xs-danger'},[E('summary',{},'Удаление Xray Smart'),button('Удалить Xray Smart','uninstall','Удалить Xray Smart, настройки и локальный автобэкап? Сначала скачай бэкап на ПК.')])]),
-            E('section',{},[E('h3',{},'Обновления'),updateRow('Xray Smart',0,githubText,installUpdate),updateRow('Ядро Xray',1,coreInfo,coreInstall),updateRow('Базы DAT',2,datInfo,datInstall),E('button',{class:'btn',click:showDatComparison},'Сравнение DAT')])
+            E('section',{},[E('h3',{},'Обновления'),updateRow('Xray Smart',0,githubText,installUpdate),updateRow('Ядро Xray',1,coreInfo,coreInstall),updateRow('Базы DAT',2,datInfo,datInstall)])
 
 
         ])
@@ -2818,7 +2810,7 @@ return view.extend({
     tab('VLESS-ключи',[subPane,E('h3',{},'VLESS-ключи'),E('p',{},'От 1 до 8 ключей. Пауза после ручной смены по умолчанию длится 30 минут и сбрасывается при перезагрузке роутера. Счётчики учитывают проверки и DAT.'),E('button',{class:'btn',click:openHealthSettings},'Проверки узлов и пауза'),links]);
     tab('Маршрутизация',[
         E('div',{class:'xs-line'},[E('h3',{},'Маршрутизация'),E('label',{},['Если нет совпадений ',fallbackSelect])]),
-        E('p',{},'Выбери тип и добавь правила в нужный блок. Нажми ×, чтобы освободить пункт. При пересечении разных правил приоритет у BLOCK, затем DIRECT и PROXY.'),
+        E('p',{},'Правила общего блока сохраняются, но после применения работают только два других блока. Порядок проверки оставшихся правил — BLOCK → DIRECT → PROXY. Нажми ×, чтобы освободить пункт.'),
         routeGrid,save,button('Обновить DAT','update-geo'),
         E('small',{},'При отказе всех узлов LAN переходит на прямой доступ, включая заблокированные адреса.')
     ]);
@@ -2848,8 +2840,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261222-v32' > "$ROOT/version"
-    echo 2026122232 > "$ROOT/release-sequence"
+    printf '%s\n' '20261222-v33' > "$ROOT/version"
+    echo 2026122233 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
