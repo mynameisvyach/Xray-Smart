@@ -711,6 +711,10 @@ if [ -f "$ROOT/pending-routes.json" ];then routes=$ROOT/pending-routes.json;warn
 jq -c '{fallback:(.fallback|select(.=="proxy" or .=="direct" or .=="block")),counts:([.proxy,.direct,.block]|map([.geosite,.geoip,.domains,.ips]|map(length)))}' "$routes" 2>/dev/null
 echo 'counts: Proxy, Direct, Block. Внутри GeoSite, GeoIP, домены, IP.'
 echo "Исключения $(jq length "$ROOT/exclusions.json" 2>/dev/null), адресов VPN $(jq length /tmp/xray-smart-endpoints/addresses.json 2>/dev/null)"
+if [ -s /tmp/xray-smart-dat-comparison ]; then
+    jq -r '"Сравнение DAT " + .stamp, (["geosite","geoip"][] as $k | .[$k] |
+        "\($k) до → кандидат (байт): \(if .old==null then "?" else ([.old[]]|add // 0) end) → \([.new[]]|add // 0); категорий \(.new|length); покрыто Proxy \(.covered|length); 5 крупнейших (байт): \([.new[]]|sort|reverse|.[:5])")' /tmp/xray-smart-dat-comparison || true
+fi
 if [ -s /tmp/xray-smart-dat-memory ]; then echo "Последняя проверка Xray для DAT: $(cat /tmp/xray-smart-dat-memory)"; fi
 echo "Последние 200 строк: переключения $(tail -200 "$ROOT/manager.log" 2>/dev/null|grep -c failover), сбои DAT $(tail -200 "$ROOT/manager.log" 2>/dev/null|grep -Ec 'Killed|geo: .*сохранены'), отказы Reality $(tail -200 /tmp/xray-smart-error.log 2>/dev/null|grep -ic 'reality verification failed')"
 count=$(awk 'NF{n++} END{print n+0}' "$ROOT/links.txt")
@@ -877,6 +881,15 @@ for (let action in ['block','direct','proxy']) {
 }
 if (length(requested.geosite)>100 || length(requested.geoip)>100)
     die('Можно выбрать не больше 100 разных категорий каждого вида');
+// The final Proxy rule and the catch-all have the same target. Keep UI choices intact.
+if (ARGV[0] == 'categories' && fallback == 'proxy') {
+    for (let kind in ['geosite','geoip'])
+    {
+        requested[kind] = [];
+        for (let action in ['block','direct'])
+            for (let code in result[action][kind]) push(requested[kind],code);
+    }
+}
 if (ARGV[0] != 'normalize' && ARGV[0] != 'categories') die('Неизвестная операция');
 if (writefile(ARGV[2], ARGV[0]=='normalize' ? result : requested) == null) die('Не удалось записать маршруты');
 XRAY_ROUTES_UC
@@ -1100,7 +1113,7 @@ def rules_for($action):
 .inbounds += [range(1;$node_count+1) | {tag:("packages-ru"+tostring),listen:"127.0.0.1",port:(10850+.),protocol:"http",settings:{}}] |
 .routing.domainStrategy="IPOnDemand" |
 .routing.rules = ([{type:"field",inboundTag:["bootstrap-dns"],outboundTag:"direct"}] + [range(1;$node_count+1) | {type:"field",inboundTag:[("probe-ru"+tostring),("packages-ru"+tostring)],outboundTag:("proxy-ru"+tostring)}] +
-  rules_for("block") + rules_for("direct") + rules_for("proxy") +
+  rules_for("block") + rules_for("direct") + (if $routes[0].fallback=="proxy" then [] else rules_for("proxy") end) +
   [{type:"field",network:"tcp,udp"} + target($routes[0].fallback // "direct")]) |
 if $node_count == 1 then del(.routing.balancers,.observatory)
 else .routing.balancers=[{tag:"auto-proxy",selector:["proxy-ru"],strategy:{type:"random"}}] | del(.observatory,.burstObservatory)
@@ -1110,8 +1123,9 @@ XRAY_ROUTING_JQ
     cat > "$SYSTEM/geo-compact.uc" <<'XRAY_GEO_COMPACT'
 // Sequential protobuf reader: regular file or FIFO, never stores the full DAT.
 import { open, readfile, writefile } from 'fs';
-if (length(ARGV) != 4 && length(ARGV) != 5) die('Invalid DAT arguments');
-let budget = length(ARGV) == 5 ? int(ARGV[4]) : 120000000;
+if (length(ARGV) < 4 || length(ARGV) > 6) die('Invalid DAT arguments');
+let sizes = {};
+let budget = length(ARGV) >= 5 ? int(ARGV[4]) : 120000000;
 let source = open(ARGV[0], 'r');
 let target = open(ARGV[1], 'w', 0o600);
 if (!source || !target) die('Cannot open geodata files');
@@ -1157,6 +1171,8 @@ while (true) {
     let name = uc(take(n.value));
     if (match(name, /^[A-Z0-9_!-]{1,80}$/)) push(available,name);
     let keep = names[name];
+    if (length(ARGV) == 6 && (keep || ARGV[1] == '/dev/null') && match(name, /^[A-Z0-9_!-]{1,80}$/))
+        sizes[name] = 1 + length(size.raw) + size.value;
     if (keep) {
         if (found[name]) die('Duplicate category: '+name);
         found[name] = true;
@@ -1174,6 +1190,7 @@ for (let code in wanted) if (!found[code]) die('Missing category: '+code);
 if (!target.close()) die('Cannot close geodata');
 source.close();
 if (writefile(ARGV[3], available) == null) die('Cannot save category catalog');
+if (length(ARGV) == 6 && writefile(ARGV[5], sizes) == null) die('Cannot save category catalog');
 print('Extracted ',length(wanted),' categories, ',total,' bytes\n');
 XRAY_GEO_COMPACT
     ucode -c -o /tmp/xray-smart-geo-check.uc "$SYSTEM/geo-compact.uc" ||
@@ -1300,7 +1317,7 @@ for kind in geosite geoip; do
         download_pid=$!
         parsed=no
         if ucode "$SYSTEM/geo-compact.uc" "$TEMP/stream" "$TEMP/$kind.dat" \
-            "$TEMP/$kind-requested.json" "$TEMP/$kind-catalog.json" "$budget" > "$TEMP/parse.log" 2>&1; then
+            "$TEMP/$kind-requested.json" "$TEMP/$kind-catalog.json" "$budget" "$TEMP/$kind-new.json" > "$TEMP/parse.log" 2>&1; then
             parsed=yes
         else
             grep -q "Missing category:" "$TEMP/parse.log" || kill "$download_pid" 2>/dev/null || true
@@ -1323,6 +1340,13 @@ for kind in geosite geoip; do
         rm -f "$TEMP/$kind.dat"
     done
     [ "$downloaded" = yes ] || problem "Не удалось загрузить или прочитать $kind.dat. Рабочие базы сохранены."
+    # Reuse the same streaming parser for the current compact file. Never publish raw records.
+    echo '[]' > "$TEMP/empty.json"
+    if [ ! -s "$ASSET/$kind.dat" ]; then
+        echo '{}' > "$TEMP/$kind-old.json"
+    elif ! ucode "$SYSTEM/geo-compact.uc" "$ASSET/$kind.dat" /dev/null "$TEMP/empty.json" "$TEMP/ignored.json" 120000000 "$TEMP/$kind-old.json" >/dev/null 2>&1; then
+        echo 'null' > "$TEMP/$kind-old.json"
+    fi
     if ! cmp -s "$TEMP/$kind.dat" "$ASSET/$kind.dat"; then changed=yes; fi
     if [ "${XRAY_DAT_CHECK:-0}" = 1 ];then rm -f "$TEMP/$kind.dat";continue;fi
     if cmp -s "$TEMP/$kind.dat" "$ASSET/$kind.dat"; then
@@ -1333,6 +1357,14 @@ for kind in geosite geoip; do
     fi
     rm -f "$TEMP/$kind.dat"
 done
+progress 'Сравнение категорий DAT'
+jq -cn --arg stamp "$(date -Iseconds)" --slurpfile routes "$TEMP/routes.json" \
+    --slurpfile so "$TEMP/geosite-old.json" --slurpfile sn "$TEMP/geosite-new.json" \
+    --slurpfile io "$TEMP/geoip-old.json" --slurpfile inn "$TEMP/geoip-new.json" '
+    def group($kind;$old;$new):
+        {old:$old,new:$new,covered:(if $routes[0].fallback=="proxy" then ($routes[0].proxy[$kind] // []) else [] end)};
+    {stamp:$stamp,geosite:group("geosite";$so[0];$sn[0]),geoip:group("geoip";$io[0];$inn[0])}' > "$TEMP/comparison" &&
+    mv "$TEMP/comparison" /tmp/xray-smart-dat-comparison || log 'Не удалось сохранить сравнение DAT.'
 if [ "$changed" = no ] && [ ! -f "$ROOT/pending-routes.json" ]; then
     for kind in geosite geoip;do
         cmp -s "$TEMP/$kind-catalog.json" "$ROOT/$kind-catalog.json" || cp "$TEMP/$kind-catalog.json" "$ROOT/$kind-catalog.json"
@@ -1391,6 +1423,7 @@ for attempt in 1 2; do
     wait "$monitor_pid" || true
     monitor_pid=
     peak=$(cat "$TEMP/peak" 2>/dev/null || true)
+    peak_kib=${peak:-0}
     if [ -n "$peak" ]; then peak="$peak КиБ"; else peak='нет замера'; fi
     summary="№$attempt · доступно $available МиБ · GOMEMLIMIT $limit МиБ · пик RSS $peak · код $rc"
     log "$label $summary"
@@ -1400,6 +1433,9 @@ for attempt in 1 2; do
     tail -12 "$TEMP/test.log" >> "$ROOT/manager.log"
     if [ "$rc" = 137 ] || grep -Eiq 'out of memory|cannot allocate memory|Killed' "$TEMP/test.log"; then
         if [ "$attempt" = 1 ]; then
+            if [ "$peak_kib" -ge "$((available*1024))" ]; then
+                problem "Пик Xray $((peak_kib/1024)) МиБ достиг доступной ОЗУ. Повтор пропущен. Прежние DAT сохранены. Открой «Сравнение DAT»."
+            fi
             progress 'Возможна нехватка ОЗУ · подготовка экономной проверки'
             sleep 2
             continue
@@ -2222,7 +2258,7 @@ return {
     diagnosticReport:{call:function() { let text=readfile('/tmp/xray-smart-diagnostic.txt'); return text ? {ok:true,report:text} : {ok:false,message:'Сначала запусти диагностику.'}; }},
     status:{call:function() { return parse(command('/bin/sh /usr/libexec/xray-smart/status.sh') || '{}',{}); }},
     links:{call:function() { let s=trim(readfile(root+'links.txt')||''); return {links:s?split(s,'\n'):[]}; }},
-    categories:{call:function() { return {routes:parse(readfile(root+'pending-routes.json')||readfile(root+'routes.json')||'{}',{}),pending:access(root+'pending-routes.json'),
+    categories:{call:function() { return {comparison:parse(readfile('/tmp/xray-smart-dat-comparison')||'{}',{}),routes:parse(readfile(root+'pending-routes.json')||readfile(root+'routes.json')||'{}',{}),pending:access(root+'pending-routes.json'),
         geosite:parse(readfile(root+'geosite-catalog.json')||'[]',[]),geoip:parse(readfile(root+'geoip-catalog.json')||'[]',[])}; }},
     core:{call:function() { return parse(readfile(root+'core-status.json')||'{}',{}); }},
     configuration:{call:function() {
@@ -2309,7 +2345,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261222-v31';
+var UI_VERSION='20261222-v32';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -2536,6 +2572,27 @@ return view.extend({
             }
         });
     }
+    function showDatComparison(){
+        routesCall().then(function(info){
+            var data=info.comparison||{};
+            if(!data.stamp){notify({ok:false,message:'Сначала нажми «Проверить» в строке «Базы DAT».'});return;}
+            function size(n){return n==null?'—':n.toLocaleString('ru-RU')+' Б';}
+            function total(o){return o?size(Object.keys(o).reduce(function(n,k){return n+o[k];},0)):'нет данных';}
+            var body=E('div',{style:'max-height:60vh;overflow:auto'},[
+                E('p',{},data.stamp+' · До проверки → новый набор. Размер в файле не равен расходу ОЗУ.')]);
+            ['geosite','geoip'].forEach(function(kind){
+                var g=data[kind],old=g.old||{},next=g.new||{};
+                body.appendChild(E('h4',{},kind+'.dat · '+total(g.old)+' → '+total(next)));
+                if(g.covered.length)body.appendChild(E('p',{},'Уже покрыто общим Proxy · '+g.covered.length));
+                var keys=Array.from(new Set(Object.keys(next).concat(Object.keys(old))));
+                keys.sort(function(a,b){return (next[b]||0)-(next[a]||0);});
+                keys.forEach(function(k){
+                    body.appendChild(E('div',{class:'xs-line'},[E('span',{},k),E('span',{},size(old[k])+' → '+size(next[k]))]));
+                });
+            });
+            ui.showModal('Сравнение DAT',[body,E('button',{class:'btn',click:ui.hideModal},'Закрыть')]);
+        }).catch(function(e){notify({ok:false,message:String(e)});});
+    }
     var fallbackSelect=E('select',{},[E('option',{value:'direct'},'Direct — напрямую'),E('option',{value:'proxy'},'Proxy — через VPN'),E('option',{value:'block'},'Block — блокировать')]);
     var collect;
     function renderRoutes(info){
@@ -2753,7 +2810,7 @@ return view.extend({
             E('section',{},[E('h3',{},'Настройки'),configButton,button('Сбросить все настройки','reset-settings','Выключить службу, удалить ключи и подписку, сбросить маршруты, исключения и проверки? Сначала сделай экспорт копии. LAN пойдёт напрямую.'),
                 E('h4',{},'Резервные копии'),backupDownload,backupUpload,upload,
                 E('details',{class:'xs-danger'},[E('summary',{},'Удаление Xray Smart'),button('Удалить Xray Smart','uninstall','Удалить Xray Smart, настройки и локальный автобэкап? Сначала скачай бэкап на ПК.')])]),
-            E('section',{},[E('h3',{},'Обновления'),updateRow('Xray Smart',0,githubText,installUpdate),updateRow('Ядро Xray',1,coreInfo,coreInstall),updateRow('Базы DAT',2,datInfo,datInstall)])
+            E('section',{},[E('h3',{},'Обновления'),updateRow('Xray Smart',0,githubText,installUpdate),updateRow('Ядро Xray',1,coreInfo,coreInstall),updateRow('Базы DAT',2,datInfo,datInstall),E('button',{class:'btn',click:showDatComparison},'Сравнение DAT')])
 
 
         ])
@@ -2791,8 +2848,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261222-v31' > "$ROOT/version"
-    echo 2026122231 > "$ROOT/release-sequence"
+    printf '%s\n' '20261222-v32' > "$ROOT/version"
+    echo 2026122232 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -3124,7 +3181,7 @@ reset_settings() {
     : > "$LINKS"
     echo '[]' > "$ROOT/exclusions.json"
     rm -rf /tmp/xray-smart-endpoints
-    rm -f /tmp/xray-smart-dat-check /tmp/xray-smart-dat-offer /tmp/xray-smart-active-node
+    rm -f /tmp/xray-smart-dat-comparison /tmp/xray-smart-dat-phase /tmp/xray-smart-dat-memory /tmp/xray-smart-dat-check /tmp/xray-smart-dat-offer /tmp/xray-smart-active-node
     rm -f "$ROOT"/subscription.json "$ROOT"/profile.json "$ROOT"/pending-routes.json "$ROOT"/categories.json "$CONF" /tmp/xray-smart-pauses /tmp/xray-smart-sub-* /tmp/xray-smart-node-probe-* /tmp/xray-smart-miss
     smart_detach
     echo 'Настройки сброшены.'
@@ -3419,7 +3476,7 @@ uninstall() {
     # Keep a working DNS instead of restoring potentially broken old Podkop settings.
     /etc/init.d/firewall reload >/dev/null 2>&1 || true
     /etc/init.d/dnsmasq restart || true
-    rm -f /tmp/xray-smart-diagnostic.txt /tmp/xray-smart-dat-phase /tmp/xray-smart-dat-memory /tmp/xray-smart-geo-message /tmp/xray-smart-github.json /tmp/xray-smart-pauses /tmp/xray-smart-sub-status /tmp/xray-smart-sub-list
+    rm -f /tmp/xray-smart-diagnostic.txt /tmp/xray-smart-dat-comparison /tmp/xray-smart-dat-phase /tmp/xray-smart-dat-memory /tmp/xray-smart-geo-message /tmp/xray-smart-github.json /tmp/xray-smart-pauses /tmp/xray-smart-sub-status /tmp/xray-smart-sub-list
     rm -rf "$ROOT" "$SYSTEM"
     echo 'Менеджер удалён; его конфигурация и правила откатаны. DNS проверка:'
     nslookup -type=A google.com 127.0.0.1 || true
