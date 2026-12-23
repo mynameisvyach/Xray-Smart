@@ -1469,7 +1469,7 @@ json_activate(){
     mv "$work/rules" "$ROOT/profile.json"
     rm -f "$meta"
     if [ -s "$work/library" ];then mv "$work/library" "$catalog";fi
-    complete_change 'Ручной JSON включён. Сначала действуют ваши правила, затем правила профиля.'
+    complete_change 'Ключ включён. Сначала действуют ваши правила, затем правила ключа.'
     exit 0
 }
 public_options(){
@@ -1488,13 +1488,18 @@ activate_subscription(){
     rm -f "$saved"
 }
 complete_change(){
-    changing=no
+    # Keep the rollback snapshot until an explicitly selected VLESS passes HTTPS.
+    if [ "${manual_target:-0}" = 0 ];then changing=no;fi
     release_health
     rm -f /tmp/xray-smart-pauses /tmp/xray-smart-miss /tmp/xray-smart-node-probe-* /tmp/xray-smart-health-next /tmp/xray-smart-reserve-last /tmp/xray-smart-better-node "$list" "$preview"
     if [ -f "$ROOT/enabled" ];then
-        XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh" >/dev/null 2>&1 ||
-            { note "$1 Проверь доступность узлов и перехват LAN."; exit 0; }
+        if ! XRAY_SELECT=${manual_target:-0} XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh" >/dev/null 2>&1;then
+            if [ "${manual_target:-0}" != 0 ];then stop 'Выбранный ключ не прошёл проверку. Возвращаю прежнее подключение.';fi
+            note "$1 Проверь доступность узлов и перехват LAN."
+            exit 0
+        fi
     fi
+    changing=no
     note "$1"
 }
 case "$mode" in
@@ -1521,9 +1526,25 @@ case "$mode" in
         elif jq -e '.useSavedDevice==true' "$input" >/dev/null; then
             stop 'Сохранённые данные устройства доступны только для прежней подписки.'
         fi ;;
-    sub-json-use|sub-json-delete)
+    sub-json-use|sub-json-rename|sub-json-delete)
         [ -s "$catalog" ] || stop 'Нет сохранённых JSON.'
         jq -ce --slurpfile req "$input" '[.[]|select(.name==$req[0].name)]|select(length==1)|.[0]' "$catalog" > "$work/item" || stop 'Профиль не найден.'
+        if [ "$mode" = sub-json-rename ];then
+            jq -ce --slurpfile req "$input" '
+              $req[0].newName as $n | select($n|type=="string" and length>0 and length<=96 and (explode|all(.[];.>=32 and .!=127))) |
+              select(all(.[];.name!=$n)) |
+              map(if .name==$req[0].name then .name=$n | .profile[0].name=$n else . end)' "$catalog" > "$work/library" || stop 'Проверь название. Возможно, оно уже занято.'
+            [ "$(wc -c < "$work/library")" -le 98304 ] || stop 'Сократи название.'
+            begin_change
+            if is_json && jq -e --slurpfile req "$input" '.[0].name==$req[0].name' "$ROOT/profile.json" >/dev/null;then
+                jq -c --slurpfile req "$input" '.[0].name=$req[0].newName' "$ROOT/profile.json" > "$work/renamed"
+                mv "$work/renamed" "$ROOT/profile.json"
+            fi
+            mv "$work/library" "$catalog"
+            changing=no
+            note 'Ключ переименован.'
+            exit 0
+        fi
         if [ "$mode" = sub-json-delete ];then
             if is_json && jq -e --slurpfile req "$input" '.[0].name==$req[0].name' "$ROOT/profile.json" >/dev/null;then stop 'Сначала включи другой ключ.';fi
             jq -c --slurpfile req "$input" 'map(select(.name!=$req[0].name))' "$catalog" > "$work/library"
@@ -1544,6 +1565,11 @@ case "$mode" in
         complete_change 'Используется сохранённый профиль подписки.'
         exit 0 ;;
     sub-manual|sub-forget)
+        if [ "$mode" = sub-manual ] && [ -s "$input" ] && jq -e '.target!=null' "$input" >/dev/null;then
+            manual_target=$(jq -er '.target|select(type=="number" and .==floor and .>=1 and .<=64)' "$input") || stop 'Проверь номер ключа.'
+            [ -s "$manual" ] && [ "$manual_target" -le "$(wc -l < "$manual")" ] || stop 'Обнови список ключей.'
+            [ -f "$ROOT/enabled" ] && smart_running || stop 'Сначала включи службу.'
+        fi
         if ! has_profile || { is_json && [ "$mode" = sub-forget ]; }; then
             [ "$mode" = sub-forget ] || stop 'Ручной список уже используется.'
             rm -f "$saved" "$list" "$preview"
@@ -1778,10 +1804,22 @@ if [ "$mode" = sub-json ];then
     jq -cne --slurpfile old "$old" --slurpfile item "$work/selected" --slurpfile p "$work/rules" '
        ($old[0] // []) | select(all(.[];.name!=$item[0].name)) | . + [{name:$item[0].name,links:$item[0].links,profile:$p[0]}]' > "$work/library" || stop 'Такое имя уже занято.'
     [ "$(wc -c < "$work/library")" -le 98304 ] || stop 'Не хватает места в списке JSON (96 КиБ).'
+    if jq -e '.saveOnly==true' "$input" >/dev/null && [ -s "$ROOT/links.txt" ]; then
+        smart_storage_ready || stop 'Не хватает места.'
+        mv "$work/library" "$catalog" || stop 'Не удалось сохранить ключ.'
+        note 'Ключ добавлен. Активное подключение не менялось.'
+        exit 0
+    fi
     json_activate
 fi
 if [ "$mode" = sub-import ]; then
-    if has_profile; then stop 'Сначала включи ручной режим.'; fi
+    if has_profile; then
+        smart_storage_ready || stop 'Не хватает места.'
+        chmod 600 "$work/links" && mv "$work/links" "$manual" || stop 'Не удалось сохранить ручные ключи.'
+        rm -f "$list" "$preview"
+        note 'Ключи импортированы. Активное подключение не менялось.'
+        exit 0
+    fi
     smart_storage_ready || stop 'Не хватает места.'
     begin_change
     prepare_source
@@ -2472,7 +2510,7 @@ action=${1:-}
 path=${2:-}
 case "$action" in
     diagnose|manager-check|dat-check|enable|disable|restart|update-geo|uninstall|core-check|core-update|reset-settings|manager-update|switch-link|select-link) ;;
-    sub-json|sub-json-use|sub-json-delete|sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use|set-health-settings|set-exclusions|set-routes|import-backup|add-link|set-link|delete-link) ;;
+    sub-json|sub-json-use|sub-json-rename|sub-json-delete|sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use|set-health-settings|set-exclusions|set-routes|import-backup|add-link|set-link|delete-link) ;;
     *) rmdir /tmp/xray-smart-web-job.lock 2>/dev/null; exit 2 ;;
 esac
 trap 'rm -f /tmp/xray-smart-web-payload; rmdir /tmp/xray-smart-web-job.lock 2>/dev/null || true' EXIT
@@ -2487,7 +2525,7 @@ case "$action" in
             printf 'Готово: %s\n' "$message" > /tmp/xray-smart-job-status
         else echo 'Ошибка: не удалось завершить диагностику.' > /tmp/xray-smart-job-status; fi
         exit "$result" ;;
-    sub-json|sub-json-use|sub-json-delete|sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use)
+    sub-json|sub-json-use|sub-json-rename|sub-json-delete|sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use)
         sh /usr/libexec/xray-smart/subscription.sh "$action" >/dev/null 2>&1; result=$?
         if [ "$result" = 0 ]; then prefix=Готово; else prefix=Ошибка; fi
         printf '%s: %s\n' "$prefix" "$(cat /tmp/xray-smart-sub-status 2>/dev/null || echo 'Проверь подписку.')" > /tmp/xray-smart-job-status
@@ -3066,7 +3104,9 @@ return {
     setExclusions:{args:{data:''},call:function(req){let v=req.args.data;if(type(v)!='string'||length(v)>20000||type(parse(v,null))!='array')return {ok:false,message:'Неверные исключения'};return queued('set-exclusions',v,null);}},
     diagnosticReport:{call:function() { let text=readfile('/tmp/xray-smart-diagnostic.txt'); return text ? {ok:true,report:text} : {ok:false,message:'Сначала запусти диагностику.'}; }},
     status:{call:function() { return parse(command('/bin/sh /usr/libexec/xray-smart/status.sh') || '{}',{}); }},
-    links:{call:function() { let s=trim(readfile(root+'links.txt')||''); return {links:s?split(s,'\n'):[]}; }},
+    links:{call:function() {
+        let parked=access(root+'subscription.json')||length(parse(readfile(root+'profile.json')||'[]',[]))>0;
+        let s=trim(readfile(root+(parked?'manual-links.txt':'links.txt'))||''); return {links:s?split(s,'\n'):[]}; }},
     categories:{call:function() { return {routes:parse(readfile(root+'pending-routes.json')||readfile(root+'routes.json')||'{}',{}),pending:access(root+'pending-routes.json'),
         geosite:parse(readfile(root+'geosite-catalog.json')||'[]',[]),geoip:parse(readfile(root+'geoip-catalog.json')||'[]',[])}; }},
     core:{call:function() { return parse(readfile(root+'core-status.json')||'{}',{}); }},
@@ -3134,7 +3174,7 @@ return {
         let s=req.args.data;
         if(type(s)!='string'||length(s)>60000)return {ok:false,message:'Слишком большой профиль (до 60 000 байт)'};
         let b=parse(s,null);
-        if(type(b)!='object'||type(b.action)!='string'||index(['sub-json','sub-json-use','sub-json-delete','sub-list','sub-apply','sub-import','sub-refresh','sub-forget','sub-manual','sub-use'],b.action)<0)return {ok:false,message:'Неверное действие'};
+        if(type(b)!='object'||type(b.action)!='string'||index(['sub-json','sub-json-use','sub-json-rename','sub-json-delete','sub-list','sub-apply','sub-import','sub-refresh','sub-forget','sub-manual','sub-use'],b.action)<0)return {ok:false,message:'Неверное действие'};
         return queued(b.action,s,null);
     }},
     exportBackup:{call:function() {
@@ -3160,7 +3200,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261223-v53';
+var UI_VERSION='20261223-v54';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -3262,7 +3302,7 @@ return view.extend({
             tabs[2].btn.hidden=!!s.subscription;
             if(s.subscription&&!tabs[2].panel.hidden)activate(0);
         }
-        if(healthBtn&&(s.subscription||s.manualJSON))healthBtn.hidden=true;
+
         var gh=s.github||{};
         githubText.textContent=(gh.message||'Проверка GitHub ежедневно в 00:00')+(gh.checked?' · '+new Date(gh.checked).toLocaleString('ru-RU'):'');
         installUpdate.disabled=!!s.busy||gh.available!==true||!/^[0-9a-f]{64}$/.test(gh.digest||'');
@@ -3280,10 +3320,10 @@ return view.extend({
         var mode=!s.enabled?'Выключен':!s.running?'Остановлен':s.degraded?'Нет узлов':'Работает';
         state.replaceChildren(tile('Служба',mode,!s.enabled?'':s.running&&!s.degraded?'ok':'warn'),
           tile('Трафик LAN',s.intercept?'Перехват':'Напрямую',s.intercept?'ok':s.enabled?'warn':''),
-          s.subscription?tile('Источник','Подписка'):s.manualJSON?tile('Источник','Ручной JSON'):tile('Активный ключ',s.active_node?'№ '+s.active_node:'—'),tile('Обновление DAT',dt));
+          s.subscription?tile('Источник','Подписка'):s.manualJSON?tile('Источник','Ручные ключи'):tile('Активный ключ',s.active_node?'№ '+s.active_node:'—'),tile('Обновление DAT',dt));
 
         Object.keys(selectButtons).forEach(function(k){
-            var b=selectButtons[k],active=Number(k)===s.active_node&&s.running;
+            var b=selectButtons[k],active=!s.subscription&&!s.manualJSON&&Number(k)===s.active_node&&s.running;
             b.disabled=!!s.busy||!s.enabled||!s.running||active;
             b.textContent=active?'Активный ключ':'Включить этот ключ';
             b.title=!s.running?'Сначала включи службу':'Проверить HTTPS и выбрать для общего прокси. Правила стран сохраняются.';
@@ -3297,11 +3337,12 @@ return view.extend({
         if(!s.busy&&s.job==='Готово: manager-update')job.textContent='Обновление завершено';
         if(!s.busy&&(s.job||'')==='Готово: core-update')job.textContent=s.core_update_message||s.job;
         if(s.manager_version&&s.manager_version!==UI_VERSION)job.textContent+=' · Версия панели '+UI_VERSION+' отличается от менеджера '+s.manager_version+'. Обнови страницу без кэша.';
-        (s.nodes||[]).forEach(function(n){if(metrics[n.index])metrics[n.index].textContent=(n.index===s.active_node?'Активен · ':'')+(n.pause?'Пауза ещё '+Math.ceil(n.pause/60)+' мин':'HTTPS · '+n.delay)+' · ↑ '+bytes(n.upload)+' · ↓ '+bytes(n.download);});
+        if(!s.subscription&&!s.manualJSON)(s.nodes||[]).forEach(function(n){if(metrics[n.index])metrics[n.index].textContent=(n.index===s.active_node?'Активен · ':'')+(n.pause?'Пауза ещё '+Math.ceil(n.pause/60)+' мин':'HTTPS · '+n.delay)+' · ↑ '+bytes(n.upload)+' · ↓ '+bytes(n.download);});
         if(wasBusy&&!s.busy){
             var done=afterAction;afterAction=null;
+            if((done==='add-link'||done==='sub-json')&&(s.job||'').startsWith('Готово:'))clearNewKey();
             if(done&&done.indexOf('sub-')===0){
-                subLoad(done==='sub-list').then(function(){
+                subLoad(done==='sub-list',done).then(function(){
                     if(done!=='sub-list'){
                         if((s.job||'').startsWith('Готово:')){subURL.value='';sourceURL='';}
                         loadManualLinks().then(function(v){renderLinks(v.links||[]);setStatus(latest);});
@@ -3366,36 +3407,49 @@ return view.extend({
         ])]);
     }
     function loadManualLinks(){
-        return (subActive||jsonActive) ? Promise.resolve({links:[]}) : linksCall();
+        if(sourceMode!=='manual')return Promise.resolve({links:[]});
+        return linksCall().then(function(v){hasManual=!!(v.links||[]).length;return v;});
     }
     function renderLinks(values){
         keysLoaded=true;
         links.replaceChildren();metrics={};selectButtons={};
-        if(!values.length)links.appendChild(E('p',{},'Добавь первый ключ.'));
+        if(!values.length&&!jsonKeys.length)links.appendChild(E('p',{},'Добавь первый ручной ключ.'));
+        var parked=subActive||jsonActive;
+        if(jsonActive)manualSub.disabled=!values.length;
+        if(!values.length&&jsonKeys.length&&subActive)manualSub.title='Включится первый сохранённый ключ.';
+        else manualSub.title='';
         values.forEach(function(v,i){
             var input=E('input',{type:'password',value:v,autocomplete:'off',spellcheck:false,style:'width:100%;margin:8px 0'});
             selectButtons[i+1]=E('button',{class:'btn cbi-button-action',style:'margin:0 8px 6px 0',click:function(){
                 if(selectButtons[i+1].disabled)return;
                 if(input.value!==v){notify({ok:false,message:'Сначала сохрани изменение ключа.'});return;}
+                if(parked){sendJSON({action:'sub-manual',target:i+1});return;}
                 var node=(latest.nodes||[]).find(function(n){return n.index===i+1;});
                 if(node&&node.pause&&!window.confirm('Проверить ключ №'+(i+1)+' и снять паузу после успешного переключения?'))return;
                 selectButtons[i+1].disabled=true;afterAction='select-link';result(selectLink(i+1));
             }},'Включить этот ключ');
-            metrics[i+1]=E('div',{},'Ожидаю статистику…');
+            metrics[i+1]=E('div',{},parked?'Сохранён':'Ожидаю статистику…');
             var remove=E('button',{class:'btn cbi-button-negative',click:function(){if(window.confirm('Удалить ключ '+(i+1)+'?'))result(deleteLink(i+1),'links');}},'Удалить');
-            remove.disabled=subActive||values.length<=1;input.readOnly=subActive;
-            remove.title=values.length<=1?'Нужен хотя бы один ключ':'';
+            remove.disabled=!parked&&values.length<=1;
+            remove.title=remove.disabled?'Нужен хотя бы один ключ':'';
             links.appendChild(E('div',{class:'xs-key'},[
-                E('strong',{},'Ключ '+(i+1)),E('span',{style:'margin-left:10px'},document.createTextNode(label(v))),
-                E('button',{class:'btn',hidden:subActive,click:function(){renameKey(i+1,v);}},'Переименовать'),metrics[i+1],input,selectButtons[i+1],
-                E('button',{class:'btn',click:function(e){input.type=input.type==='password'?'text':'password';e.currentTarget.textContent=input.type==='password'?'Показать':'Скрыть';}},'Показать'),                E('button',{class:'btn cbi-button-action',style:subActive?'display:none':'margin-right:8px',click:function(){result(setLink(i+1,input.value),'links');}},'Заменить'),
+                E('strong',{},'Ключ '+(i+1)+' · VLESS'),E('span',{style:'margin-left:10px'},document.createTextNode(label(v))),
+                E('button',{class:'btn',click:function(){renameKey(i+1,v);}},'Переименовать'),metrics[i+1],input,selectButtons[i+1],
+                E('button',{class:'btn',click:function(e){input.type=input.type==='password'?'text':'password';e.currentTarget.textContent=input.type==='password'?'Показать':'Скрыть';}},'Показать'),                E('button',{class:'btn cbi-button-action',style:'margin-right:8px',click:function(){result(setLink(i+1,input.value),'links');}},'Заменить'),
                 remove
             ]));
         });
-        var input=E('input',{type:'password',placeholder:'vless://…',autocomplete:'off',style:'width:min(100%,650px);margin:8px 0'});
-        var add=E('button',{class:'btn cbi-button-action',click:function(){result(addLink(input.value),'links');}},'+ Добавить');
-        if(subActive||jsonActive)return;add.disabled=values.length>=64;
-        links.appendChild(E('div',{},[input,add]));
+        jsonKeys.forEach(function(item,i){
+            var active=jsonActive&&item.name===activeJSONName;
+            links.appendChild(E('div',{class:'xs-key'},[
+                E('strong',{},'Ключ '+(values.length+i+1)+' · JSON'),
+                E('span',{style:'margin-left:10px'},document.createTextNode(item.name)),
+                E('button',{class:'btn',click:function(){renameJSON(item);}},'Переименовать'),
+                E('div',{},'Узлов VLESS · '+item.count),
+                E('button',{class:'btn cbi-button-action',disabled:active,click:function(){sendJSON({action:'sub-json-use',name:item.name});}},active?'Активный ключ':'Включить этот ключ'),
+                E('button',{class:'btn cbi-button-negative',disabled:active,click:function(){if(window.confirm('Удалить ключ «'+item.name+'»?'))sendJSON({action:'sub-json-delete',name:item.name});}},'Удалить')
+            ]));
+        });
     }
     var manualContainer=E('div',{},[links]);
     var subRead=call('subscription'),subSend=call('subscriptionAction',['data']);
@@ -3451,20 +3505,25 @@ return view.extend({
                 }
                 payload.name=subSelect.value;
 
-                if(action==='sub-import'&&(latest.nodes||[]).length&&!window.confirm('Заменить ручной список всеми ключами выбранного подключения?'))return;
+                if(action==='sub-import'&&(subActive||jsonActive?hasManual:(latest.nodes||[]).length)&&!window.confirm('Заменить ручной список всеми ключами выбранного подключения?'))return;
 
             }
+        }
+        if(action==='sub-manual'&&!hasManual&&jsonKeys.length){
+            if(!jsonActive)sendJSON({action:'sub-json-use',name:jsonKeys[0].name});
+            return;
         }
         if(action==='sub-manual'&&!hasManual&&!window.confirm('Ручной список пуст. Скопировать в него текущие узлы без правил профиля?'))return;
         if(action==='sub-forget'&&!window.confirm('Удалить сохранённую подписку?'))return;
         afterAction=action;subMessage.textContent='Выполняется…';result(subSend(JSON.stringify(payload)));
     }
     function subBtn(text,action){return E('button',{class:'btn',click:function(){subRun(action);}},text);}
-    var refreshSub=subBtn('Обновить сейчас','sub-refresh'),manualSub=subBtn('Включить ручной список','sub-manual'),
+    var refreshSub=subBtn('Обновить сейчас','sub-refresh'),manualSub=subBtn('Включить ручной режим','sub-manual'),
         useSub=subBtn('Включить подписку','sub-use'),forgetSub=subBtn('Удалить подписку','sub-forget');
     var sourceMode='',extracting=false,hasSaved=false,jsonActive=false,savedChoices=[],savedName='',savedEntry='';
-    var jsonBox=E('div',{hidden:true}),jsonList=E('div'),jsonText=E('textarea',{rows:6,placeholder:'Вставь JSON Xray с outbounds и routing',autocomplete:'off',spellcheck:false,style:'width:100%;font-family:monospace'});
-    var jsonName=E('input',{type:'text',placeholder:'Имя ключа',maxlength:96,autocomplete:'off'}),jsonEntry=E('select',{hidden:true});
+    var jsonKeys=[],activeJSONName='';
+    var jsonBox=E('div',{class:'xs-key',hidden:true}),jsonText=E('textarea',{rows:2,placeholder:'Вставь vless://… или JSON Xray',autocomplete:'off',spellcheck:false,style:'width:100%;font-family:monospace'});
+    var jsonName=E('input',{type:'text',placeholder:'Название (необязательно)',maxlength:96,autocomplete:'off'}),jsonEntry=E('select',{hidden:true});
     function sendJSON(data){
         if(latest.busy)return;
         var body=JSON.stringify(data);
@@ -3489,29 +3548,43 @@ return view.extend({
             jsonEntry.hidden=tags.length<2;
         }catch(e){}
     });
-    function renderLibrary(v){
-        jsonList.replaceChildren();
-        (v.library||[]).forEach(function(item){
-            var active=v.manualJSON&&item.name===v.jsonName;
-            jsonList.appendChild(E('div',{class:'xs-row'},[
-                E('strong',{},document.createTextNode(item.name+' · '+item.count+' VLESS')),
-                E('button',{class:'btn',disabled:active,click:function(){sendJSON({action:'sub-json-use',name:item.name});}},active?'Активен':'Включить этот ключ'),
-                E('button',{class:'btn',disabled:active,click:function(){if(window.confirm('Удалить JSON «'+item.name+'»?'))sendJSON({action:'sub-json-delete',name:item.name});}},'Удалить')
-            ]));
-        });
+    function renameJSON(item){
+        var field=E('input',{type:'text',maxlength:96,style:'width:100%',value:item.name});
+        ui.showModal('Название ключа',[field,E('div',{class:'xs-row'},[
+            E('button',{class:'btn cbi-button-action',click:function(){
+                var name=field.value.trim();
+                if(!name||name===item.name)return;
+                ui.hideModal();sendJSON({action:'sub-json-rename',name:item.name,newName:name});
+            }},'Сохранить название'),
+            E('button',{class:'btn',click:ui.hideModal},'Отмена')
+        ])]);
     }
-    jsonBox.append(jsonList,E('details',{class:'xs-key'},[
-        E('summary',{},'Добавить JSON-профиль'),jsonText,
-        E('div',{class:'xs-row'},[jsonName,jsonEntry,E('button',{class:'btn cbi-button-action',click:function(){
-            var obj;
-            try{obj=parseJSONKey();}catch(e){notify({ok:false,message:'Вставь один JSON-профиль Xray с массивом outbounds.'});return;}
-            var name=jsonName.value.trim()||String(obj.remarks||obj.name||'JSON').slice(0,96);
-            sendJSON({action:'sub-json',name:name,profile:obj,lanEntry:jsonEntry.value||''});
-        }},'Сохранить и включить')]),
-        E('small',{},'Сначала ваши правила, затем маршруты JSON. Для остальных соединений действует выбор из раздела «Маршрутизация».')
-    ]));
+    function clearNewKey(){
+        jsonText.value='';jsonName.value='';jsonEntry.hidden=true;jsonEntry.value='';
+    }
+    function addManualKey(){
+        if(latest.busy)return;
+        var raw=jsonText.value.trim(),name=jsonName.value.trim();
+        if(raw.startsWith('vless://')){
+            var value=name?raw.split('#')[0]+'#'+encodeURIComponent(name):raw;
+            if(value.length>2048||/[\r\n]/.test(value)){notify({ok:false,message:'Вставь одну VLESS-ссылку до 2048 символов.'});return;}
+            afterAction='add-link';result(addLink(value),'links');return;
+        }
+        var obj;
+        try{obj=parseJSONKey();}catch(e){notify({ok:false,message:'Вставь ссылку VLESS или один JSON Xray с массивом outbounds.'});return;}
+        if(!name){
+            var base=String(obj.remarks||obj.name||'JSON').trim().slice(0,86)||'JSON';
+            name=base;
+            for(var i=2;jsonKeys.some(function(k){return k.name===name;});i++)name=base+' '+i;
+        }
+        sendJSON({action:'sub-json',name:name,profile:obj,saveOnly:true,lanEntry:jsonEntry.value||''});
+    }
+    jsonBox.append(jsonText,E('div',{class:'xs-row'},[jsonName,jsonEntry,E('button',{class:'btn cbi-button-action',click:addManualKey},'+ Добавить')]));
     var sourceContainer=E('div'),sourceTabs=E('div',{class:'xs-row'}),sourceForm=E('div',{class:'xs-key',role:'group'});
-    var manualTab=E('button',{class:'btn',click:function(){if(!latest.busy)showSource('manual');}},'Ручные ключи');
+    var manualTab=E('button',{class:'btn',click:function(){if(!latest.busy){
+        showSource('manual');
+        loadManualLinks().then(function(v){renderLinks(v.links||[]);setStatus(latest);}).catch(function(){notify({ok:false,message:'Не удалось загрузить ручные ключи.'});});
+    }}},'Ручные ключи');
     var subscriptionTab=E('button',{class:'btn',click:function(){if(!latest.busy)showSource('subscription');}},'Подписка');
     var extract=E('button',{class:'btn',click:function(){showSource('manual',true);}},'Извлечь из подписки');
     var applySub=subBtn('Применить профиль','sub-apply'),importSub=subBtn('Импортировать ключи','sub-import');
@@ -3567,19 +3640,21 @@ return view.extend({
         var manual=mode==='manual';
         manualTab.setAttribute('aria-pressed',String(manual));
         subscriptionTab.setAttribute('aria-pressed',String(!manual));
-        links.hidden=!manual||subActive||jsonActive||extracting;
+        links.hidden=!manual||extracting;
         jsonBox.hidden=!manual||extracting;
         if(!manual&&!keep&&linked&&savedChoices.length)fillChoices(savedChoices,true);
 
-        extract.hidden=!manual||subActive||jsonActive||extracting;
-        manualSub.hidden=!manual||(!subActive&&!jsonActive);
+        extract.hidden=!manual||extracting;
+        manualSub.hidden=!manual;
+        manualSub.disabled=!subActive&&(!jsonActive||!hasManual);
+        manualSub.textContent=subActive?'Включить ручной режим':jsonActive?'Включить список VLESS':'Ручной режим включён';
         sourceForm.hidden=manual&&!extracting;
         mountInputs();
         refreshSub.hidden=manual||!subActive||!linked;
         useSub.hidden=manual||subActive||!hasSaved;
         forgetSub.hidden=manual||(!subActive&&!hasSaved);
         deviceFields.hidden=extracting;
-        healthBtn.hidden=subActive||jsonActive||!manual||extracting;
+        healthBtn.hidden=!manual;
         subURL.placeholder=extracting||!linked?'https://…':'Оставь пустым для текущей подписки';
         applySub.hidden=extracting;
         importSub.hidden=!extracting;
@@ -3638,22 +3713,22 @@ return view.extend({
         describeChoice();
         subChoice.hidden=!choices.length;
     }
-    function subLoad(showList){
+    function subLoad(showList,action){
         return subRead().then(function(v){
             jsonActive=!!v.manualJSON;savedChoices=v.choices||[];savedName=v.name||'';savedEntry=v.lanEntry||'';
-            renderLibrary(v);
-            if(!showList&&(latest.job||'').startsWith('Готово:')){jsonText.value='';jsonName.value='';jsonEntry.hidden=true;jsonEntry.value='';}
+            jsonKeys=v.library||[];activeJSONName=v.jsonName||'';
             subActive=!!v.active;linked=!!v.linked;hasManual=!!v.manual;
             subURL.placeholder=linked?'Оставь пустым для текущей подписки':'https://…';
             var currentName=connectionName(v.name,'Сохранённый профиль');
-            subTitle.textContent='Источник подключений · '+(subActive?'Подписка '+currentName:jsonActive?'Ручной JSON · '+v.jsonName:'Ручные ключи');
+            subTitle.textContent='Источник подключений · '+(subActive?'Подписка '+currentName:jsonActive?'Ручные ключи · '+v.jsonName:'Ручные ключи');
             subMessage.textContent=v.message||'';
             hasSaved=!!v.saved;
             savedAgent=v.userAgent||'';
             savedDevice=v.customDevice?{id:v.deviceID||'',hasID:!!v.hwid,model:v.deviceModel||'',platform:[v.deviceOS,v.deviceVersion].filter(Boolean).join(' ')}:null;
             useSub.textContent='Включить подписку · '+currentName;
             var resetView=!sourceMode||(!showList&&(latest.job||'').startsWith('Готово:'));
-            showSource(resetView?(subActive?'subscription':'manual'):sourceMode,!resetView&&extracting,!resetView);
+            var keepManual=action==='sub-import'||(action&&action.indexOf('sub-json')===0);
+            showSource(resetView?(subActive&&!keepManual?'subscription':'manual'):sourceMode,!resetView&&extracting,!resetView);
             if(showList&&!(latest.job||'').startsWith('Ошибка:')){
                 fillChoices(v.options||[],!extracting&&!subURL.value.trim());
             }
@@ -3934,8 +4009,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261223-v53' > "$ROOT/version"
-    echo 2026122353 > "$ROOT/release-sequence"
+    printf '%s\n' '20261223-v54' > "$ROOT/version"
+    echo 2026122354 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -3973,6 +4048,13 @@ SYSTEM=/usr/libexec/xray-smart
 smart_rotate_logs
 FW=$ROOT/firewall.sh
 LINKS=$ROOT/links.txt
+case "${1:-}" in
+    add-link|set-link|delete-link)
+        if [ -f "$ROOT/subscription.json" ] || { [ -s "$ROOT/profile.json" ] && jq -e 'length>0' "$ROOT/profile.json" >/dev/null; }; then
+            LINKS=$ROOT/manual-links.txt
+            if [ ! -f "$LINKS" ]; then umask 077; : > "$LINKS"; fi
+        fi ;;
+esac
 CONF=/etc/xray-smart/config.json
 
 disable() {
@@ -4121,8 +4203,11 @@ repair_dns() (
 )
 
 apply_links() {
-    if [ -f "$ROOT/subscription.json" ] || { [ -s "$ROOT/profile.json" ] && jq -e 'length>0' "$ROOT/profile.json" >/dev/null; }; then
-        rm -f "$1"; echo 'Сначала переключись на «Ручные ключи».';return 1
+    if [ "$LINKS" = "$ROOT/manual-links.txt" ];then
+        if [ -s "$1" ];then sh "$INSTALLER" validate-links "$1" || return 1;fi
+        chmod 600 "$1" && mv -f "$1" "$LINKS" || return 1
+        echo 'Ручные ключи сохранены. Активное подключение не менялось.'
+        return 0
     fi
     smart_storage_ready || return 1
     candidate=$1
@@ -4214,7 +4299,7 @@ delete_link() {
     index=$1
     case "$index" in ''|*[!0-9]*) echo 'Неверный номер ключа.'; return 1 ;; esac
     count=$(wc -l < "$LINKS")
-    [ "$count" -ge 2 ] || { echo 'Последний ключ удалить нельзя.'; return 1; }
+    [ "$LINKS" = "$ROOT/manual-links.txt" ] || [ "$count" -ge 2 ] || { echo 'Последний ключ удалить нельзя.'; return 1; }
     [ "$index" -ge 1 ] && [ "$index" -le "$count" ] || return 1
     tmp=$(mktemp /tmp/xray-smart-links.XXXXXX)
     trap 'rm -f "$tmp"' EXIT
