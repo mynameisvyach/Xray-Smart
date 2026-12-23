@@ -279,6 +279,24 @@ get_param() {
     printf '%s' "$query" | tr '&' '\n' | sed -n "s/^$1=//p" | head -n 1
 }
 
+decode_transport_field() {
+    get_param "$1" | LC_ALL=C awk '
+    BEGIN {hex="0123456789ABCDEF"}
+    { for(i=1;i<=length($0);i++){
+        c=substr($0,i,1)
+        if(c=="%"){
+            if(i+2>length)exit 1
+            a=index(hex,toupper(substr($0,++i,1)))-1
+            b=index(hex,toupper(substr($0,++i,1)))-1
+            n=16*a+b
+            if(a<0||b<0||n<32||n==127)exit 1
+            c=sprintf("%c",n)
+        }
+        if(c~/[[:cntrl:]]/)exit 1
+        printf "%s",c
+    }}'
+}
+
 node_json() {
     index=$1
     link=$2
@@ -300,27 +318,55 @@ node_json() {
     security=$(get_param security)
     transport=$(get_param type)
     encryption=$(get_param encryption)
-    [ "$security" = reality ] && [ "$transport" = tcp ] && [ "$encryption" = none ] \
-        && [ "$flow" = xtls-rprx-vision ] || fail "Узел $index: поддерживается VLESS Reality TCP Vision."
+    path='';authority='';stream_mode=''
+    case "$transport" in
+      tcp|raw|'') transport=tcp;;
+      ws|grpc|httpupgrade|xhttp)
+        [ -z "$flow" ] || fail "Узел $index: Vision требует TCP."
+        if [ "$transport" = grpc ];then
+            path=$(decode_transport_field serviceName) || fail "Узел $index: проверь serviceName."
+            authority=$(decode_transport_field authority) || fail "Узел $index: проверь authority."
+        else
+            path=$(decode_transport_field path) || fail "Узел $index: проверь path."
+            authority=$(decode_transport_field host) || fail "Узел $index: проверь host."
+        fi
+        stream_mode=$(get_param mode)
+        case "$stream_mode" in ''|auto|multi|gun|stream-one|stream-up|packet-up) ;; *) fail "Узел $index: неизвестный mode.";;esac
+        ;;
+      *) fail "Узел $index: неподдерживаемый транспорт.";; esac
+    case "$security" in tls|reality) ;; *) fail "Узел $index: требуется TLS или Reality.";; esac
+    case "$flow" in xtls-rprx-vision|'') ;; *) fail "Узел $index: неизвестный flow.";; esac
+    [ "${encryption:-none}" = none ] || fail "Узел $index: неизвестное шифрование."
+    if [ "$security" = tls ];then
+        sni=${sni:-$host}
+        pbk='';sid=''
+    fi
+    fp=${fp:-chrome}
     printf '%s' "$uuid" | grep -Eq '^[a-fA-F0-9-]{36}$' || fail "Узел $index: неверный UUID"
     printf '%s' "$host" | grep -Eq '^[a-zA-Z0-9.-]+$' || fail "Узел $index: неверное имя сервера"
     printf '%s' "$port" | grep -Eq '^[0-9]{1,5}$' || fail "Узел $index: неверный порт"
     [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || fail "Узел $index: неверный порт"
     printf '%s' "$sni" | grep -Eq '^[a-zA-Z0-9.-]+$' || fail "Узел $index: неверный SNI"
-    printf '%s' "$pbk" | grep -Eq '^[a-zA-Z0-9_-]+$' || fail "Узел $index: неверный publicKey"
+    [ "$security" = tls ] || printf '%s' "$pbk" | grep -Eq '^[a-zA-Z0-9_-]+$' || fail "Узел $index: неверный publicKey"
     printf '%s' "$fp" | grep -Eq '^[a-zA-Z0-9_-]+$' || fail "Узел $index: неверный fingerprint"
     if [ -n "$sid" ]; then
         printf '%s' "$sid" | grep -Eq '^[a-fA-F0-9]+$' || fail "Узел $index: неверный shortId"
     fi
-    jq -cn --arg index "$index" --arg host "$host" --arg port "$port" \
+    jq -cn --arg net "$transport" --arg path "$path" --arg authority "$authority" --arg mode "$stream_mode" \
+       --arg security "$security" --arg index "$index" --arg host "$host" --arg port "$port" \
        --arg uuid "$uuid" --arg flow "$flow" --arg sni "$sni" \
        --arg pbk "$pbk" --arg fp "$fp" --arg sid "$sid" '
       {tag:("proxy-ru" + (("0"+$index)[-2:])),protocol:"vless",
        settings:{vnext:[{address:$host,port:($port|tonumber),
                           users:[{id:$uuid,encryption:"none",flow:$flow}]}]},
-       streamSettings:{network:"tcp",security:"reality",
-          realitySettings:{serverName:$sni,fingerprint:$fp,publicKey:$pbk,shortId:$sid},
-          sockopt:{mark:2,domainStrategy:"ForceIPv4"}}}'
+       streamSettings:({network:$net,security:$security,sockopt:{mark:2,domainStrategy:"ForceIPv4"}} +
+          (if $net=="grpc" then {grpcSettings:{serviceName:$path,authority:$authority,multiMode:($mode=="multi")}}
+           elif $net=="ws" then {wsSettings:{path:$path,host:$authority}}
+           elif $net=="httpupgrade" then {httpupgradeSettings:{path:$path,host:$authority}}
+           elif $net=="xhttp" then {xhttpSettings:{path:$path,host:$authority,mode:(if $mode=="" then "auto" else $mode end)}}
+           else {} end) +
+          (if $security=="tls" then {tlsSettings:{serverName:$sni,fingerprint:$fp}}
+           else {realitySettings:{serverName:$sni,fingerprint:$fp,publicKey:$pbk,shortId:$sid}} end))}'
 }
 
 validate_links() {
@@ -647,6 +693,15 @@ smart_timeout() {
     wait "$smart_guard" 2>/dev/null || true
     return "$smart_result"
 }
+smart_profile_categories() {
+    jq -cs '
+        [.[] | if type=="array" then .[] else .profile[]? end |
+          (.domain[]?,.ip[]?,.source[]?) | strings | ascii_downcase |
+          select(test("^geo(site|ip):")) | split("@")[0] | split(":") |
+          {k:.[0],v:(.[1]|ltrimstr("!"))}] |
+        if any(.[];(.v|test("^[a-z0-9_!-]{1,80}$")|not)) then error("invalid DAT name")
+        else {geosite:([.[]|select(.k=="geosite")|.v]|unique),geoip:([.[]|select(.k=="geoip")|.v]|unique)} end' "$@"
+}
 XRAY_RUNTIME
     cat > "$SYSTEM/log-watch.sh" <<'XRAY_LOG_WATCH'
 #!/bin/sh
@@ -916,13 +971,14 @@ if (writefile(ARGV[2], ARGV[0]=='normalize' ? result : requested) == null) die('
 XRAY_ROUTES_UC
     cat > "$SYSTEM/profile.jq" <<'XRAY_PROFILE'
 # Treat profile data and restored backups as untrusted.
-def clean: type=="string" and length>0 and length<=253 and (explode|all(.[];.>=33 and .!=127)) and
-  (ascii_downcase | (startswith("ext:") or startswith("ext-ip:") or startswith("ext-domain:") or startswith("regexp:") or startswith("geosite:") or startswith("geoip:"))|not);
+def clean: type=="string" and length>0 and length<=1024 and (explode|all(.[];.>=32 and .!=127)) and
+  (ascii_downcase | (startswith("ext:") or startswith("ext-ip:") or startswith("ext-domain:") or startswith("ext+"))|not);
 def fields($total):
-  type=="object" and ((keys-["slot","domain","ip","network","port"])|length)==0 and
+  type=="object" and ((keys-["slot","domain","ip","network","port","protocol","source","sourcePort"])|length)==0 and
   (.slot|type=="number" and .==floor and .>=(-1-$total) and .<=$count) and
-  (has("domain") or has("ip") or has("network") or has("port")) and
-  ([.domain,.ip]|all(.[];.==null or (type=="array" and length>0 and length<=256 and all(.[];clean)))) and
+  (has("domain") or has("ip") or has("network") or has("port") or has("protocol") or has("source") or has("sourcePort")) and
+  ([.domain,.ip,.source,.protocol]|all(.[];.==null or (type=="array" and length>0 and length<=1024 and all(.[];clean)))) and
+  (.sourcePort==null or (.sourcePort|tostring|test("^[0-9,-]{1,128}$"))) and
   (.network==null or .network=="tcp" or .network=="udp" or .network=="tcp,udp" or .network=="udp,tcp") and
   (.port==null or (.port|tostring|length>0 and length<=128 and (explode|all(.[];(.>=48 and .<=57) or .==44 or .==45))));
 def tag:
@@ -936,9 +992,10 @@ else
   (if $modern then $input[1:] else $input end) as $rules |
   ($meta.groups // []) as $groups |
   if ($groups|type)!="array" or ($groups|length)>64 or
-     any($groups[];(.kind!="random" and .kind!="roundRobin") or
+     any($groups[];(.kind!="random" and .kind!="roundRobin" and .kind!="leastPing" and .kind!="leastLoad") or
+       (.fallback!=null and (.fallback|type!="number" or .!=floor or .< -1 or .>$count)) or
        (.members|type!="array" or length==0 or length>$count or any(.[];type!="number" or .!=floor or .<1 or .>$count))) or
-     ($rules|length)>128 or (all($rules[]; fields($groups|length))|not) or
+     ($rules|length)>512 or (all($rules[]; fields($groups|length))|not) or
      ($meta.defaultSlot|type!="number" or .!=floor or .< -1 or .>$count) or
      (["AsIs","IPIfNonMatch","IPOnDemand"]|index($meta.strategy))==null then error("profile")
   else
@@ -947,7 +1004,12 @@ else
     del(.routing.balancers) |
     (if ($groups|length)>0 then
        .routing.balancers=[range(0;($groups|length)) as $n |
-         {tag:("profile-"+($n|tostring)),strategy:{type:$groups[$n].kind},selector:[$groups[$n].members[]|tag]}]
+         {tag:("profile-"+($n|tostring)),strategy:{type:$groups[$n].kind},selector:[$groups[$n].members[]|tag]}+
+         (if $groups[$n].fallback!=null then {fallbackTag:($groups[$n].fallback|tag)} else {} end)]
+     else . end) |
+    (if any($groups[];.kind=="leastPing" or .kind=="leastLoad") then
+      .observatory={subjectSelector:([$groups[]|select(.kind=="leastPing" or .kind=="leastLoad")|.members[]|tag]|unique),
+        probeUrl:"https://cp.cloudflare.com/generate_204",probeInterval:"60s",enableConcurrency:false}
      else . end) |
     .routing.domainStrategy=$meta.strategy |
     .routing.rules = ([.routing.rules[]|select(.inboundTag!=null)] +
@@ -975,13 +1037,34 @@ def unpack:
     else empty end] end;
 def nameok: type=="string" and length>0 and length<=2048 and (explode|all(.[];.>=32 and .!=127));
 def link:
-  . as $o | .settings.vnext as $v | $v[0] as $n | $n.users[0] as $u |
-  .streamSettings as $s | $s.realitySettings as $r |
-  if ($v|length)!=1 or ($n.users|length)!=1 or $s.security!="reality" or
-     (["tcp","raw"]|index($s.network // "tcp"))==null or $o.proxySettings!=null or
+  . as $o | (.settings.vnext // [{address:.settings.address,port:.settings.port,users:[.settings]}]) as $v |
+  $v[0] as $n | $n.users[0] as $u | .streamSettings as $s |
+  (if $s.security=="tls" then $s.tlsSettings else $s.realitySettings end) as $r |
+  ($s.network // $s.method // "tcp") as $net |
+  ($s[($net+"Settings")] // {}) as $tr |
+  if ($v|length)!=1 or ($n.users|length)!=1 or (["reality","tls"]|index($s.security))==null or
+     (["tcp","raw","grpc","ws","httpupgrade","xhttp"]|index($net))==null or
+     ($net!="tcp" and $net!="raw" and ($u.flow // "")!="") or
+     ($tr.extra // {})!={} or ($tr.downloadSettings!=null) or
+     ((($tr.headers // {})|keys)-["Host","host"]|length)>0 or $o.proxySettings!=null or
      ($s.sockopt.dialerProxy // "")!="" or ($s.tcpSettings.header.type // "none")!="none" or
-     $u.flow!="xtls-rprx-vision" or ($u.encryption // "none")!="none" then error("transport") else
-  "vless://\($u.id)@\($n.address):\($n.port // 443)?security=reality&encryption=none&pbk=\($r.publicKey // $r.password // "")&sni=\($r.serverName // "")&fp=\($r.fingerprint // "chrome")&type=tcp&flow=xtls-rprx-vision&sid=\($r.shortId // "")#\(($o.tag // "VLESS")|@uri)" end;
+     (($u.flow // "")!="" and $u.flow!="xtls-rprx-vision") or ($u.encryption // "none")!="none" then error("transport") else
+  "vless://\($u.id)@\($n.address):\($n.port // 443)?security=\($s.security)&encryption=none&pbk=\($r.publicKey // $r.password // "")&sni=\($r.serverName // $n.address)&fp=\($r.fingerprint // "chrome")&type=\($net)&flow=\($u.flow // "")&sid=\($r.shortId // "")" +
+  (if $net=="grpc" then "&serviceName=\(($tr.serviceName // "")|@uri)&authority=\(($tr.authority // "")|@uri)&mode=\(if $tr.multiMode then "multi" else "gun" end)"
+   elif $net=="tcp" or $net=="raw" then ""
+   else "&path=\(($tr.path // "/")|@uri)&host=\(($tr.host // $tr.headers.Host // $tr.headers.host // "")|@uri)&mode=\(($tr.mode // "")|@uri)" end)
+  + "#"+(($o.tag // "VLESS")|@uri) end;
+def strategy:
+  (. // "AsIs") as $s | ({"asis":"AsIs","ipifnonmatch":"IPIfNonMatch","ipondemand":"IPOnDemand"}[$s|ascii_downcase] // $s);
+def arr: if type=="array" then . else [.] end;
+def normalize:
+  del(.domainMatcher,.ruleTag) | with_entries(select(.value!=null and .value!=[] and .value!="")) |
+  if has("domains") and (has("domain")|not) then .domain=.domains|del(.domains) else . end |
+  if has("domain") then .domain|=arr else . end |
+  if has("ip") then .ip|=arr else . end |
+  if has("protocol") then .protocol|=arr else . end |
+  if has("network") then .network|=(arr|join(",")|ascii_downcase|gsub(" ";"")) else . end |
+  if has("port") then .port|=(arr|map(tostring)|join(",")|gsub(" ";"")) else . end;
 def profile:
   if type=="string" then
     select(startswith("vless://")) |
@@ -998,13 +1081,24 @@ def profile:
        {name:.tag,kind:(.strategy.type // "random"),
         members:[range(0;($tags|length)) as $n |
           select(any($b.selector[]?; . as $prefix | ($tags[$n] // "") | startswith($prefix))) | $n+1],
-        unsupported:(.fallbackTag!=null or (.strategy.settings // {})!={} or (.selector|type)!="array")} ] as $groups |
+        fallback:(if (.fallbackTag // "")=="" then null
+          elif ($tags|index($b.fallbackTag))!=null then ($tags|index($b.fallbackTag))+1
+          elif ($direct|index($b.fallbackTag))!=null then -1
+          elif ($deny|index($b.fallbackTag))!=null then 0 else "unknown" end),
+        unsupported:((.strategy.settings // {})!={} or (.selector|type)!="array")} ] as $groups |
     ($groups|map(.name)) as $names |
-    [($cfg.routing.rules // [])[] | . as $r |
+    [($cfg.inbounds // [])[] | select(.protocol=="socks" or .protocol=="http" or .protocol=="tun" or .protocol=="mixed" or .protocol=="dokodemo-door")|.tag|strings] as $lan |
+    [($cfg.routing.rules // [])[] | normalize |
+      if has("inboundTag") then
+        if any((.inboundTag|arr)[]; . as $t | (($lan+["http","socks","tun","mixed","socks-in","http-in","tun-in","lan-tproxy4","local-socks"])|index($t))!=null)
+        then del(.inboundTag) | if (keys-["type","outboundTag","balancerTag"]|length)==0 then .network="tcp,udp" else . end
+        elif all((.inboundTag|arr)[]; .=="api" or .=="dns-in" or .=="dns" or .=="metrics") then empty
+        else . end
+      else . end | . as $r |
       ($tags|index($r.outboundTag)) as $idx |
       ($names|index($r.balancerTag)) as $group |
       if ((($r.outboundTag|type)=="string")==(($r.balancerTag|type)=="string")) or
-         (($r|keys)-["type","domain","ip","port","network","outboundTag","balancerTag","ruleTag"]|length)>0 or
+         (($r|keys)-["type","domain","ip","port","network","protocol","source","sourcePort","outboundTag","balancerTag","ruleTag"]|length)>0 or
          ($r.type // "field")!="field" or ($tags|unique|length)!=($tags|length) then null
       elif $r.balancerTag!=null then
         if $group==null then null else del(.type,.balancerTag,.ruleTag)+{slot:(-2-$group)} end
@@ -1014,16 +1108,23 @@ def profile:
       else null end] as $rules |
     {name:([.remarks,.remark,.name,.ps,.title,$nodes[0].tag,"Xray"]|map(select(nameok))|first),
      links:$supported,skipped:$skipped,
-     issue:(if ($supported|length)==0 then "Нет совместимых VLESS"
+     issue:(if ($supported|length)==0 then "Нет совместимых VLESS с TLS или Reality"
             elif ($supported|length)>64 then "Более 64 узлов" else null end),
-     groups:[$groups[]|{kind,members}],
+     groups:[$groups[]|{kind,members,fallback}|with_entries(select(.value!=null))],
      defaultSlot:(if .outbounds[0].protocol=="freedom" then -1 elif .outbounds[0].protocol=="blackhole" then 0 else 1 end),
-     strategy:(.routing.domainStrategy // "AsIs"),
+     strategy:(.routing.domainStrategy|strategy),
      rules:($rules|map(select(.!=null))),encoded:false,
-     complex:($skipped>0 or (["AsIs","IPIfNonMatch","IPOnDemand"]|index($cfg.routing.domainStrategy // "AsIs"))==null or
-       ([.outbounds[].tag|strings] | length!=(unique|length)) or any($rules[]?; .!=null and any(.domain[]?,.ip[]?;ascii_downcase|startswith("geosite:") or startswith("geoip:") or startswith("regexp:") or startswith("ext:"))) or ($rules|index(null))!=null or ($names|length!=(unique|length)) or
-       any($groups[];.unsupported or (.name|type)!="string" or (.members|length)==0 or (.kind!="roundRobin" and .kind!="random")) or .routing.script!=null or
-       any(.outbounds[];.protocol!="vless" and .protocol!="blackhole" and .protocol!="freedom"))}
+     complex:($skipped>0 or (["AsIs","IPIfNonMatch","IPOnDemand"]|index($cfg.routing.domainStrategy|strategy))==null or
+       ([.outbounds[].tag|strings] | length!=(unique|length)) or any($rules[]?; .!=null and any(.domain[]?,.ip[]?;ascii_downcase|startswith("ext:") or startswith("ext-ip:") or startswith("ext-domain:"))) or ($rules|index(null))!=null or ($names|length!=(unique|length)) or
+       any($groups[];.unsupported or .fallback=="unknown" or (.name|type)!="string" or (.members|length)==0 or (.kind!="roundRobin" and .kind!="random" and .kind!="leastPing" and .kind!="leastLoad")) or .routing.script!=null or
+       (["vless","blackhole","freedom"]|index($cfg.outbounds[0].protocol))==null)}
+    | if .complex then .reason=(
+        if $skipped>0 then "Есть несовместимые транспорты VLESS"
+        elif $cfg.routing.script!=null then "Сценарий маршрутизации"
+        elif ($rules|index(null))!=null then "Неподдерживаемое правило №"+((($rules|index(null))+1)|tostring)
+        elif any($groups[];.unsupported or .fallback=="unknown" or (.members|length)==0 or (.kind!="roundRobin" and .kind!="random" and .kind!="leastPing" and .kind!="leastLoad")) then "Параметры балансировщика"
+        elif any($rules[];any(.domain[]?,.ip[]?;ascii_downcase|startswith("ext"))) then "Внешний файл правил"
+        else "Проверь теги выходов и стратегию маршрутизации" end) else . end
   else empty end;
 . as $raw | unpack | if .==[] then ($raw|compact|@base64d|unpack) else . end |
 (if type=="array" then . else [.] end) |
@@ -1115,7 +1216,21 @@ prepare_source(){
         stop 'Конфигурация источника отклонена. Прежний источник сохранён.'
     mv "$work/links" "$ROOT/links.txt"
 }
+prepare_profile_data(){
+    smart_profile_categories "$work/rules" > "$work/geo-needed" || stop 'Ошибка в названии категории профиля.'
+    for kind in geosite geoip;do
+        jq -c --arg k "$kind" '[.[$k][]|ascii_upcase]' "$work/geo-needed" > "$work/geo-wanted"
+        [ "$(jq length "$work/geo-wanted")" -gt 0 ] || continue
+        if [ -s "$ROOT/geo/$kind.dat" ] && ucode "$SYSTEM/geo-compact.uc" "$ROOT/geo/$kind.dat" /dev/null "$work/geo-wanted" "$work/geo-found" >/dev/null 2>&1;then continue;fi
+        note 'Подготовка DAT для выбранного профиля…'
+        rm -f /tmp/xray-smart-geo-message
+        XRAY_DAT_BUTTON=1 XRAY_DAT_PROFILE="$work" sh "$SYSTEM/geo-update.sh" > "$work/geo-log" 2>&1 ||
+            stop "Для профиля нужны DAT. $(head -c 380 /tmp/xray-smart-geo-message 2>/dev/null || echo 'Проверь базы и наличие категорий.')"
+        break
+    done
+}
 activate_subscription(){
+    prepare_profile_data
     smart_storage_ready || stop 'Не хватает места.'
     begin_change
     if ! has_profile && [ -f "$ROOT/links.txt" ]; then cp "$ROOT/links.txt" "$manual"; fi
@@ -1322,7 +1437,7 @@ fetch_subscription(){
             return 0
         fi
         if jq -e 'type=="object" or type=="array"' "$work/body" >/dev/null 2>&1; then
-            record_failure 5 'Получен JSON. Нужен профиль с 1–64 узлами VLESS Reality TCP Vision.'
+            record_failure 5 'Получен JSON. Нужен профиль с 1–64 узлами VLESS с Reality или TLS.'
         elif head -c 512 "$work/body" | grep -qiE '<html|<!doctype html'; then
             record_failure 4 'Получена HTML-страница. Проверь прямую ссылку подписки.'
         else
@@ -1342,7 +1457,7 @@ case "$mode" in
     *) fetch_subscription ;;
 esac
 if [ "$mode" = sub-list ]; then
-    jq -c '[.[]|{name,complex,group,issue,skipped,count:(.links|length),rules:(.rules|length)} | with_entries(select(.value!=null and .value!=false))]' "$work/options" > "$work/public"
+    jq -c '[.[]|{name,complex,group,issue,reason,skipped,count:(.links|length),rules:(.rules|length)} | with_entries(select(.value!=null and .value!=false))]' "$work/options" > "$work/public"
     [ "$(wc -c < "$work/public")" -le 48000 ] || stop 'Слишком большой список профилей.'
     expires=$(( $(date +%s) + 180 ))
     jq -c --arg request "$request_id" --argjson expires "$expires" '
@@ -1360,7 +1475,7 @@ if [ "$mode" = sub-list ]; then
 fi
 jq -ec --slurpfile pick "$input" '[.[]|select(.name==$pick[0].name)]|select(length==1)|.[0]' "$work/options" > "$work/selected" || stop 'Имя отсутствует или повторяется. Обнови список подключений.'
 if jq -e '.issue!=null' "$work/selected" >/dev/null; then
-    stop 'Профиль требует от 1 до 64 совместимых VLESS Reality TCP Vision.'
+    stop 'Профиль требует от 1 до 64 совместимых VLESS с Reality или TLS.'
 fi
 if jq -e '(.skipped // 0)>0' "$work/selected" >/dev/null; then
     case "$mode" in
@@ -1376,9 +1491,9 @@ else
         [{defaultSlot:(.defaultSlot // 1),strategy:(.strategy // "AsIs"),groups:(.groups // [])}] + .rules' "$work/selected" > "$work/rules" ||
         stop 'Правила этого профиля не поддерживаются. Для импорта узлов открой «VLESS-ключи».'
 fi
-[ "$(wc -c < "$work/rules")" -le 16000 ] || stop 'Правила профиля больше 16 КБ.'
+[ "$(wc -c < "$work/rules")" -le 49152 ] || stop 'Правила профиля больше 48 КБ.'
 jq -r '.links[]' "$work/selected" > "$work/links"
-sh "$SYSTEM/installer.sh" validate-links "$work/links" > "$work/check" 2>&1 || stop 'Поддерживаются только ключи VLESS Reality TCP Vision.'
+sh "$SYSTEM/installer.sh" validate-links "$work/links" > "$work/check" 2>&1 || stop 'Поддерживаются только ключи VLESS с Reality или TLS.'
 if [ "$mode" = sub-import ]; then
     if has_profile; then stop 'Сначала включи ручной режим.'; fi
     smart_storage_ready || stop 'Не хватает места.'
@@ -1443,7 +1558,7 @@ let source = open(ARGV[0], 'r');
 let target = open(ARGV[1], 'w', 0o600);
 if (!source || !target) die('Cannot open geodata files');
 let wanted = json(readfile(ARGV[2]));
-if (type(wanted) != 'array' || length(wanted) > 100) die('Invalid categories');
+if (type(wanted) != 'array' || length(wanted) > 512) die('Invalid categories');
 let names = {}, found = {}, available = [], position = 0, total = 0;
 for (let code in wanted) {
     if (type(code) != 'string' || !match(code, /^[A-Z0-9_!-]{1,80}$/)) die('Invalid category');
@@ -1606,6 +1721,14 @@ rm -f "$stage/geosite.dat" "$stage/geoip.dat"
 rm -f "$ASSET/geosite.dat.new" "$ASSET/geoip.dat.new"
 ucode "$SYSTEM/routes.uc" normalize "$selected" "$TEMP/routes.json"
 ucode "$SYSTEM/routes.uc" categories "$TEMP/routes.json" "$TEMP/categories.json"
+# Retain categories used by the running and parked profiles across nightly updates.
+(
+    set -- /dev/null
+    for f in "$ROOT/profile.json" "$ROOT/saved-subscription.json" "${XRAY_DAT_PROFILE:-/dev/null}/rules";do
+        [ ! -s "$f" ] || set -- "$@" "$f"
+    done
+    smart_profile_categories "$@"
+) > "$TEMP/profile-categories" || problem 'Не удалось прочитать категории подписки.'
 live=no
 smart_running && live=yes
 if [ "$live" = no ] && [ -f "$ROOT/enabled" ] && [ "${XRAY_DAT_CHECK:-0}" != 1 ];then problem 'Служба включена, но не отвечает.';fi
@@ -1615,7 +1738,7 @@ ports=$(smart_ports)
 [ -n "$ports" ] || { log 'Нет VLESS-ключей.'; exit 1; }
 # Only compact output is written to /tmp. Full DAT goes through a bounded FIFO.
 for kind in geosite geoip; do
-    jq -c --arg k "$kind" '[.[$k][] | ascii_upcase]' "$TEMP/categories.json" > "$TEMP/$kind-requested.json"
+    jq -c --arg k "$kind" --slurpfile p "$TEMP/profile-categories" '[(.[$k][],$p[0][$k][])|ascii_upcase]|unique' "$TEMP/categories.json" > "$TEMP/$kind-requested.json"
     progress "Загрузка и обработка $kind.dat"
     budget=$(dat_budget)
     downloaded=no
@@ -1693,7 +1816,11 @@ echo available > /tmp/xray-smart-dat-check
 [ "${XRAY_DAT_CHECK:-0}" != 1 ] || exit 0
 progress 'Сборка конфигурации'
 rm -f "$TEMP/"*-requested.json "$TEMP/parse.log" "$TEMP/curl.log"
-sh "$SYSTEM/installer.sh" candidate "$ROOT/links.txt" "$TEMP/routes.json" "$stage/" "$TEMP/config.json" || problem 'Не удалось собрать конфигурацию.'
+if [ -n "${XRAY_DAT_PROFILE:-}" ];then
+    XRAY_PROFILE_FILE="$XRAY_DAT_PROFILE/rules" sh "$SYSTEM/installer.sh" candidate "$XRAY_DAT_PROFILE/links" "$TEMP/routes.json" "$stage/" "$TEMP/config.json" || problem 'Не удалось проверить маршруты подписки.'
+else
+    sh "$SYSTEM/installer.sh" candidate "$ROOT/links.txt" "$TEMP/routes.json" "$stage/" "$TEMP/config.json" || problem 'Не удалось собрать конфигурацию.'
+fi
 # Sample the validator only. VmHWM may be unavailable for a short-lived process.
 sample_peak() {
     peak=0
@@ -1770,6 +1897,15 @@ for kind in geosite geoip; do
     if [ -f "$ASSET/$kind.dat" ]; then mv "$ASSET/$kind.dat" "$stage/$kind.old"; else touch "$TEMP/$kind.absent"; fi
     mv "$stage/$kind.dat" "$ASSET/$kind.dat"
 done
+if [ -n "${XRAY_DAT_PROFILE:-}" ];then
+    # Activation will independently validate and atomically replace the running config.
+    for kind in geosite geoip;do cp "$TEMP/$kind-catalog.json" "$ROOT/$kind-catalog.json";done
+    committed=yes
+    rm -f /tmp/xray-smart-dat-offer
+    echo current > /tmp/xray-smart-dat-check
+    date -Iseconds > "$ROOT/last-geo-update"
+    exit 0
+fi
 mv -f "$TEMP/ready.json" /etc/xray-smart/config.json
 if [ "$live" = yes ];then
     progress 'Перезапуск Xray'
@@ -2714,7 +2850,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261222-v45';
+var UI_VERSION='20261223-v46';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -2946,8 +3082,9 @@ return view.extend({
         if(subActive)return;add.disabled=values.length>=64;
         links.appendChild(E('div',{},[input,add]));
     }
+    var manualContainer=E('div',{},[links]);
     var subRead=call('subscription'),subSend=call('subscriptionAction',['data']);
-    var subPane=E('section'),subURL=E('input',{type:'password',autocomplete:'off',spellcheck:false,placeholder:'https://…',style:'flex:1 1 240px'}),
+    var subPane=E('section'),subURL=E('input',{type:'url',autocomplete:'off',autocapitalize:'off',autocorrect:'off','data-lpignore':'true','data-1p-ignore':'true','data-bwignore':'true',spellcheck:false,placeholder:'https://…',style:'flex:1 1 240px'}),
         subSelect=E('select',{style:'width:100%'}),subMessage=E('p'),subTitle=E('strong'),subActions=E('div'),subChoice=E('div'),hasManual=false,subActive=false,linked=false,sourceURL='';
     function subRun(action){
         if(latest.busy)return;
@@ -2991,7 +3128,8 @@ return view.extend({
             else{
                 if(sourceURL!==payload.url||!subSelect.value){notify({ok:false,message:'Загрузите список заново и выберите подключение.'});return;}
                 var chosen=subSelect.options&&subSelect.options[subSelect.selectedIndex];
-                if(chosen&&chosen.skipped&&!window.confirm('Несовместимых узлов '+chosen.skipped+'. Продолжить только с доступными VLESS?'))return;
+                if(chosen&&chosen.problem){describeChoice();return;}
+                if(extracting&&chosen&&chosen.skipped&&!window.confirm('Несовместимых узлов '+chosen.skipped+'. Продолжить только с доступными VLESS?'))return;
                 payload.name=subSelect.value;
 
                 if(action==='sub-import'&&(latest.nodes||[]).length&&!window.confirm('Заменить ручной список всеми ключами выбранного подключения?'))return;
@@ -3006,13 +3144,13 @@ return view.extend({
     var refreshSub=subBtn('Обновить сейчас','sub-refresh'),manualSub=subBtn('Включить ручной список','sub-manual'),
         useSub=subBtn('Включить подписку','sub-use'),forgetSub=subBtn('Удалить подписку','sub-forget');
     var sourceMode='',extracting=false,hasSaved=false;
-    var sourceTabs=E('div',{class:'xs-row'}),sourceForm=E('div',{class:'xs-key'});
+    var sourceContainer=E('div'),sourceTabs=E('div',{class:'xs-row'}),sourceForm=E('div',{class:'xs-key',role:'group'});
     var manualTab=E('button',{class:'btn',click:function(){if(!latest.busy)showSource('manual');}},'VLESS-ключи');
     var subscriptionTab=E('button',{class:'btn',click:function(){if(!latest.busy)showSource('subscription');}},'Подписка');
     var extract=E('button',{class:'btn',click:function(){showSource('manual',true);}},'Извлечь из подписки');
     var applySub=subBtn('Применить профиль','sub-apply'),importSub=subBtn('Импортировать ключи','sub-import');
     var savedAgent='',agentEdited=false;
-    var agentInput=E('input',{type:'text',maxlength:256,autocomplete:'off',spellcheck:false,
+    var agentInput=E('input',{type:'text',maxlength:256,autocomplete:'off',autocapitalize:'off',autocorrect:'off','data-lpignore':'true','data-1p-ignore':'true','data-bwignore':'true',spellcheck:false,
         placeholder:'Happ/1.1.1/ios/1234567890123',style:'flex:1 1 220px;min-width:0'});
     agentInput.addEventListener('input',function(){
         agentEdited=true;
@@ -3063,10 +3201,12 @@ return view.extend({
         var manual=mode==='manual';
         manualTab.setAttribute('aria-pressed',String(manual));
         subscriptionTab.setAttribute('aria-pressed',String(!manual));
-        links.hidden=!manual||subActive;
+        links.hidden=!manual||subActive||extracting;
+
         extract.hidden=!manual||subActive||extracting;
         manualSub.hidden=!manual||!subActive;
         sourceForm.hidden=manual&&!extracting;
+        mountInputs();
         refreshSub.hidden=manual||!subActive||!linked;
         useSub.hidden=manual||subActive||!hasSaved;
         forgetSub.hidden=manual||(!subActive&&!hasSaved);
@@ -3084,9 +3224,18 @@ return view.extend({
         if(!agentEdited)agentInput.value=extracting||subURL.value.trim()?'':savedAgent;
         updateDeviceFields();
     });
-    subChoice.append(subSelect,applySub,importSub);
+    var choiceNote=E('small',{style:'white-space:normal'});
+    function describeChoice(){
+        var opt=subSelect.options&&subSelect.options[subSelect.selectedIndex];
+        var reason=opt&&opt.problem;
+        choiceNote.textContent=reason||'';
+        choiceNote.hidden=!reason;
+        applySub.disabled=importSub.disabled=!!reason;
+    }
+    subSelect.addEventListener('change',describeChoice);
+    subChoice.append(subSelect,applySub,importSub,choiceNote);
     sourceForm.append(deviceFields,agentRow,E('div',{class:'xs-row'},[subURL,subBtn('Загрузить подключения','sub-list')]),subChoice);
-    subPane.append(subTitle,sourceTabs,subActions,sourceForm,subMessage);
+    subPane.append(subTitle,sourceTabs,subActions,sourceContainer,subMessage);
     function subLoad(showList){
         return subRead().then(function(v){
             subActive=!!v.active;linked=!!v.linked;hasManual=!!v.manual;
@@ -3105,13 +3254,14 @@ return view.extend({
                 (v.options||[]).forEach(function(x,i){
                     if(x.group&&!extracting)return;
                     var name=connectionName(x.name,'Подключение №'+(i+1));
-                    var detail=x.issue||x.count+' VLESS'+(extracting?'':x.complex?' · доступно только извлечение':' · правил '+x.rules);
+                    var detail=x.issue||x.count+' VLESS'+(extracting?'':x.complex?' · '+(x.reason||'доступно только извлечение'):' · правил '+x.rules);
                     if(x.skipped&&!x.issue)detail+=' · пропущено '+x.skipped;
                     var opt=E('option',{value:x.name},document.createTextNode(name+' · '+detail));
                     opt.skipped=x.skipped||0;
-                    opt.disabled=!!x.issue||(!extracting&&!!x.complex);
+                    opt.problem=x.issue||(!extracting&&x.complex?(x.reason||'Неподдерживаемые правила')+'. Можно извлечь совместимые узлы в разделе VLESS-ключи.':'');
                     subSelect.appendChild(opt);
                 });
+                describeChoice();
                 subChoice.hidden=!(v.options||[]).length;
             }
         });
@@ -3219,7 +3369,7 @@ return view.extend({
         result(f.text().then(importBackup),true);upload.value='';
     }});
     function showReport(){diagnosticReport().then(function(r){if(!r.ok){notify(r);return;}ui.showModal('Диагностика · отчёт для ИИ',[E('textarea',{readonly:true,rows:24,style:'width:100%;font-family:monospace'},r.report),E('button',{class:'btn',click:function(){download('xray-smart-diagnostic.log',r.report);}},'Скачать отчёт для ИИ'),E('button',{class:'btn',click:ui.hideModal},'Закрыть')]);}).catch(function(e){notify({ok:false,message:String(e)});});}
-    var deviceBox=E('div');
+    var deviceBox=E('div'),devicesContainer=E('div');
     function normalizeDevice(id){
         if(/^vless:\/\//i.test(id)){
             var url=new URL(id),kind=(url.searchParams.get('type')||'tcp').toLowerCase();
@@ -3319,9 +3469,19 @@ return view.extend({
     .xs [hidden]{display:none!important}
     `);
     var nav=E('div',{class:'xs-row'}),body=E('div'),tabs=[];
-    var keysLoaded=false;
+    var keysLoaded=false,activeTab=0;
+    function mountInputs(){
+        devicesContainer.replaceChildren();
+        sourceContainer.replaceChildren();
+        manualContainer.replaceChildren();
+        if(activeTab===3)devicesContainer.appendChild(deviceBox);
+        if(activeTab!==1||!sourceMode)return;
+        if(!sourceForm.hidden)sourceContainer.appendChild(sourceForm);
+        if(!links.hidden)manualContainer.appendChild(links);
+    }
     function activate(n){
         if(n===2&&latest.subscription)return;
+        activeTab=n;mountInputs();
         if(n===1&&!keysLoaded){
             keysLoaded=true;links.textContent='Загружаю ключи…';
             subLoad(false).then(loadManualLinks).then(function(v){
@@ -3347,7 +3507,7 @@ return view.extend({
 
         ])
     ]);
-    tab('Подключения',[subPane,healthBtn,links]);
+    tab('Подключения',[subPane,healthBtn,manualContainer]);
     tab('Маршрутизация',[
         E('div',{class:'xs-line'},[E('h3',{},'Маршрутизация'),E('label',{},['Если нет совпадений ',fallbackSelect])]),
         E('p',{},'Правила общего блока сохраняются, но после применения работают только два других блока. Порядок проверки оставшихся правил — BLOCK → DIRECT → PROXY. Нажми ×, чтобы освободить пункт.'),
@@ -3355,7 +3515,7 @@ return view.extend({
         E('small',{},'При отказе всех узлов LAN переходит на прямой доступ, включая заблокированные адреса.')
     ]);
     tab('Исключения',[
-        E('h3',{},'Исключённые устройства и подсети'),E('p',{},'Можно указать MAC, IPv4 или подсеть IPv4/CIDR. Исключение по MAC действует и для IPv6; по IPv4/CIDR — только для IPv4. Срок сохраняется после перезагрузки.'),deviceBox,
+        E('h3',{},'Исключённые устройства и подсети'),E('p',{},'Можно указать MAC, IPv4 или подсеть IPv4/CIDR. Исключение по MAC действует и для IPv6; по IPv4/CIDR — только для IPv4. Срок сохраняется после перезагрузки.'),devicesContainer,
     ]);
     tabs[2].btn.hidden=!!latest.subscription;
     activate(0);
@@ -3381,8 +3541,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261222-v45' > "$ROOT/version"
-    echo 2026122245 > "$ROOT/release-sequence"
+    printf '%s\n' '20261223-v46' > "$ROOT/version"
+    echo 2026122346 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
