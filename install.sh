@@ -2629,7 +2629,19 @@ running=false; enabled=false; intercept=false; degraded=false; busy=false
 smart_running && running=true
 [ ! -f "$ROOT/enabled" ] || enabled=true
 [ ! -f "$ROOT/degraded" ] || degraded=true
-nft list table ip xray_smart >/dev/null 2>&1 && intercept=true
+lan=direct
+if nft list chain ip xray_smart lan >/dev/null 2>&1; then
+    if [ "$running" != true ] || [ "$enabled" != true ]; then
+        lan=held
+    elif nft list chain ip6 xray_smart lan >/dev/null 2>&1; then
+        lan=intercept
+        intercept=true
+    else
+        lan=partial
+    fi
+elif nft list table ip xray_smart >/dev/null 2>&1 || nft list table ip6 xray_smart >/dev/null 2>&1; then
+    lan=partial
+fi
 for lock in /tmp/xray-smart-web-job.lock /tmp/xray-smart-update.lock /tmp/xray-smart-restore.lock /tmp/xray-smart-core.lock /tmp/xray-smart-manager-update.lock; do
     [ ! -d "$lock" ] || busy=true
 done
@@ -2666,7 +2678,7 @@ jsonmode=false
 if [ ! -f "$ROOT/subscription.json" ] && [ -s "$ROOT/profile.json" ] && jq -e '.[0].manualJSON==true' "$ROOT/profile.json" >/dev/null;then jsonmode=true;submode=false;fi
 jq -n --argjson manualJSON "$jsonmode" --argjson subscription "$submode" --argjson github "$github" --slurpfile pauses "$work/pauses" --argjson active "$active" --slurpfile stats "$work/stats.json" --rawfile probes "$work/probes.txt" \
     --argjson count "$count" --argjson running "$running" --argjson enabled "$enabled" \
-    --argjson intercept "$intercept" --argjson degraded "$degraded" --argjson busy "$busy" \
+    --arg lan "$lan" --argjson intercept "$intercept" --argjson degraded "$degraded" --argjson busy "$busy" \
     --arg pending "$(test ! -f "$ROOT/pending-routes.json" || echo yes)" \
     --arg core_message "$(cat "$ROOT/core-update-message" 2>/dev/null || true)" \
     --argjson core_offer "$(jq -r '.update_available==true' "$ROOT/core-status.json" 2>/dev/null || echo false)" \
@@ -2681,7 +2693,7 @@ jq -n --argjson manualJSON "$jsonmode" --argjson subscription "$submode" --argjs
     (reduce ($stats[0].stat // [])[] as $s ({};.[$s.name]=(($s.value|tonumber?) // 0))) as $bytes |
     ($probes|split("\n")) as $delays |
     def bytes($i;$direction): $bytes["outbound>>>proxy-ru"+(("0"+($i|tostring))[-2:])+">>>traffic>>>"+$direction] // 0;
-    {subscription:$subscription,manualJSON:$manualJSON,core_checked:$core_checked,core_offer:$core_offer,dat_phase:$dat_phase,dat_check:$dat_check,github:$github,active_node:$active,running:$running,enabled:$enabled,intercept:$intercept,degraded:$degraded,busy:$busy,
+    {subscription:$subscription,manualJSON:$manualJSON,core_checked:$core_checked,core_offer:$core_offer,dat_phase:$dat_phase,dat_check:$dat_check,github:$github,active_node:$active,running:$running,enabled:$enabled,lan:$lan,intercept:$intercept,degraded:$degraded,busy:$busy,
      core_update_message:$core_message,routes_pending:($subscription==false and $pending=="yes"),manager_version:$manager,core:$core,last_update:$last,job:$job,restore_status:$restore,
      nodes:[range(1;$count+1) as $i | {index:$i,pause:($pauses[$i-1] // 0),delay:$delays[$i-1],upload:bytes($i;"uplink"),download:bytes($i;"downlink")}]} '
 XRAY_STATUS
@@ -3067,7 +3079,7 @@ refresh_fw(){
  sh /usr/libexec/xray-smart/endpoints.sh || return 1
  hash=$({ ucode /usr/libexec/xray-smart/devices.uc rules 4 2>/dev/null;ucode /usr/libexec/xray-smart/devices.uc rules 6 2>/dev/null;cat /tmp/xray-smart-endpoints/4.nft /tmp/xray-smart-endpoints/6.nft; } | sha256sum | cut -d ' ' -f1)
  saved=$(cat /tmp/xray-smart-exclusions-active 2>/dev/null || true)
- if [ "$hash" != "$saved" ] || ! nft list table ip xray_smart >/dev/null 2>&1 || ! nft list table ip6 xray_smart >/dev/null 2>&1;then sh "$ROOT/firewall.sh";fi
+ if [ "$hash" != "$saved" ] || ! nft list chain ip xray_smart lan >/dev/null 2>&1 || ! nft list chain ip6 xray_smart lan >/dev/null 2>&1;then sh "$ROOT/firewall.sh";fi
 }
 if [ -f "$ROOT/subscription.json" ] || { [ -s "$ROOT/profile.json" ] && jq -e 'length>0' "$ROOT/profile.json" >/dev/null; }; then
  [ "$manual" = 0 ] && [ "$target" = 0 ] || abort_check 'Выбор ключа доступен только в режиме VLESS.'
@@ -3479,7 +3491,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261223-v57';
+var UI_VERSION='20261223-v58';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -3618,7 +3630,7 @@ return view.extend({
         var when=new Date(s.last_update),dt=isNaN(when.getTime())?'Нет данных':when.toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
         var mode=!s.enabled?'Выключен':!s.running?'Остановлен':s.degraded?'Нет узлов':'Работает';
         state.replaceChildren(tile('Служба',mode,!s.enabled?'':s.running&&!s.degraded?'ok':'warn'),
-          tile('Трафик LAN',s.intercept?'Перехват':'Напрямую',s.intercept?'ok':s.enabled?'warn':''),
+          tile('Трафик LAN',s.lan==='held'?'Приостановлен':s.lan==='partial'?'Неполные правила':s.intercept?'Перехват':'Напрямую',s.intercept?'ok':s.enabled||s.lan==='held'||s.lan==='partial'?'warn':''),
           s.subscription?tile('Источник','Подписка'):s.manualJSON?tile('Источник','Ручные ключи'):tile('Активный ключ',s.active_node?'№ '+s.active_node:'—'),tile('Обновление DAT',dt));
 
         Object.keys(selectButtons).forEach(function(k){
@@ -3631,7 +3643,7 @@ return view.extend({
         switcher.title=switcher.disabled?'Нужны активный ключ, резервный ключ и свободная служба':'Проверить резерв и временно исключить текущий ключ';
         var names={'manager-check':'Проверка Xray Smart завершена','core-check':'Проверка ядра завершена','dat-check':'Проверка DAT завершена','reset-settings':'Настройки сброшены','delete-link':'Ключ удалён','add-link':'Ключ добавлен','set-link':'Ключ заменён','set-routes':'Маршруты сохранены','set-exclusions':'Исключения сохранены','set-health-settings':'Параметры проверок сохранены','update-geo':'Базы DAT обновлены','enable':'Служба включена','disable':'Служба выключена','restart':'Служба перезапущена','repair':'Диагностика завершена'};
         job.textContent=s.busy?((s.job||'').startsWith('Обновление ·')?s.job:'Выполняется операция…'):names[(s.job||'').replace(/^Готово: /,'')]||s.job||'';
-        notice.textContent=[s.nodes&&!s.nodes.length?'Добавь ключ или подписку в разделе «Подключения», затем включи службу и обнови DAT.':'',s.enabled&&!s.intercept?'LAN работает напрямую. Правила Xray сейчас не действуют.':'',s.routes_pending?'Часть правил ожидает DAT. Обнови базы для применения всех категорий.':''].filter(Boolean).join(' ');
+        notice.textContent=[s.nodes&&!s.nodes.length?'Добавь ключ или подписку в разделе «Подключения», затем включи службу и обнови DAT.':'',s.lan==='held'?'Правила LAN ещё активны, но работа службы не подтверждена. Связь может прерываться.':s.lan==='partial'?'Не хватает правил перехвата LAN. Если предупреждение не исчезнет, запусти диагностику.':s.enabled&&!s.intercept?'LAN работает напрямую. Правила Xray сейчас не действуют.':'',s.routes_pending?'Часть правил ожидает DAT. Обнови базы для применения всех категорий.':''].filter(Boolean).join(' ');
         notice.className='xs-alert';
         if(!s.busy&&s.job==='Готово: manager-update')job.textContent='Обновление завершено';
         if(!s.busy&&(s.job||'')==='Готово: core-update')job.textContent=s.core_update_message||s.job;
@@ -4167,7 +4179,11 @@ return view.extend({
         });deviceBox.appendChild(E('div',{style:'overflow:auto'},[table]));
         var select=E('select',{},[E('option',{value:''},'Выбери устройство')]);
         (v.clients||[]).forEach(function(c){select.appendChild(E('option',{value:c.mac},document.createTextNode((c.hostname||c.label||'Без имени')+' · '+c.ip+' · '+c.mac)));});
-        var alias=E('input',{placeholder:'Название устройства или подсети',maxlength:80}),address=E('input',{type:'password',autocomplete:'off',placeholder:'MAC, IPv4/CIDR или VLESS',style:'flex:1 1 210px'}),term=E('select',{},[E('option',{value:'0'},'Постоянно'),E('option',{value:'1'},'На время')]),duration=E('input',{type:'number',min:1,max:525600,value:60,style:'width:90px'});
+        var alias=E('input',{type:'text',autocomplete:'off',placeholder:'Название устройства или подсети',maxlength:80});
+        var address=E('input',{type:'text',autocomplete:'off',autocapitalize:'off',autocorrect:'off',spellcheck:'false',
+            'data-lpignore':'true','data-1p-ignore':'true','data-bwignore':'true','data-form-type':'other',
+            placeholder:'MAC, IPv4/CIDR или VLESS',style:'flex:1 1 210px'});
+        var term=E('select',{},[E('option',{value:'0'},'Постоянно'),E('option',{value:'1'},'На время')]),duration=E('input',{type:'number',min:1,max:525600,value:60,style:'width:90px'});
         select.addEventListener('change',function(){address.value='';var c=(v.clients||[]).find(function(x){return x.mac===select.value;});if(c)alias.value=c.hostname||c.label||'';});
         deviceBox.appendChild(E('p',{},'Для другого сервера вставь VLESS. Браузер передаст только адрес, порт и транспорт. Обход действует для всех соединений с этой целью.'));
         deviceBox.appendChild(E('div',{style:'display:flex;flex-wrap:wrap;gap:8px;margin-top:14px'},[select,address,alias,term,duration,' минут ',E('button',{class:'btn',click:function(){var id=address.value.trim()||select.value;if(!id)return;try{id=normalizeDevice(id);}catch(e){notify({ok:false,message:'Проверь адрес или ссылку VLESS.'});return;}if(id.startsWith('vpn:')){address.value='';if(!alias.value.trim())alias.value='VLESS';}if(!alias.value.trim()){notify({ok:false,message:'Укажите название устройства или подсети'});return;}var n=term.value==='0'?0:Number(duration.value);if(!Number.isInteger(n)||(term.value!=='0'&&n<1)||n>525600)return;var rows=exclusions.filter(function(x){return x.id!==id;});rows.push({id:id,hostname:alias.value.trim(),label:alias.value.trim(),until:n?Math.floor(Date.now()/1000)+n*60:0});saveDevices(JSON.stringify(rows));}},'Исключить')]));
@@ -4333,8 +4349,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
-    printf '%s\n' '20261223-v57' > "$ROOT/version"
-    echo 2026122357 > "$ROOT/release-sequence"
+    printf '%s\n' '20261223-v58' > "$ROOT/version"
+    echo 2026122358 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
