@@ -995,6 +995,7 @@ def safeChain($gs):
   ($gs|length)<=64 and all(range(0;($gs|length));walkNext([]));
 def clean: type=="string" and length>0 and length<=1024 and (explode|all(.[];.>=32 and .!=127)) and
   (ascii_downcase | (startswith("ext:") or startswith("ext-ip:") or startswith("ext-domain:") or startswith("ext+"))|not);
+# Bound the profile by bytes at import. Check every item without truncating long match lists.
 def fields($total):
   type=="object" and ((keys-["slot","domain","ip","network","port","protocol","source","sourcePort","localIP","localPort","attrs","dnsTarget"])|length)==0 and
   (.slot|type=="number" and .==floor and .>=(-1-$total) and .<=$count) and
@@ -1002,7 +1003,7 @@ def fields($total):
   (.localPort==null or (.localPort|type=="string" and length>0 and length<=128 and (explode|all(.[];(.>=48 and .<=57) or .==44 or .==45)))) and
   (.attrs==null or (.attrs|type=="object" and length>0 and length<=32 and all(to_entries[];(.key|clean) and (.value|clean)))) and
   (has("localIP") or has("localPort") or has("attrs") or has("domain") or has("ip") or has("network") or has("port") or has("protocol") or has("source") or has("sourcePort")) and
-  ([.domain,.ip,.source,.localIP,.protocol]|all(.[];.==null or (type=="array" and length>0 and length<=1024 and all(.[];clean)))) and
+  ([.domain,.ip,.source,.localIP,.protocol]|all(.[];.==null or (type=="array" and length>0 and all(.[];clean)))) and
   (.sourcePort==null or (.sourcePort|tostring|length>0 and length<=128 and (explode|all(.[];(.>=48 and .<=57) or .==44 or .==45)))) and
   (.network==null or .network=="tcp" or .network=="udp" or .network=="tcp,udp" or .network=="udp,tcp") and
   (.port==null or (.port|tostring|length>0 and length<=128 and (explode|all(.[];(.>=48 and .<=57) or .==44 or .==45))));
@@ -1391,7 +1392,7 @@ def rule:
  settings:(.strategy|obj|.settings|schema(["expected","maxRTT","tolerance","baselines","costs"])),
  emptyFallback:(.fallbackTag==""),fallback:(.fallbackTag|id),members:[$outs[]|.tag|strings|. as $tag|select(any(($g.selector|list[]|strings);. as $prefix|$tag|startswith($prefix)))|id]}],
  rules:[$rules|to_entries[]|rule]}};
-{format:"xray-smart-subscription-v1",version:"20261223-v51",
+{format:"xray-smart-subscription-v1",version:"20261223-v52",
  profiles:[map(select(.group!=true))|to_entries[]|.key as $idx|.value|report+{index:($idx+1)}]}
 XRAY_INSPECT
     cat > "$SYSTEM/subscription.sh" <<'XRAY_SUB'
@@ -3162,7 +3163,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261223-v51';
+var UI_VERSION='20261223-v52';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -3892,8 +3893,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261223-v51' > "$ROOT/version"
-    echo 2026122351 > "$ROOT/release-sequence"
+    printf '%s\n' '20261223-v52' > "$ROOT/version"
+    echo 2026122352 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
