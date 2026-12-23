@@ -2513,55 +2513,107 @@ log() { printf '%s\n' "$*" > "$ROOT/core-update-message"; printf '%s\n' "$*"; pr
 [ ! -d /tmp/xray-smart-update.lock ] && [ ! -d /tmp/xray-smart-restore.lock ] || { log 'Дождись операции с базами или бэкапом.'; exit 1; }
 mkdir "$LOCK" 2>/dev/null || { log 'Операция с ядром уже идёт.'; exit 1; }
 work=$(mktemp -d /tmp/xray-smart-core.XXXXXX) || { rmdir "$LOCK"; exit 1; }
-core_task=${1:-check}
 changed=no; success=no
 cleanup() {
     code=$?
     trap - EXIT HUP INT TERM
+    set +e
     if [ "$changed" = yes ] && [ "$success" != yes ]; then
-        cp "$work/xray.old" /usr/bin/xray.rollback
-        chmod 755 /usr/bin/xray.rollback
-        mv -f /usr/bin/xray.rollback /usr/bin/xray
         rm -f /tmp/xray-smart-core-version
-        XS_RELOAD=1 /etc/init.d/xray-smart restart >/dev/null 2>&1 || true
-        smart_wait || true
-        log 'Новый бинарник не прошёл проверку; прежний бинарник восстановлен. Версия пакета apk может отличаться от бинарника.'
+        if cmp -s "$work/xray.old" /usr/bin/xray;then
+            : # No replacement, keep the running process.
+        elif cp -p "$work/xray.old" /usr/bin/xray.rollback && mv -f /usr/bin/xray.rollback /usr/bin/xray;then
+            log 'Обновление не завершено. Возвращён прежний бинарник. Версия в apk может отличаться.'
+            if [ -f "$ROOT/enabled" ];then
+                XS_RELOAD=1 /etc/init.d/xray-smart restart >/dev/null 2>&1 && smart_wait ||
+                    log 'Прежний бинарник восстановлен, запуск службы не подтверждён. Открой диагностику.'
+            fi
+        else
+            rm -f /usr/bin/xray.rollback
+            log 'Ошибка отката ядра. Проверь свободное место и журнал управления.'
+        fi
     fi
     rm -rf "$work"; rmdir "$LOCK" 2>/dev/null || true
-    if [ "$core_task" = update ] && [ -f "$ROOT/enabled" ] && smart_running; then XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh" >/dev/null 2>&1 || true; fi
+    if [ "$changed" = yes ] && [ -f "$ROOT/enabled" ] && smart_running; then XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh" >/dev/null 2>&1 || true; fi
     exit "$code"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-# APK verifies signatures and chooses the architecture from this router's feeds.
-smart_apk update || { log 'Индексы OpenWrt недоступны; ядро не менялось.'; exit 1; }
-installed=$(/usr/bin/xray version | head -n 1)
-policy=$(apk policy xray-core)
-available=false
-updates=$(apk version -l '<' xray-core 2>/dev/null || true)
-printf '%s\n' "$updates" | grep -q '^xray-core-' && available=true || true
-jq -n --arg installed "$installed" --arg policy "$policy" --argjson update "$available" \
-    '{installed:$installed,repository:$policy,update_available:$update}' > "$ROOT/core-status.json"
+# Resolve by package name so apk can authenticate the payload against the repository index.
+progress(){ printf 'Обновление · %s\n' "$1" > /tmp/xray-smart-job-status; }
+apk_error(){
+    cat "$work/apk.log"
+    if grep -Eiq 'untrusted|signature|BAD archive|BAD checksum|integrity' "$work/apk.log";then
+        log 'apk не подтвердил подпись или целостность пакета. Проверь ключи и репозитории OpenWrt.'
+    elif grep -Eiq 'no space left|not enough space' "$work/apk.log";then
+        log 'Недостаточно места для обновления ядра.'
+    else log "$1";fi
+    exit 1
+}
+read_status(){
+    installed=$(/usr/bin/xray version | head -n 1)
+    [ -n "$installed" ] || return 1
+    policy=$(apk policy xray-core) || return 1
+    updates=$(apk version -l '<' xray-core) || return 1
+    available=false
+    printf '%s\n' "$updates" | grep -q '^xray-core-' && available=true
+    jq -n --arg installed "$installed" --arg policy "$policy" --argjson update "$available" \
+        '{installed:$installed,repository:$policy,update_available:$update}' > "$work/status" || return 1
+    mv "$work/status" "$ROOT/core-status.json"
+}
+[ "${1:-check}" != update ] || progress '1/4 · Проверяю репозитории OpenWrt'
+smart_apk update > "$work/apk.log" 2>&1 || apk_error 'Индексы OpenWrt недоступны. Ядро не менялось.'
+cat "$work/apk.log"
+read_status || { log 'Не удалось определить установленную и доступную версии Xray.';exit 1; }
 printf '%s\n' "$installed" "$policy"
 [ "${1:-check}" = update ] || exit 0
 [ "$available" = true ] || { log 'В подключённых репозиториях более новой версии нет.'; exit 0; }
-smart_apk fetch -R -o "$work" xray-core || { log 'Пакеты не скачались; текущее ядро сохранено.'; exit 1; }
-apk --no-network add --simulate "$work"/*.apk
-cp -p /usr/bin/xray "$work/xray.old"
-XS_RELOAD=1 /etc/init.d/xray-smart stop >/dev/null 2>&1 || true
+progress '2/4 · Проверяю план обновления xray-core'
+set -- xray-core
+if apk upgrade --help 2>&1 | grep -q -- '--preupgrade\[';then set -- --no-preupgrade "$@";fi
+apk upgrade --simulate "$@" > "$work/apk.log" 2>&1 || apk_error 'apk отклонил план обновления ядра. Подробности в журнале управления.'
+cat "$work/apk.log"
+if grep -E '^\([0-9]+/[0-9]+\)' "$work/apk.log" | grep -Ev ' Upgrading xray-core ' >/dev/null;then
+    log 'План apk затрагивает другие пакеты. Обновление остановлено до изменения системы.'
+    exit 1
+fi
+cp -p /usr/bin/xray "$work/xray.old" || { log 'Не удалось сохранить прежнее ядро в /tmp. Проверь свободную память.';exit 1; }
+progress '3/4 · Скачиваю и устанавливаю xray-core'
+# Keep Xray running for the proxy fallback. Retry only failed downloads before any replacement.
 changed=yes
-apk --no-network add "$work"/*.apk
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy NO_PROXY no_proxy
+done_apk=no
+for via in $(smart_ports);do
+    if [ "$via" != 0 ];then
+        proxy=http://127.0.0.1:$via
+        export HTTP_PROXY=$proxy HTTPS_PROXY=$proxy http_proxy=$proxy https_proxy=$proxy
+    fi
+    if apk upgrade "$@" > "$work/apk.log" 2>&1;then done_apk=yes;break;fi
+    grep -Eiq 'signature|untrusted|no space left|checksum|integrity' "$work/apk.log" && break
+    grep -Eiq 'fetch|download|network|timeout|timed out|connect|temporary error|resolve|unreachable' "$work/apk.log" || break
+    cmp -s "$work/xray.old" /usr/bin/xray || break
+    [ "$(apk policy xray-core 2>/dev/null)" = "$policy" ] || break
+    cat "$work/apk.log"
+done
+[ "$done_apk" = yes ] || apk_error 'apk не смог обновить Xray. Подробности в журнале управления.'
+cat "$work/apk.log"
+if cmp -s "$work/xray.old" /usr/bin/xray;then
+    changed=no
+    read_status || { log 'Не удалось подтвердить обновление в apk.';exit 1; }
+    [ "$available" = false ] || { log 'apk оставил прежнее ядро. Проверь ограничения версии и приоритет репозиториев.';exit 1; }
+    log 'Обновлена ревизия пакета. Бинарник не изменился, перезапуск не нужен.'
+    exit 0
+fi
 rm -f /tmp/xray-smart-core-version
-# A package upgrade may re-enable its stock service. Only our procd service is used.
+progress '4/4 · Проверяю конфигурацию и запуск ядра'
 /etc/init.d/xray disable >/dev/null 2>&1 || true
 if [ -s "$ROOT/config.json" ];then GOMAXPROCS=1 XRAY_LOCATION_ASSET="$ROOT/geo" /usr/bin/xray run -test -c "$ROOT/config.json";fi
 if [ -f "$ROOT/enabled" ]; then
     XS_RELOAD=1 /etc/init.d/xray-smart restart
-    smart_wait || { log 'Ядро не запустилось с текущим конфигом.'; exit 1; }
+    smart_wait && sleep 1 && smart_running || { log 'Ядро не запустилось с текущим конфигом.'; exit 1; }
 fi
 success=yes
-installed=$(/usr/bin/xray version | head -n 1)
-jq -n --arg installed "$installed" --arg policy "$(apk policy xray-core)" '{installed:$installed,repository:$policy,update_available:false}' > "$ROOT/core-status.json"
+read_status || { log 'Ядро установлено. Нажми «Проверить» для повторного чтения версии.'; exit 0; }
 log "Обновление завершено: $installed"
 XRAY_CORE_UPDATE
     cat > "$SYSTEM/status.sh" <<'XRAY_STATUS'
@@ -2668,6 +2720,14 @@ case "$action" in
             echo "Ошибка: ${reason:-проверь журнал обновления.}"
         fi > /tmp/xray-smart-job-status
         exit "$result" ;;
+    core-check|core-update)
+        rm -f /etc/xray-smart/core-update-message
+        /usr/libexec/xray-smart/actions.sh "$action"; result=$?
+        if [ "$result" != 0 ];then
+            reason=$(cat /etc/xray-smart/core-update-message 2>/dev/null)
+            printf 'Ошибка: %s\n' "${reason:-Проверь журнал управления.}" > /tmp/xray-smart-job-status
+            exit "$result"
+        fi ;;
     dat-check|update-geo)
         rm -f /tmp/xray-smart-geo-message
         /usr/libexec/xray-smart/actions.sh "$action"; result=$?
@@ -3409,7 +3469,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261223-v55';
+var UI_VERSION='20261223-v56';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -4261,8 +4321,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261223-v55' > "$ROOT/version"
-    echo 2026122355 > "$ROOT/release-sequence"
+    printf '%s\n' '20261223-v56' > "$ROOT/version"
+    echo 2026122356 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
