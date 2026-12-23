@@ -1,5 +1,6 @@
 """Regression tests for the embedded jq profile renderer. Requires jq and Python 3."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -7,7 +8,7 @@ import unittest
 
 
 class ProfileTest(unittest.TestCase):
-    def render(self, domains, manual=False):
+    def render(self, domains, manual=False, dns=None, resolver=None):
         script = (Path(__file__).resolve().parents[1] / "install.sh").read_text()
         renderer = script.split("<<'XRAY_PROFILE'\n", 1)[1].split("\nXRAY_PROFILE\n", 1)[0]
         profile = [
@@ -17,6 +18,9 @@ class ProfileTest(unittest.TestCase):
             {"slot": -1, "network": "tcp,udp"},
         ]
         config = {"outbounds": [{"tag": "proxy-ru01"}], "routing": {"rules": []}}
+        config["dns"] = {"servers": ["192.0.2.1"], "tag": "bootstrap-dns"}
+        if resolver is not None:
+            profile[0]["resolver"] = resolver
         if manual:
             profile[0]["manualJSON"] = True
             profile[0]["groups"] = [{"kind": "random", "members": [1]}]
@@ -30,8 +34,39 @@ class ProfileTest(unittest.TestCase):
             path.write_text(json.dumps(profile))
             return subprocess.run(
                 ["jq", "-e", "--argjson", "count", "1", "--slurpfile", "profile", str(path), renderer],
-                input=json.dumps(config), text=True, capture_output=True,
+                env=dict(os.environ, XS_DNS=json.dumps(dns or {})), input=json.dumps(config), text=True, capture_output=True,
             )
+
+    def test_profile_dns(self):
+        resolver = {
+            "tag": "provider",
+            "servers": [{"address": "192.0.2.2", "tag": "special"}],
+            "rules": [{"inboundTag": ["special"], "slot": -1, "network": "tcp,udp"}],
+        }
+        for manual in (False, True):
+            result = self.render(["domain:example.invalid"], manual, {"mode": "profile", "capture": True}, resolver)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            obj = json.loads(result.stdout)
+            capture, special, fallback = obj["routing"]["rules"][:3]
+            self.assertEqual(capture["inboundTag"], ["lan-tproxy4"])
+            self.assertEqual(capture["port"], "53")
+            self.assertEqual(special["inboundTag"], [obj["dns"]["servers"][0]["tag"]])
+            self.assertEqual(special["outboundTag"], "direct")
+            self.assertEqual(fallback["outboundTag"], "proxy-ru01")
+            self.assertNotIn("lan-tproxy4", fallback["inboundTag"])
+        default = self.render(["domain:example.invalid"], resolver=resolver)
+        self.assertEqual(json.loads(default.stdout)["dns"]["servers"], ["192.0.2.1"])
+
+    def test_custom_dns_and_fallback(self):
+        custom = ["192.0.2.3", "tcp://192.0.2.4", "https://dns.example.invalid/dns-query"]
+        for opts, expected in (({"mode": "profile"}, ["192.0.2.1"]),
+                               ({"mode": "custom", "servers": custom}, custom)):
+            result = self.render(["domain:example.invalid"], dns=opts)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["dns"]["servers"], expected)
+        for servers in ([], ["192.0.2.999"], ["file:///tmp/test"], ["192.0.2.3"] * 9):
+            result = self.render(["domain:example.invalid"], dns={"mode": "custom", "servers": servers})
+            self.assertNotEqual(result.returncode, 0)
 
     def test_manual_profile_order(self):
         result = self.render(["domain:example.invalid"], manual=True)

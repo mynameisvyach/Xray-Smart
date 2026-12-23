@@ -275,9 +275,14 @@ ensure_links() {
 
 }
 
-get_param() {
-    printf '%s' "$query" | tr '&' '\n' | sed -n "s/^$1=//p" | head -n 1
+param() {
+    rest="&$query"
+    case "$rest" in
+      *"&$1="*) rest=${rest#*"&$1="}; value=${rest%%&*} ;;
+      *) value='' ;;
+    esac
 }
+get_param() { param "$1"; printf '%s' "$value"; }
 
 decode_transport_field() {
     get_param "$1" | LC_ALL=C awk '
@@ -309,15 +314,15 @@ node_json() {
     query=${query%%\#*}
     host=${endpoint%:*}
     port=${endpoint##*:}
-    sni=$(get_param sni)
-    pbk=$(get_param pbk)
-    fp=$(get_param fp)
-    sid=$(get_param sid)
-    [ -n "$sid" ] || sid=$(get_param shortId)
-    flow=$(get_param flow)
-    security=$(get_param security)
-    transport=$(get_param type)
-    encryption=$(get_param encryption)
+    param sni; sni=$value
+    param pbk; pbk=$value
+    param fp; fp=$value
+    param sid; sid=$value
+    if [ -z "$sid" ];then param shortId;sid=$value;fi
+    param flow; flow=$value
+    param security; security=$value
+    param type; transport=$value
+    param encryption; encryption=$value
     path='';authority='';stream_mode=''
     case "$transport" in
       tcp|raw|'') transport=tcp;;
@@ -330,7 +335,7 @@ node_json() {
             path=$(decode_transport_field path) || fail "Узел $index: проверь path."
             authority=$(decode_transport_field host) || fail "Узел $index: проверь host."
         fi
-        stream_mode=$(get_param mode)
+        param mode; stream_mode=$value
         case "$stream_mode" in ''|auto|multi|gun|stream-one|stream-up|packet-up) ;; *) fail "Узел $index: неизвестный mode.";;esac
         ;;
       *) fail "Узел $index: неподдерживаемый транспорт.";; esac
@@ -342,16 +347,17 @@ node_json() {
         pbk='';sid=''
     fi
     fp=${fp:-chrome}
-    printf '%s' "$uuid" | grep -Eq '^[a-fA-F0-9-]{36}$' || fail "Узел $index: неверный UUID"
-    printf '%s' "$host" | grep -Eq '^[a-zA-Z0-9.-]+$' || fail "Узел $index: неверное имя сервера"
-    printf '%s' "$port" | grep -Eq '^[0-9]{1,5}$' || fail "Узел $index: неверный порт"
+    [ "${#uuid}" = 36 ] || fail "Узел $index: неверный UUID"
+    case "$uuid" in *[!a-fA-F0-9-]*) fail "Узел $index: неверный UUID";;esac
+    case "$host" in ''|-*|*[!a-zA-Z0-9.-]*) fail "Узел $index: неверное имя сервера";;esac
+    case "$port" in ''|*[!0-9]*|??????*) fail "Узел $index: неверный порт";;esac
     [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || fail "Узел $index: неверный порт"
-    printf '%s' "$sni" | grep -Eq '^[a-zA-Z0-9.-]+$' || fail "Узел $index: неверный SNI"
-    [ "$security" = tls ] || printf '%s' "$pbk" | grep -Eq '^[a-zA-Z0-9_-]+$' || fail "Узел $index: неверный publicKey"
-    printf '%s' "$fp" | grep -Eq '^[a-zA-Z0-9_-]+$' || fail "Узел $index: неверный fingerprint"
-    if [ -n "$sid" ]; then
-        printf '%s' "$sid" | grep -Eq '^[a-fA-F0-9]+$' || fail "Узел $index: неверный shortId"
+    case "$sni" in ''|*[!a-zA-Z0-9.-]*) fail "Узел $index: неверный SNI";;esac
+    if [ "$security" != tls ];then
+        case "$pbk" in ''|*[!a-zA-Z0-9_-]*) fail "Узел $index: неверный publicKey";;esac
     fi
+    case "$fp" in ''|*[!a-zA-Z0-9_-]*) fail "Узел $index: неверный fingerprint";;esac
+    case "$sid" in *[!a-fA-F0-9]*) fail "Узел $index: неверный shortId";;esac
     jq -cn --arg net "$transport" --arg path "$path" --arg authority "$authority" --arg mode "$stream_mode" \
        --arg security "$security" --arg index "$index" --arg host "$host" --arg port "$port" \
        --arg uuid "$uuid" --arg flow "$flow" --arg sni "$sni" \
@@ -388,7 +394,7 @@ candidate() (
     assets=$3
     output=$4
     fallback=${5:-no}
-    validate_links "$linkfile"
+    [ -s "$linkfile" ] || fail 'Нет ключей.'
     work=$(mktemp -d /tmp/xray-smart-render.XXXXXX)
     trap 'rm -rf "$work"' EXIT
     trap 'exit 1' INT TERM HUP
@@ -397,6 +403,7 @@ candidate() (
     : > "$nodes"
     i=1
     while IFS= read -r link || [ -n "$link" ]; do
+        [ "$i" -le 64 ] || fail "Более 64 узлов"
         node_json "$i" "$link" >> "$nodes" || { rm -rf "$work"; return 1; }
         i=$((i+1))
     done < "$linkfile"
@@ -406,7 +413,7 @@ candidate() (
     if [ -s "$profile" ] && jq -e '.[0].manualJSON==true' "$profile" >/dev/null;then
         jq '.manualJSON=true' "$work/routes.json" > "$work/mixed" && mv "$work/mixed" "$work/routes.json" || return 1
     fi
-    if ! jq --slurpfile nodes "$nodes" --slurpfile routes "$work/routes.json" \
+    if ! jq -c --slurpfile nodes "$nodes" --slurpfile routes "$work/routes.json" \
         --argjson node_count "$((i-1))" --argjson has_geo "$has_geo" --arg assets "$assets" \
         -f "$SYSTEM/routing.jq" "$ROOT/base-geo.json" > "$output"; then
         rm -rf "$work"; return 1
@@ -417,8 +424,14 @@ candidate() (
         echo '[{"defaultSlot":1,"strategy":"AsIs"}]' > "$work/legacy"
         profile=$work/legacy
     fi
+    dnsfile=${XRAY_DNS_FILE:-$ROOT/dns.json}
+    XS_DNS='{}'
+    if [ -s "$dnsfile" ]; then
+        XS_DNS=$(cat "$dnsfile")
+        if [ ! -s "$profile" ];then echo '[]' > "$work/none";profile=$work/none;fi
+    fi
     if [ -s "$profile" ]; then
-        jq -e --argjson count "$((i-1))" --slurpfile profile "$profile" -f "$SYSTEM/profile.jq" "$output" > "$work/profiled" &&
+        XS_DNS="$XS_DNS" jq -ce --argjson count "$((i-1))" --slurpfile profile "$profile" -f "$SYSTEM/profile.jq" "$output" > "$work/profiled" &&
             mv "$work/profiled" "$output" || { rm -rf "$work";return 1; }
     fi
     chmod 600 "$output"
@@ -440,17 +453,19 @@ render() (
     trap 'exit 1' HUP INT TERM
     CANDIDATE=$stage/next.json
     candidate "$1" "$selected_file" "$ROOT/geo/" "$CANDIDATE" "$fallback" || fail 'Сборка конфигурации не удалась.'
-    XRAY_LOCATION_ASSET="$ROOT/geo" /usr/bin/xray run -test -c "$CANDIDATE" || {
+    if [ -f "$CONF" ] && cmp -s "$CONF" "$CANDIDATE" && smart_running && [ "${XRAY_SMART_UPDATER:-0}" != 1 ];then exit 0;fi
+    GOMAXPROCS=1 XRAY_LOCATION_ASSET="$ROOT/geo" /usr/bin/xray run -test -c "$CANDIDATE" || {
         rc=$?
         echo "XRAY_TEST_RC=$rc" >&2
         fail 'Новый конфиг не прошёл проверку; прежний сохранён.'
     }
+    if [ -f "$CONF" ] && cmp -s "$CONF" "$CANDIDATE";then exit 0;fi
     [ ! -f "$CONF" ] || cp -p "$CONF" "$stage/current.json"
     mv "$CANDIDATE" "$CONF"
     if [ -f "$stage/current.json" ] && smart_running; then
-        if ! /etc/init.d/xray-smart restart || ! smart_wait; then
+        if ! XS_RELOAD=1 /etc/init.d/xray-smart restart || ! smart_wait; then
             cp -p "$stage/current.json" "$CONF"
-            /etc/init.d/xray-smart restart || true
+            XS_RELOAD=1 /etc/init.d/xray-smart restart || true
             fail 'Xray не запустился; рабочий конфиг возвращён.'
         fi
     fi
@@ -466,7 +481,8 @@ start_service() {
     [ -f /etc/xray-smart/enabled ] || return 0
     procd_open_instance main
     procd_set_param command /usr/bin/xray run -c /etc/xray-smart/config.json
-    procd_set_param env XRAY_LOCATION_ASSET=/etc/xray-smart/geo
+    . /usr/libexec/xray-smart/runtime.sh
+    procd_set_param env XRAY_LOCATION_ASSET=/etc/xray-smart/geo GOMAXPROCS="$(smart_workers)"
     procd_set_param respawn 3600 5 5
     procd_set_param stdout 1
     procd_set_param stderr 1
@@ -478,6 +494,10 @@ start_service() {
     procd_close_instance
 }
 stop_service() {
+    if [ "${XS_RELOAD:-0}" = 1 ] && [ -f /etc/xray-smart/enabled ];then
+        rm -f /tmp/xray-smart-exclusions-active /tmp/xray-smart-health-next /tmp/xray-smart-sub-fw
+        return 0
+    fi
     . /usr/libexec/xray-smart/runtime.sh
     smart_detach
 }
@@ -544,9 +564,10 @@ table ip xray_smart {
   ct mark & 0x20000000 != 0 counter return
 $(cat "$FW_CANDIDATE.4")
 $(cat /tmp/xray-smart-endpoints/4.nft)
-
+$(if jq -e 'any(.outbounds[]?;.tag=="xs-dns-out")' /etc/xray-smart/config.json >/dev/null;then echo '  meta l4proto { tcp, udp } th dport 53 counter tproxy to 127.0.0.1:15353 meta mark set 0x67 accept';echo '  meta l4proto { tcp, udp } th dport 53 counter drop';fi)
   ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return
   meta l4proto { tcp, udp } counter tproxy to 127.0.0.1:15353 meta mark set 0x67 accept
+  meta l4proto { tcp, udp } counter drop
  }
 }
 table ip6 xray_smart {
@@ -589,18 +610,42 @@ install_components() {
     cat > "$SYSTEM/runtime.sh" <<'XRAY_RUNTIME'
 #!/bin/sh
 # Shared helpers; no network or mutations when sourced.
+# Reserve capacity for forwarding. Go and shell probes share the same budget.
+smart_workers() {
+    awk -v live="${1:-0}" '
+      /^processor[[:space:]]*:/ {cpu++}
+      /^MemAvailable:/ {ram=$2}
+      FILENAME=="/proc/loadavg" {load=$1}
+      END {
+        n=cpu>1?cpu-1:1
+        if(n>6)n=6
+        if(ram<98304 || (live && load>=cpu))n=1
+        else if(ram<196608 && n>2)n=2
+        else if(ram<393216 && n>4)n=4
+        print n
+      }' /proc/cpuinfo /proc/meminfo /proc/loadavg
+}
+smart_probes() {
+    for sensor in /sys/class/thermal/thermal_zone*/temp;do
+        [ -r "$sensor" ] && read -r temp < "$sensor" || continue
+        if [ "$temp" -ge 75000 ] 2>/dev/null;then echo 1;return;fi
+    done
+    smart_workers 1
+}
 # Use an identity independent of slot and fragment. Keep temporary pauses in RAM.
 smart_id() {
-    sed -n "${1}p" /etc/xray-smart/links.txt | cut -d '#' -f1 | sha256sum | cut -d ' ' -f1
+    digest_line=$(sed -n "${1}{s/#.*//;p;q;}" /etc/xray-smart/links.txt | sha256sum)
+    echo "${digest_line%% *}"
 }
 smart_remaining() {
     [ -s /tmp/xray-smart-pauses ] || { echo 0; return; }
-    awk -v id="$(smart_id "$1")" -v now="$(date +%s)" '$1==id && $2>now {s=$2-now} END {print s+0}' /tmp/xray-smart-pauses
+    awk -v id="$(smart_id "$1")" -v now="${smart_now:-$(date +%s)}" '$1==id && $2>now {s=$2-now} END {print s+0}' /tmp/xray-smart-pauses
 }
 
 smart_ports() {
     echo 0
     [ -s /etc/xray-smart/links.txt ] && [ -f /etc/xray-smart/enabled ] && smart_running || return 0
+    smart_now=$(date +%s)
     preferred=$(cat /tmp/xray-smart-active-node 2>/dev/null || echo 0)
     awk -v p="$preferred" 'NF && NR<=64 {if(NR==p)print NR;else rest[NR]=1} END{for(i=1;i<=64;i++)if(rest[i])print i}' /etc/xray-smart/links.txt |
     while read -r slot; do
@@ -621,7 +666,7 @@ smart_apk() (
     apk "$@" && exit 0
     for via in $(smart_ports); do
         [ "$via" != 0 ] || continue
-        proxy=http://127.0.0.1:$((via+160))
+        proxy=http://127.0.0.1:$via
         HTTP_PROXY=$proxy HTTPS_PROXY=$proxy http_proxy=$proxy https_proxy=$proxy apk "$@" && exit 0
     done
     exit 1
@@ -644,12 +689,6 @@ smart_wait() {
     done
     return 1
 }
-smart_lan_ip() {
-    address=$(ubus call network.interface.lan status 2>/dev/null | jq -r '.["ipv4-address"][0].address // empty') || address=''
-    [ -n "$address" ] || address=$(uci -q get network.lan.ipaddr || true)
-    printf '%s\n' "${address%%/*}"
-}
-
 # Bound files in place: preserve open writer descriptors and use only 64 KiB RAM.
 smart_trim_log() {
     trim_path=$1
@@ -702,7 +741,9 @@ smart_timeout() {
 smart_profile_categories() {
     jq -cs '
         [.[] | if type=="array" then .[] else .profile[]? end |
-          (.domain[]?,.ip[]?,.source[]?,.localIP[]?) | strings | ascii_downcase |
+          (.domain[]?,.ip[]?,.source[]?,.localIP[]?,
+           (.resolver.servers[]?|objects|(.domains[]?,.expectIPs[]?,.unexpectedIPs[]?)),
+           (.resolver.rules[]?|(.domain[]?,.ip[]?,.source[]?,.localIP[]?))) | strings | ascii_downcase |
           select(startswith("geosite:") or startswith("geoip:")) | split("@")[0] | split(":") |
           {k:.[0],v:(.[1]|ltrimstr("!"))}] |
         if any(.[];(.v|length>0 and length<=80 and (explode|all(.[];(.>=97 and .<=122) or (.>=48 and .<=57) or .==95 or .==33 or .==45))|not)) then error("invalid DAT name")
@@ -712,9 +753,23 @@ XRAY_RUNTIME
     cat > "$SYSTEM/log-watch.sh" <<'XRAY_LOG_WATCH'
 #!/bin/sh
 . /usr/libexec/xray-smart/runtime.sh
+tick=0
 while :; do
-    smart_rotate_logs
-    sh /usr/libexec/xray-smart/health.sh >/dev/null 2>&1 || true
+    if [ "$tick" = 0 ];then smart_rotate_logs;fi
+    tick=$(((tick+1)%6))
+    # Skip most idle ticks without opening ubus, jq or the health lock.
+    now=$(date +%s);due=0;last=0
+    echo "$now" > /tmp/xray-smart-watch
+    if [ -s /tmp/xray-smart-health-next ];then
+        read -r due < /tmp/xray-smart-health-next || due=0
+        [ ! -s /tmp/xray-smart-fw-time ] || read -r last < /tmp/xray-smart-fw-time || last=0
+    elif [ -s /tmp/xray-smart-sub-fw ];then
+        read -r last < /tmp/xray-smart-sub-fw || last=0
+        due=$((last+15))
+    fi
+    if [ "$now" -ge "$due" ] || [ "$now" -lt "$last" ] || [ $((now-last)) -ge 15 ];then
+        sh /usr/libexec/xray-smart/health.sh >/dev/null 2>&1 || true
+    fi
     sleep 5
 done
 XRAY_LOG_WATCH
@@ -745,6 +800,10 @@ nft list table ip xray_smart 2>/dev/null | grep -q tproxy && fw=yes
 active=$(cat /tmp/xray-smart-active-node 2>/dev/null || true)
 case "$active" in [1-9]|[1-5][0-9]|6[0-4]) ;; *) active=0;;esac
 echo "Включено=$enabled процесс=$running TPROXY=$fw активный=$active"
+echo "Параллельных проверок сейчас: $(smart_probes)"
+if [ -s "$ROOT/config.json" ];then
+    jq -r '"DNS Xray: серверов "+((.dns.servers|length)|tostring)+", перехват порта 53="+(any(.outbounds[]?;.tag=="xs-dns-out")|tostring)+", теги профиля="+((.dns.tag // "" | startswith("xs-resolver"))|tostring)' "$ROOT/config.json" 2>/dev/null || true
+fi
 if [ "$enabled" = yes ]; then
  [ "$running" = yes ] || warn 'Служба включена, процесс не работает.'
  [ "$fw" = yes ] || warn 'Нет перехвата IPv4. Возможен прямой выход.'
@@ -768,7 +827,7 @@ awk '/MemTotal:|MemAvailable:|SwapFree:/ {print}' /proc/meminfo
 for path in /tmp "$ROOT";do df -Pk "$path" | awk -v p="$path" 'END{print p,"свободно КиБ",$4+0}';done
 logread 2>/dev/null | grep -Eic 'killed process .*xray|oom-kill.*xray|out of memory.*xray' > "$work/oom"
 [ "$(cat "$work/oom")" = 0 ] || warn 'Системный журнал содержит OOM Xray. Это историческое событие.'
-for item in routes.json exclusions.json health-settings.json config.json subscription.json profile.json;do
+for item in routes.json exclusions.json health-settings.json dns.json config.json subscription.json profile.json;do
  [ -f "$ROOT/$item" ] || continue
  jq -e 'type=="object" or type=="array"' "$ROOT/$item" >/dev/null 2>&1 || warn "Ошибка JSON в $item"
 done
@@ -1012,6 +1071,61 @@ def fields($total):
   (.port==null or (.port|tostring|length>0 and length<=128 and (explode|all(.[];(.>=48 and .<=57) or .==44 or .==45))));
 def tag:
   if .==0 then "block" elif . == -1 then "direct" else "proxy-ru"+(("0"+tostring)[-2:]) end;
+def numeric: length>0 and (explode|all(.[];.>=48 and .<=57));
+def ip4: split(".") | length==4 and all(.[];length<=3 and numeric and (length==1 or (startswith("0")|not)) and tonumber<=255);
+def addr:
+  type=="string" and length<=512 and
+  (ip4 or (startswith("tcp://") and (.[6:]|ip4)) or
+   (startswith("https://") and (.[8:]|split("/") as $a |
+     ($a|length)>1 and ($a[0]|length>0 and contains(".") and
+       (explode|all(.[];(.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122) or .==45 or .==46))) and
+     (explode|all(.[];.>32 and .<127 and .!=64 and .!=35 and .!=92)))));
+def safeServer:
+  if type=="string" then addr
+  else type=="object" and (.address|addr) and
+    (keys-["address","port","domains","expectIPs","unexpectedIPs","skipFallback","queryStrategy","disableCache","tag"]|length)==0 and
+    (.port==null or (.port|type=="number" and .==floor and .>=1 and .<=65535)) and
+    ([.domains,.expectIPs,.unexpectedIPs]|all(.[];.==null or (type=="array" and all(.[];clean)))) and
+    ([.tag,.queryStrategy]|all(.[];.==null or clean)) and
+    ([.skipFallback,.disableCache]|all(.[];.==null or type=="boolean"))
+  end;
+def configureDNS($opts;$m):
+  ($opts.mode // "default") as $mode |
+  if ($opts|type!="object" or (keys-["mode","capture","servers"]|length)>0) or
+     (["default","custom","profile"]|index($mode))==null or
+     ($opts.capture!=null and ($opts.capture|type)!="boolean") or
+     ($opts.servers!=null and ($opts.servers|type!="array" or length>8 or any(.[];addr|not))) or
+     ($mode=="custom" and ($opts.servers|length)==0) then error("XS_DNS") else . end |
+  (if $mode=="profile" then $m.resolver else null end) as $d |
+  (if $mode=="custom" then .dns.servers=$opts.servers
+   elif $d!=null then
+     if ($d|type!="object" or (keys-["servers","tag","hosts","queryStrategy","disableCache","disableFallback","disableFallbackIfMatch","rules"]|length)>0) or
+        ($d.servers|type!="array" or length<1 or length>32 or any(.[];safeServer|not)) or
+        ($d.hosts!=null and ($d.hosts|type!="object" or any(to_entries[];(.key|clean|not) or
+         (.value|if type=="array" then any(.[];clean|not) else clean|not end)))) or
+        ([$d.tag,$d.queryStrategy]|any(.[]; .!=null and (clean|not))) or
+        ([$d.disableCache,$d.disableFallback,$d.disableFallbackIfMatch]|any(.[];.!=null and type!="boolean")) or
+        ($d.rules|type!="array" or length>512) then error("XS_DNS_PROFILE") else . end |
+     ([$d.tag,($d.servers[]|objects|.tag)]|map(strings)|unique) as $tags |
+     def mapped: . as $t|($tags|index($t)) as $i|if $i==null then error("XS_DNS_TAG") else "xs-resolver-"+($i|tostring) end;
+     .dns=($d|del(.rules)|.tag=(if .tag then .tag|mapped else "xs-resolver" end)|
+       .servers|=map(if type=="object" and .tag!=null then .tag|=mapped else . end)) |
+     .routing.rules=([$d.rules[]|
+       if (.inboundTag|type!="array" or length==0) or .dnsTarget!=null or
+          (del(.inboundTag)|fields($m.groups|length)|not) then error("XS_DNS_RULE") else . end |
+       .inboundTag|=map(mapped)|.slot as $n|del(.slot)|.type="field"|
+       if $n < -1 then .balancerTag=("profile-"+((-2-$n)|tostring)) else .outboundTag=($n|tag) end] +
+       [{type:"field",inboundTag:([.dns.tag,(.dns.servers[]|objects|.tag|strings)]|unique),outboundTag:($m.defaultSlot|tag)}] +
+       [.routing.rules[]|select(.inboundTag!=["bootstrap-dns"])]) |
+     (.outbounds[]|select(.protocol=="vless")|.streamSettings.sockopt.domainStrategy)="AsIs"
+   else . end) |
+  if any(.dns.servers[]?; (if type=="object" then .address else . end)|strings|startswith("https://")) then
+    (.outbounds[]|select(.tag=="direct")|.streamSettings.sockopt.domainStrategy)="AsIs"
+  else . end |
+  if $opts.capture==true then
+    .outbounds+=[{tag:"xs-dns-out",protocol:"dns",settings:{rules:[{qType:"1,28",action:"hijack"},{action:"return",rCode:0}]}}] |
+    .routing.rules=[{type:"field",inboundTag:["lan-tproxy4"],port:"53",network:"tcp,udp",outboundTag:"xs-dns-out"}]+.routing.rules
+  else . end;
 $profile[0] as $input |
 if ($profile|length)!=1 or ($input|type)!="array" then error("profile")
 elif ($input|length)==0 then .
@@ -1073,7 +1187,7 @@ else
        .+{type:"field"}+(if $dns then {outboundTag:"profile-dns"} elif $i < -1 then {balancerTag:("profile-"+((-2-$i)|tostring))} else {outboundTag:($i|tag)} end)] +
       (if $meta.manualJSON==true then [$local[-1]|objects|localTarget] else [] end))
   end
-end
+end | configureDNS((env.XS_DNS // "{}"|fromjson);($input[0] // {}))
 XRAY_PROFILE
     cat > "$SYSTEM/subscription.jq" <<'XRAY_SUB_PARSER'
 # Accept only link lists or Xray profiles. Never run a remote config.
@@ -1227,6 +1341,7 @@ def profile:
     ([$loops[].input,($cfg.api|objects|.tag), ($cfg.metrics|objects|.tag), ($cfg.dns|objects|.tag),
        ($cfg.dns|objects|.servers[]? | objects | .tag)] |
        map(strings) | unique) as $services |
+    ([$cfg.dns|objects|(.tag,.servers[]?.tag?)|strings]|unique) as $dnsInputs |
     def service:
       . as $t | (($services|index($t))!=null or
         (($lan|index($t))==null and (ascii_downcase as $lower |
@@ -1238,7 +1353,8 @@ def profile:
         if ($raw|length)>64 or any($raw[];(nameok|not) or length>128) then
           error("rule#"+(($pos+1)|tostring)+"#inboundTag")
         else
-          .inboundTag=($raw|map(select(service|not))|unique) |
+          (.inboundTag=($raw|map(select(service|not))|unique),
+           .inboundTag=($raw|map(. as $t|select(($dnsInputs|index($t))!=null))|unique)) |
           if (.inboundTag|length)==0 then empty
           elif (keys-["type","outboundTag","balancerTag","inboundTag"]|length)==0 then .network="tcp,udp"
           else . end
@@ -1271,7 +1387,9 @@ def profile:
           else "неподдерживаемый тип выхода" end)
       end] as $parsedRules |
     [$parsedRules[]|.problem|strings] as $problems |
-    [$parsedRules[]|select(.problem==null)] as $rules |
+    def dnsInput: (.inboundTag[0] // null) as $t | ($dnsInputs|index($t))!=null;
+    [$parsedRules[]|select(.problem==null and (dnsInput|not))] as $rules |
+    [$parsedRules[]|select(.problem==null and dnsInput)] as $dnsRules |
     ([$rules[].inboundTag[]?]|unique) as $routesIn |
     ([$rules[]|.inboundTag|arrays]|unique|length>1) as $different |
     if ($routesIn|length)>64 then error("inbounds") else . end |
@@ -1285,6 +1403,11 @@ def profile:
      defaultSlot:(if .outbounds[0].protocol=="freedom" then -1 elif .outbounds[0].protocol=="blackhole" then 0 else 1 end),
      strategy:(.routing.domainStrategy|strategy),
      rules:$rules,encoded:false,
+     resolver:($cfg.dns|if type=="object" and (.servers|type)=="array" and (.servers|length)>0 then
+       {servers:[.servers[]|if type=="object" then
+         {address,port,domains,expectIPs,unexpectedIPs,skipFallback,queryStrategy,disableCache,tag}|with_entries(select(.value!=null))
+         else . end],tag,hosts,queryStrategy,disableCache,disableFallback,disableFallbackIfMatch,rules:$dnsRules}|with_entries(select(.value!=null))
+       else null end),
      complex:($skipped>0 or (["AsIs","IPIfNonMatch","IPOnDemand"]|index($cfg.routing.domainStrategy|strategy))==null or
        ([.outbounds[].tag|strings] | length!=(unique|length)) or any($rules[]?; .!=null and any(.domain[]?,.ip[]?;ascii_downcase|startswith("ext:") or startswith("ext-ip:") or startswith("ext-domain:"))) or ($problems|length)>0 or ($names|length!=(unique|length)) or
        ($acyclic|not) or any($groups[];.unsupported or .fallback=="unknown" or (.name|type)!="string" or ((.members|length)==0 and .guard!=true) or (.kind!="roundRobin" and .kind!="random" and .kind!="leastPing" and .kind!="leastLoad")) or .routing.script!=null or
@@ -1371,7 +1494,7 @@ finish(){
         for f in $source_files;do
             if [ -f "$work/old/$f" ];then cp -p "$work/old/$f" "$ROOT/$f";else rm -f "$ROOT/$f";fi
         done
-        if [ -f "$ROOT/enabled" ] && [ "$restart_old" = yes ];then /etc/init.d/xray-smart restart >/dev/null 2>&1;fi
+        if [ -f "$ROOT/enabled" ] && [ "$restart_old" = yes ];then XS_RELOAD=1 /etc/init.d/xray-smart restart >/dev/null 2>&1;fi
     fi
     release_health
     rm -rf "$work"
@@ -1491,7 +1614,7 @@ complete_change(){
     # Keep the rollback snapshot until an explicitly selected VLESS passes HTTPS.
     if [ "${manual_target:-0}" = 0 ];then changing=no;fi
     release_health
-    rm -f /tmp/xray-smart-pauses /tmp/xray-smart-miss /tmp/xray-smart-node-probe-* /tmp/xray-smart-health-next /tmp/xray-smart-reserve-last /tmp/xray-smart-better-node "$list" "$preview"
+    rm -f /tmp/xray-smart-scan /tmp/xray-smart-pauses /tmp/xray-smart-miss /tmp/xray-smart-node-probe-* /tmp/xray-smart-health-next /tmp/xray-smart-reserve-last /tmp/xray-smart-better-node "$list" "$preview"
     if [ -f "$ROOT/enabled" ];then
         if ! XRAY_SELECT=${manual_target:-0} XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh" >/dev/null 2>&1;then
             if [ "${manual_target:-0}" != 0 ];then stop 'Выбранный ключ не прошёл проверку. Возвращаю прежнее подключение.';fi
@@ -1751,11 +1874,6 @@ if [ "$mode" = sub-list ]; then
     ' "$work/options" > "$work/preview"
     mv "$work/preview" "$preview"
     mv "$work/public" "$list"
-    (trap - EXIT HUP INT TERM
-     sleep 181
-     if [ -s "$preview" ] && jq -e --argjson end "$expires" '.expires==$end' "$preview" >/dev/null 2>&1; then
-         rm -f "$preview"
-     fi) </dev/null >/dev/null 2>&1 &
     note 'Выбери подключение из списка.'
     exit 0
 fi
@@ -1788,7 +1906,7 @@ else
     ' "$work/selected" > "$work/mapped" || stop 'Выбери вход профиля для LAN в разделе «Подключения». Прежние настройки сохранены.'
     mv "$work/mapped" "$work/selected"
     jq -ce 'select(.complex==false and .group!=true) |
-        [{defaultSlot:(.defaultSlot // 1),strategy:(.strategy // "AsIs"),groups:(.groups // [])}] + .rules' "$work/selected" > "$work/rules" ||
+        [{defaultSlot:(.defaultSlot // 1),strategy:(.strategy // "AsIs"),groups:(.groups // [])} + (if .resolver then {resolver} else {} end)] + .rules' "$work/selected" > "$work/rules" ||
         stop 'Правила этого профиля не поддерживаются. Для импорта узлов открой «Ручные ключи».'
 fi
 if [ "$mode" = sub-json ]; then
@@ -1797,7 +1915,10 @@ if [ "$mode" = sub-json ]; then
 fi
 [ "$(wc -c < "$work/rules")" -le 49152 ] || stop 'Правила профиля больше 48 КБ.'
 jq -r '.links[]' "$work/selected" > "$work/links"
-sh "$SYSTEM/installer.sh" validate-links "$work/links" > "$work/check" 2>&1 || stop 'Поддерживаются только ключи VLESS с Reality или TLS.'
+if { [ "$mode" = sub-json ] && [ -s "$ROOT/links.txt" ] && jq -e '.saveOnly==true' "$input" >/dev/null; } ||
+   { [ "$mode" = sub-import ] && has_profile; };then
+    sh "$SYSTEM/installer.sh" validate-links "$work/links" > "$work/check" 2>&1 || stop 'Поддерживаются только ключи VLESS с Reality или TLS.'
+fi
 if [ "$mode" = sub-json ];then
     old=/dev/null
     if [ -s "$catalog" ]; then old=$catalog;fi
@@ -1864,9 +1985,8 @@ def rules_for($action):
 .policy.system={statsOutboundUplink:true,statsOutboundDownlink:true} |
 .api={tag:"smart-api",listen:"127.0.0.1:10085",services:["StatsService","RoutingService"]} |
 .inbounds += [range(1;$node_count+1) | {tag:("probe-ru"+tostring),listen:"127.0.0.1",port:(10840+.),protocol:"socks",settings:{auth:"noauth",udp:false}}] |
-.inbounds += [range(1;$node_count+1) | {tag:("packages-ru"+tostring),listen:"127.0.0.1",port:(11000+.),protocol:"http",settings:{}}] |
 .routing.domainStrategy="IPOnDemand" |
-.routing.rules = ([{type:"field",inboundTag:["bootstrap-dns"],outboundTag:"direct"}] + [range(1;$node_count+1) | {type:"field",inboundTag:[("probe-ru"+tostring),("packages-ru"+tostring)],outboundTag:("proxy-ru"+(("0"+tostring)[-2:]))}] +
+.routing.rules = ([{type:"field",inboundTag:["bootstrap-dns"],outboundTag:"direct"}] + [range(1;$node_count+1) | {type:"field",inboundTag:[("probe-ru"+tostring)],outboundTag:("proxy-ru"+(("0"+tostring)[-2:]))}] +
   rules_for("block") + rules_for("direct") + rules_for("proxy") +
   [{type:"field",network:"tcp,udp"} + target($routes[0].fallback // "direct")]) |
 if $node_count == 1 then del(.routing.balancers,.observatory)
@@ -2014,7 +2134,7 @@ cleanup() {
         for item in config.json routes.json categories.json geosite-catalog.json geoip-catalog.json; do
             if [ -f "$TEMP/$item.old" ]; then cp -p "$TEMP/$item.old" "$ROOT/$item" || rollback_ok=no; else rm -f "$ROOT/$item"; fi
         done
-        [ "$live" != yes ] || /etc/init.d/xray-smart restart >/dev/null 2>&1 || true
+        [ "$live" != yes ] || XS_RELOAD=1 /etc/init.d/xray-smart restart >/dev/null 2>&1 || true
         if [ "$rollback_ok" = yes ]; then log 'Предыдущие DAT и конфиг возвращены.'; else log 'Откат не завершён. Проверь место и запусти диагностику.'; fi
     fi
     if [ "$result" != 0 ]; then
@@ -2217,7 +2337,7 @@ for attempt in 1 2; do
     problem 'Xray отклонил конфигурацию с новыми DAT. Прежние базы сохранены.'
 done
 progress 'Установка проверенных DAT'
-jq --arg path "$ASSET/" '.env.XRAY_LOCATION_ASSET=$path' "$TEMP/config.json" > "$TEMP/ready.json"
+jq -c --arg path "$ASSET/" '.env.XRAY_LOCATION_ASSET=$path' "$TEMP/config.json" > "$TEMP/ready.json"
 for item in config.json routes.json categories.json geosite-catalog.json geoip-catalog.json; do
     [ ! -f "$ROOT/$item" ] || cp -p "$ROOT/$item" "$TEMP/$item.old"
 done
@@ -2239,7 +2359,7 @@ fi
 mv -f "$TEMP/ready.json" /etc/xray-smart/config.json
 if [ "$live" = yes ];then
     progress 'Перезапуск Xray'
-    /etc/init.d/xray-smart restart
+    XS_RELOAD=1 /etc/init.d/xray-smart restart
     smart_wait && sleep 1 && smart_running || problem 'Xray не запустился с новыми DAT. Запущен откат.'
 fi
 progress 'Сохранение маршрутов'
@@ -2305,7 +2425,7 @@ report(){
     jq -n --argjson sequence "${sequence:-0}" --argjson available "$1" --arg digest "$digest" --arg version "$version" --arg message "$2" --arg checked "$(date -Iseconds)" \
         '{sequence:$sequence,available:$available,digest:$digest,version:$version,message:$message,checked:$checked}' > "$work/status"
     if [ "$1" = false ]; then
-        rm -f "$offer"
+        [ -z "$digest" ] || rm -f "$offer"
     elif [ "$mode" != install ]; then
         cp "$work/status" "$offer.new" && mv "$offer.new" "$offer" || exit 1
     fi
@@ -2393,6 +2513,7 @@ log() { printf '%s\n' "$*" > "$ROOT/core-update-message"; printf '%s\n' "$*"; pr
 [ ! -d /tmp/xray-smart-update.lock ] && [ ! -d /tmp/xray-smart-restore.lock ] || { log 'Дождись операции с базами или бэкапом.'; exit 1; }
 mkdir "$LOCK" 2>/dev/null || { log 'Операция с ядром уже идёт.'; exit 1; }
 work=$(mktemp -d /tmp/xray-smart-core.XXXXXX) || { rmdir "$LOCK"; exit 1; }
+core_task=${1:-check}
 changed=no; success=no
 cleanup() {
     code=$?
@@ -2401,12 +2522,13 @@ cleanup() {
         cp "$work/xray.old" /usr/bin/xray.rollback
         chmod 755 /usr/bin/xray.rollback
         mv -f /usr/bin/xray.rollback /usr/bin/xray
-        /etc/init.d/xray-smart restart >/dev/null 2>&1 || true
+        rm -f /tmp/xray-smart-core-version
+        XS_RELOAD=1 /etc/init.d/xray-smart restart >/dev/null 2>&1 || true
         smart_wait || true
         log 'Новый бинарник не прошёл проверку; прежний бинарник восстановлен. Версия пакета apk может отличаться от бинарника.'
     fi
     rm -rf "$work"; rmdir "$LOCK" 2>/dev/null || true
-    if [ -f "$ROOT/enabled" ] && smart_running; then sh "$SYSTEM/health.sh" >/dev/null 2>&1 || true; fi
+    if [ "$core_task" = update ] && [ -f "$ROOT/enabled" ] && smart_running; then XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh" >/dev/null 2>&1 || true; fi
     exit "$code"
 }
 trap cleanup EXIT
@@ -2424,17 +2546,17 @@ printf '%s\n' "$installed" "$policy"
 [ "${1:-check}" = update ] || exit 0
 [ "$available" = true ] || { log 'В подключённых репозиториях более новой версии нет.'; exit 0; }
 smart_apk fetch -R -o "$work" xray-core || { log 'Пакеты не скачались; текущее ядро сохранено.'; exit 1; }
-apk --no-network --allow-untrusted add --simulate "$work"/*.apk
+apk --no-network add --simulate "$work"/*.apk
 cp -p /usr/bin/xray "$work/xray.old"
-smart_detach
-/etc/init.d/xray-smart stop >/dev/null 2>&1 || true
+XS_RELOAD=1 /etc/init.d/xray-smart stop >/dev/null 2>&1 || true
 changed=yes
-apk --no-network --allow-untrusted add "$work"/*.apk
+apk --no-network add "$work"/*.apk
+rm -f /tmp/xray-smart-core-version
 # A package upgrade may re-enable its stock service. Only our procd service is used.
 /etc/init.d/xray disable >/dev/null 2>&1 || true
-XRAY_LOCATION_ASSET="$ROOT/geo" /usr/bin/xray run -test -c /etc/xray-smart/config.json
+if [ -s "$ROOT/config.json" ];then GOMAXPROCS=1 XRAY_LOCATION_ASSET="$ROOT/geo" /usr/bin/xray run -test -c "$ROOT/config.json";fi
 if [ -f "$ROOT/enabled" ]; then
-    /etc/init.d/xray-smart restart
+    XS_RELOAD=1 /etc/init.d/xray-smart restart
     smart_wait || { log 'Ядро не запустилось с текущим конфигом.'; exit 1; }
 fi
 success=yes
@@ -2458,7 +2580,7 @@ for lock in /tmp/xray-smart-web-job.lock /tmp/xray-smart-update.lock /tmp/xray-s
     [ ! -d "$lock" ] || busy=true
 done
 printf '{"stat":[]}\n' > "$work/stats.json"
-if [ "$running" = true ]; then
+if [ "${1:-}" != brief ] && [ "$running" = true ]; then
     if /usr/bin/xray api statsquery --server=127.0.0.1:10085 --timeout=2 -pattern 'outbound>>>proxy-ru' > "$work/api.json" 2>/dev/null &&
        jq -e 'type=="object"' "$work/api.json" >/dev/null 2>&1; then cp "$work/api.json" "$work/stats.json"; fi
 fi
@@ -2466,9 +2588,13 @@ fi
 count=$(awk 'NF {n++} END {print n+0}' "$ROOT/links.txt")
 i=1
 : > "$work/pauses"
-while [ "$i" -le "$count" ]; do
-    if [ -f "/tmp/xray-smart-node-probe-$i" ]; then cat "/tmp/xray-smart-node-probe-$i" >> "$work/probes.txt"; else echo 'ожидаю проверку' >> "$work/probes.txt"; fi
-    smart_remaining "$i" >> "$work/pauses"
+if [ -s /tmp/xray-smart-pauses ];then
+    smart_now=$(date +%s)
+    if ! awk -v n="$smart_now" '$2>n{ok=1;exit}END{exit !ok}' /tmp/xray-smart-pauses;then smart_now=0;fi
+else smart_now=0;fi
+while [ "${1:-}" != brief ] && [ "$i" -le "$count" ]; do
+    if [ -f "/tmp/xray-smart-node-probe-$i" ]; then IFS= read -r delay < "/tmp/xray-smart-node-probe-$i" || delay='…'; echo "$delay" >> "$work/probes.txt"; else echo 'ожидаю проверку' >> "$work/probes.txt"; fi
+    [ "$smart_now" = 0 ] || smart_remaining "$i" >> "$work/pauses"
     i=$((i+1))
 done
 active=$(cat /tmp/xray-smart-active-node 2>/dev/null || echo 0)
@@ -2494,14 +2620,16 @@ jq -n --argjson manualJSON "$jsonmode" --argjson subscription "$submode" --argjs
     --arg dat_phase "$(cat /tmp/xray-smart-dat-phase 2>/dev/null || true)" \
     --arg dat_check "$(cat /tmp/xray-smart-dat-check 2>/dev/null || true)" \
     --arg manager "$(cat "$ROOT/version" 2>/dev/null || true)" \
-    --arg core "$(/usr/bin/xray version 2>/dev/null | head -n 1)" \
+    --arg core "$(if [ ! -s /tmp/xray-smart-core-version ] || [ /usr/bin/xray -nt /tmp/xray-smart-core-version ];then /usr/bin/xray version 2>/dev/null | head -n 1 > "$work/version";mv "$work/version" /tmp/xray-smart-core-version;fi;cat /tmp/xray-smart-core-version)" \
     --arg last "$(cat "$ROOT/last-geo-update" 2>/dev/null || echo 'ещё не обновлялись')" \
     --arg job "$(head -c 1024 /tmp/xray-smart-job-status 2>/dev/null || true)" \
     --arg restore "$(cat "$ROOT/restore-status" 2>/dev/null || true)" '
-    def bytes($i;$direction): ([($stats[0].stat // [])[] | select(.name == ("outbound>>>proxy-ru"+(("0"+($i|tostring))[-2:])+">>>traffic>>>"+$direction)) | ((.value|tonumber?) // 0)]|add // 0);
+    (reduce ($stats[0].stat // [])[] as $s ({};.[$s.name]=(($s.value|tonumber?) // 0))) as $bytes |
+    ($probes|split("\n")) as $delays |
+    def bytes($i;$direction): $bytes["outbound>>>proxy-ru"+(("0"+($i|tostring))[-2:])+">>>traffic>>>"+$direction] // 0;
     {subscription:$subscription,manualJSON:$manualJSON,core_checked:$core_checked,core_offer:$core_offer,dat_phase:$dat_phase,dat_check:$dat_check,github:$github,active_node:$active,running:$running,enabled:$enabled,intercept:$intercept,degraded:$degraded,busy:$busy,
      core_update_message:$core_message,routes_pending:($subscription==false and $pending=="yes"),manager_version:$manager,core:$core,last_update:$last,job:$job,restore_status:$restore,
-     nodes:[range(1;$count+1) as $i | {index:$i,pause:($pauses[$i-1] // 0),delay:($probes|split("\n")|.[$i-1]),upload:bytes($i;"uplink"),download:bytes($i;"downlink")}]} '
+     nodes:[range(1;$count+1) as $i | {index:$i,pause:($pauses[$i-1] // 0),delay:$delays[$i-1],upload:bytes($i;"uplink"),download:bytes($i;"downlink")}]} '
 XRAY_STATUS
     cat > "$SYSTEM/web-job.sh.new" <<'XRAY_WEB_JOB'
 #!/bin/sh
@@ -2510,7 +2638,7 @@ action=${1:-}
 path=${2:-}
 case "$action" in
     diagnose|manager-check|dat-check|enable|disable|restart|update-geo|uninstall|core-check|core-update|reset-settings|manager-update|switch-link|select-link) ;;
-    sub-json|sub-json-use|sub-json-rename|sub-json-delete|sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use|set-health-settings|set-exclusions|set-routes|import-backup|add-link|set-link|delete-link) ;;
+    sub-json|sub-json-use|sub-json-rename|sub-json-delete|sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use|set-dns|set-health-settings|set-exclusions|set-routes|import-backup|add-link|set-link|delete-link) ;;
     *) rmdir /tmp/xray-smart-web-job.lock 2>/dev/null; exit 2 ;;
 esac
 trap 'rm -f /tmp/xray-smart-web-payload; rmdir /tmp/xray-smart-web-job.lock 2>/dev/null || true' EXIT
@@ -2555,6 +2683,11 @@ case "$action" in
         exit "$result" ;;
     set-link) /usr/libexec/xray-smart/actions.sh set-link "$2" /tmp/xray-smart-web-payload; result=$? ;;
     delete-link) /usr/libexec/xray-smart/actions.sh delete-link "$2"; result=$? ;;
+    set-dns)
+        message=$(/usr/libexec/xray-smart/actions.sh set-dns /tmp/xray-smart-web-payload);result=$?
+        if [ "$result" = 0 ];then prefix=Готово;else prefix=Ошибка;fi
+        printf '%s: %s\n' "$prefix" "${message:-Проверь настройки DNS.}" > /tmp/xray-smart-job-status
+        exit "$result" ;;
     set-health-settings|set-exclusions|set-routes|import-backup|add-link) /usr/libexec/xray-smart/actions.sh "$action" /tmp/xray-smart-web-payload; result=$? ;;
     *) /usr/libexec/xray-smart/actions.sh "$action"; result=$? ;;
 esac
@@ -2600,19 +2733,20 @@ export_backup() {
     [ ! -s "$ROOT/subscription.json" ] || metafile=$ROOT/subscription.json
     [ ! -s "$ROOT/saved-subscription.json" ] || savedfile=$ROOT/saved-subscription.json
     [ ! -s "$ROOT/manual-links.txt" ] || manualfile=$ROOT/manual-links.txt
-    jq -cn --slurpfile profile "$profilefile" --slurpfile health "$ROOT/health-settings.json" --slurpfile exclusions "$ROOT/exclusions.json" --rawfile links "$ROOT/links.txt" --slurpfile routes "$backup_routes" \
+    dnsfile=$ROOT/dns.json
+    [ -s "$dnsfile" ] || dnsfile=/dev/null
+    jq -cn --slurpfile net "$dnsfile" --slurpfile profile "$profilefile" --slurpfile health "$ROOT/health-settings.json" --slurpfile exclusions "$ROOT/exclusions.json" --rawfile links "$ROOT/links.txt" --slurpfile routes "$backup_routes" \
         --slurpfile library "$jsonfile" --slurpfile sub "$metafile" --slurpfile saved "$savedfile" --rawfile manual "$manualfile" \
         --arg date "$(date -Iseconds)" --argjson enabled "$enabled" --arg scope "${2:-public}" '
         def links: split("\n")|map(select(length>0));
-        {format:"xray-smart-backup",version:2,profile:($profile[0] // []),created_at:$date,settings:{enabled:$enabled},links:($links|links),routes:$routes[0],exclusions:$exclusions[0],health_settings:$health[0],
+        {format:"xray-smart-backup",version:2,profile:($profile[0] // []),created_at:$date,settings:{enabled:$enabled},links:($links|links),routes:$routes[0],exclusions:$exclusions[0],health_settings:$health[0],dns:($net[0] // {}),
          subscription:($sub[0] // null),saved_subscription:($saved[0] // null),manual_links:($manual|links),manual_json:[($library[0] // [])[]|select(.profile!=$profile[0] or .links!=($links|links))]}
         | if $scope=="internal" then . else del(.subscription.choices?,.saved_subscription.meta.choices?,.subscription.lanEntry?,.saved_subscription.meta.lanEntry?,.subscription.url?,.subscription.device?,.subscription.userAgent?,.saved_subscription.meta.url?,.saved_subscription.meta.device?,.saved_subscription.meta.userAgent?) end'
 }
 restore_backup() {
     smart_storage_ready || return 1
     source=$1
-    limit=60000
-    if [ "$source" = "$ROOT/backup/before-manager-update.json" ]; then limit=262144; fi
+    limit=524288
     [ -s "$source" ] && [ "$(wc -c < "$source")" -le "$limit" ] || { say 'Бэкап пустой или превышает допустимый размер.'; return 1; }
     jq -e 'type=="object" and .format=="xray-smart-backup" and (.version==1 or .version==2) and
         (.settings.enabled|type=="boolean") and (.links|type=="array" and length>=1 and length<=64 and all(.[];
@@ -2626,11 +2760,11 @@ restore_backup() {
         trap - EXIT HUP INT TERM
         if [ "$changed" = yes ] && [ "$success" != yes ]; then
             smart_detach
-            for name in profile.json subscription.json saved-subscription.json manual-links.txt manual-json.json health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
+            for name in profile.json subscription.json saved-subscription.json manual-links.txt manual-json.json dns.json health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
                 if [ -f "$work/old/$name" ]; then cp -p "$work/old/$name" "$ROOT/$name"; else rm -f "$ROOT/$name"; fi
             done
             if [ -f "$work/config.json" ]; then cp -p "$work/config.json" "$CONF"; else rm -f "$CONF"; fi
-            /etc/init.d/xray-smart restart >/dev/null 2>&1 || true
+            XS_RELOAD=1 /etc/init.d/xray-smart restart >/dev/null 2>&1 || true
             if [ -f "$ROOT/enabled" ] && smart_wait && sh "$SYSTEM/installer.sh" check-nodes; then
                 rm -f "$ROOT/degraded"; sh "$ROOT/firewall.sh" || true
             fi
@@ -2641,17 +2775,18 @@ restore_backup() {
     }
     trap finish EXIT
     trap 'exit 1' HUP INT TERM
+    jq -ce '.dns // {} | select(type=="object" and (tostring|length)<=6144)' "$source" > "$work/dns.json"
+    export XRAY_DNS_FILE="$work/dns.json"
     jq -r '.links[]' "$source" > "$work/links.txt"
     jq '.routes // .categories' "$source" > "$work/selection.json"
     ucode "$SYSTEM/routes.uc" normalize "$work/selection.json" "$work/routes.json"
-    sh "$SYSTEM/installer.sh" validate-links "$work/links.txt"
     jq '.exclusions // []' "$source" > "$work/exclusions-input.json"
     ucode "$SYSTEM/devices.uc" validate "$work/exclusions-input.json" "$work/exclusions.json"
     jq '.health_settings // {}' "$source" > "$work/health-input.json"
     ucode "$SYSTEM/health-settings.uc" validate "$work/health-input.json" "$work/health-settings.json"
     enabled=$(jq -r '.settings.enabled' "$source")
     mkdir -p "$work/old" "$ROOT/geo"
-    for name in profile.json subscription.json saved-subscription.json manual-links.txt manual-json.json health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
+    for name in profile.json subscription.json saved-subscription.json manual-links.txt manual-json.json dns.json health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
         [ ! -f "$ROOT/$name" ] || cp -p "$ROOT/$name" "$work/old/$name"
     done
     [ ! -f "$CONF" ] || cp -p "$CONF" "$work/config.json"
@@ -2708,6 +2843,7 @@ restore_backup() {
     [ "$(wc -c < "$work/manual-json.json")" -le 98304 ] || return 1
     changed=yes
     smart_detach
+    cp "$work/dns.json" "$ROOT/dns.json"
     cp "$work/health-settings.json" "$ROOT/health-settings.json"
     cp "$work/exclusions.json" "$ROOT/exclusions.json"
     cp "$work/profile.json" "$ROOT/profile.json"
@@ -2725,7 +2861,7 @@ restore_backup() {
     if [ "$enabled" = true ]; then
         touch "$ROOT/enabled" "$ROOT/degraded"
         /etc/init.d/xray-smart enable
-        /etc/init.d/xray-smart restart
+        XS_RELOAD=1 /etc/init.d/xray-smart restart
         # Health checks run independently; offline nodes do not roll back an import.
     else
         rm -f "$ROOT/enabled" "$ROOT/degraded"
@@ -2754,7 +2890,7 @@ CACHE=/tmp/xray-smart-endpoints
 mkdir -p "$CACHE";chmod 700 "$CACHE"
 now=$(date +%s)
 key=$(jq -c --argjson now "$now" --slurpfile bypass "$ROOT/exclusions.json" '[.outbounds[]?|select(.protocol=="vless")|(.streamSettings.network // "tcp") as $net|(.settings.vnext // [.settings])[]|{host:.address,port:.port,proto:(if ($net=="quic" or $net=="kcp" or $net=="mkcp" or $net=="hysteria") then "udp" else "tcp" end)}] + [$bypass[0][]?|select((.until==0 or .until>$now) and (.id|startswith("vpn:")))|.id|split(":")|{proto:.[1],host:.[2],port:(.[3]|tonumber)}]|unique' /etc/xray-smart/config.json)
-printf '%s' "$key" | jq -e 'length>0 and length<=72 and all(.[];
+printf '%s' "$key" | jq -e 'length>0 and length<=128 and all(.[];
  (.proto=="tcp" or .proto=="udp") and (.host|type=="string" and length>0 and length<=253 and (explode|all(.[]; (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122) or .==45 or .==46 or .==58))) and
  (.port|type=="number" and .==floor and .>=1 and .<=65535))' >/dev/null
 saved=$(cat "$CACHE/key" 2>/dev/null || true);last=$(cat "$CACHE/last" 2>/dev/null || echo 0)
@@ -2766,30 +2902,33 @@ fi
 work=$(mktemp -d "$CACHE/new.XXXXXX") || { rmdir "$CACHE/lock"; exit 1; }
 trap 'rm -rf "$work";rmdir "$CACHE/lock" 2>/dev/null || true' EXIT HUP INT TERM
 [ -s "$CACHE/addresses.json" ] && cp "$CACHE/addresses.json" "$work/old.json" || echo '[]' > "$work/old.json"
-printf '%s' "$key" | jq -r '.[]|[.host,(.port|tostring),.proto]|@tsv' > "$work/keys"
-: > "$work/rows"
-while read -r host port proto;do
-    # BusyBox nslookup prints the resolver address before Name:, ignore it.
-    printf '%s\n' "$host" > "$work/answers"
-    case "$host" in
-        *[!0-9.]*)
-            if smart_timeout 4 nslookup "$host" > "$work/dns" 2>/dev/null;then
-                awk '/^[[:space:]]*Name:/{answer=1;next} answer && /^[[:space:]]*Address[[:space:]:0-9]/{sub(/^[[:space:]]*Address([[:space:]]+[0-9]+)?:[[:space:]]*/, "");print $1}' "$work/dns" >> "$work/answers"
-            fi ;;
-    esac
-    jq -Rn --arg host "$host" --arg proto "$proto" --argjson port "$port" --argjson now "$now" --slurpfile old "$work/old.json" '
+printf '%s' "$key" > "$work/targets"
+jq -r 'map(.host)|unique[]' "$work/targets" > "$work/hosts"
+resolve(){
+    smart_timeout 4 nslookup "$1" 2>/dev/null |
+      awk -v host="$1" '/^[[:space:]]*Name:/{answer=1;next} answer && /^[[:space:]]*Address[[:space:]:0-9]/{sub(/^[[:space:]]*Address([[:space:]]+[0-9]+)?:[[:space:]]*/, "");print host,$1}'
+}
+workers=$(smart_probes);n=0
+: > "$work/answers.0"
+while read -r host; do
+    case "$host" in *:*|-*) continue;; *[!0-9.]*) ;; *) continue;; esac
+    n=$((n+1))
+    resolve "$host" > "$work/answers.$n" &
+    if [ $((n%workers)) -eq 0 ];then wait;fi
+done < "$work/hosts"
+wait
+jq -Rnc --slurpfile targets "$work/targets" --argjson now "$now" --slurpfile old "$work/old.json" '
       def ipv4: split(".") as $o | ($o|length)==4 and all($o[];length>0 and length<=3 and (length==1 or (startswith("0")|not)) and (explode|all(.[];.>=48 and .<=57)) and (tonumber<=255));
       def ipv6: length>0 and (explode|all(.[];(.>=48 and .<=57) or (.>=65 and .<=70) or (.>=97 and .<=102) or .==58)) and contains(":") and (contains(":::")|not) and
         (split("::")|length)<=2 and all(split(":")[];length<=4) and
         (if contains("::") then (split(":")|map(select(length>0))|length)<8 else (split(":")|length)==8 end);
-      [inputs|select(ipv4 or ipv6)]|unique as $found |
-      # Retain previous addresses briefly for DNS rotation and established tunnels.
-      [$old[0][]|select(.host==$host and .port==$port and .at<=$now and ($now-.at)<86400)] as $prior |
-      ([$found[]|{host:$host,port:$port,ip:.,at:$now}]+$prior)|group_by(.ip)|map(max_by(.at))|
-      .[] | .proto=$proto
-    ' < "$work/answers" >> "$work/rows"
-done < "$work/keys"
-jq -s '.' "$work/rows" > "$work/addresses.json"
+      (reduce inputs as $row ({};($row|split(" ")) as $p | .[$p[0]]+=[$p[1]])) as $answers |
+      (reduce $old[0][] as $o ({};if ($o.at<=$now and ($now-$o.at)<86400) then .[$o.host]+=[$o] else . end)) as $prev |
+      [$targets[0][] | .host as $host | .port as $port | .proto as $proto |
+       ([$host,$answers[$host][]?]|map(strings|select(ipv4 or ipv6))|unique) as $found |
+       ([$found[]|{host:$host,port:$port,ip:.,at:$now}]+[$prev[$host][]?|select(.port==$port and .proto==$proto)]) |
+       group_by(.ip)|map(max_by(.at))|.[]|.proto=$proto]
+    ' "$work"/answers.* > "$work/addresses.json"
 if jq -e 'length==0' "$work/addresses.json" >/dev/null; then exit 1;fi
 # Reserve one conntrack bit. The exemption follows the connection until close,
 # even if a DNS refresh or manager restart changes the endpoint address set.
@@ -2822,7 +2961,18 @@ ROOT=/etc/xray-smart
 umask 077
 
 . /usr/libexec/xray-smart/runtime.sh
-smart_rotate_logs
+if [ "${1:-}" = watchdog ];then
+ stamp=$(date +%s)
+ for f in /tmp/xray-smart-copy-in /tmp/xray-smart-copy-out /tmp/xray-smart-sub-preview;do
+    [ -f "$f" ] || continue
+    modified=$(stat -c %Y "$f" 2>/dev/null || date -r "$f" +%s 2>/dev/null || echo 0)
+    case "$modified" in ''|*[!0-9]*) continue;;esac
+    if [ "$modified" -gt "$stamp" ] || [ $((stamp-modified)) -ge 180 ];then rm -f "$f";fi
+ done
+ last=0
+ [ ! -f /tmp/xray-smart-watch ] || read -r last < /tmp/xray-smart-watch || last=0
+ if [ "$stamp" -ge "$last" ] && [ $((stamp-last)) -lt 45 ];then exit 0;fi
+fi
 target=${XRAY_SELECT:-0}
 manual=${XRAY_MANUAL:-0}
 forced=${XRAY_HEALTH_FORCE:-0}
@@ -2845,11 +2995,10 @@ trap 'exit 1' HUP INT TERM
 work=$(mktemp -d /tmp/xray-smart-health.XXXXXX)
 smart_running || { sleep 1; smart_running || { smart_detach;abort_check 'Служба остановлена.'; }; }
 setting(){ jq -r --arg key "$1" --argjson default "$2" '.[$key] // $default' "$ROOT/health-settings.json" 2>/dev/null || echo "$2"; }
-active_interval=$(setting active_interval 15);reserve_interval=$(setting reserve_interval 60)
-cooldown=$(setting switch_cooldown 300);percent=$(setting improvement_percent 30)
-minimum=$(setting improvement_ms 100);stable=$(setting stable_rounds 3)
-now=$(date +%s);next=$(cat /tmp/xray-smart-health-next 2>/dev/null || echo 0)
+now=$(date +%s);next=0
+[ ! -s /tmp/xray-smart-health-next ] || read -r next < /tmp/xray-smart-health-next || next=0
 refresh_fw(){
+ echo "$now" > /tmp/xray-smart-fw-time
  sh /usr/libexec/xray-smart/endpoints.sh || return 1
  hash=$({ ucode /usr/libexec/xray-smart/devices.uc rules 4 2>/dev/null;ucode /usr/libexec/xray-smart/devices.uc rules 6 2>/dev/null;cat /tmp/xray-smart-endpoints/4.nft /tmp/xray-smart-endpoints/6.nft; } | sha256sum | cut -d ' ' -f1)
  saved=$(cat /tmp/xray-smart-exclusions-active 2>/dev/null || true)
@@ -2868,9 +3017,14 @@ fi
 pid=$(pidof xray 2>/dev/null || true)
 oldpid=$(cat /tmp/xray-smart-health-pid 2>/dev/null || true)
 if [ "$manual" != 1 ] && [ "${XRAY_HEALTH_FORCE:-0}" != 1 ] && [ "$pid" = "$oldpid" ] && [ "$now" -lt "$next" ];then
- [ ! -f /tmp/xray-smart-health-success ] || refresh_fw
+ lastfw=0
+ [ ! -s /tmp/xray-smart-fw-time ] || read -r lastfw < /tmp/xray-smart-fw-time || lastfw=0
+ [ ! -f /tmp/xray-smart-health-success ] || [ $((now-lastfw)) -lt 15 ] || refresh_fw
  exit 0
 fi
+read -r active_interval reserve_interval cooldown percent minimum stable <<SETTINGS
+$(jq -r '[.active_interval//15,.reserve_interval//60,.switch_cooldown//300,.improvement_percent//30,.improvement_ms//100,.stable_rounds//3]|@tsv' "$ROOT/health-settings.json" 2>/dev/null || echo '15 60 300 30 100 3')
+SETTINGS
 printf '%s\n' "$pid" > /tmp/xray-smart-health-pid
 printf '%s\n' "$((now+active_interval))" > /tmp/xray-smart-health-next
 count=$(awk 'NF{n++}END{print n+0}' "$ROOT/links.txt")
@@ -2894,15 +3048,28 @@ probe(){
  else echo 'нет ответа' > "/tmp/xray-smart-node-probe-$index";fi
  touch "$work/done-$index"
 }
-# Eight workers keep probe memory bounded even for large subscriptions.
 probe_pool(){
+ workers=$(smart_probes)
+ # While healthy, scan rotating batches. Always recheck the best challenger.
+ first=0;total=$count
+ if [ "${current_ok:-no}" = yes ] && [ "$forced" = 0 ] && [ "$count" -gt $((workers*2+1)) ];then
+  total=$((workers*2))
+  if [ -s /tmp/xray-smart-scan ];then read -r first < /tmp/xray-smart-scan || first=0;fi
+  echo "$(((first+total)%count))" > /tmp/xray-smart-scan
+  if [ -s /tmp/xray-smart-better-node ];then
+   read -r challenger rounds < /tmp/xray-smart-better-node || challenger=0
+   if [ "$challenger" -gt 0 ] && [ "$challenger" -le "$count" ] && [ "$challenger" != "$current" ];then probe "$challenger";fi
+  fi
+ fi
  worker=1
- while [ "$worker" -le 8 ] && [ "$worker" -le "$count" ];do
+ while [ "$worker" -le "$workers" ] && [ "$worker" -le "$count" ];do
   (
    next=$worker
-   while [ "$next" -le "$count" ];do
-    [ -f "$work/done-$next" ] || probe "$next"
-    next=$((next+8))
+   while [ "$next" -le "$total" ];do
+    [ ! -f "$work/selected" ] || break
+    slot=$(((first+next-1)%count+1))
+    [ -f "$work/done-$slot" ] || probe "$slot"
+    next=$((next+workers))
    done
   ) &
   worker=$((worker+1))
@@ -2911,7 +3078,7 @@ probe_pool(){
 apply(){
  chosen=$1;reason=$2
  [ -f "$ROOT/enabled" ] && [ "$(pidof xray 2>/dev/null || true)" = "$pid" ] && cmp -s "$ROOT/links.txt" "$work/links" || return 1
- if [ "$count" -gt 1 ];then
+ if [ "$count" -gt 1 ] && { [ "$chosen" != "$current" ] || [ "$pid" != "$oldpid" ] || [ "$forced" = 1 ]; };then
   /usr/bin/xray api bo --server=127.0.0.1:10085 -b auto-proxy "proxy-ru$(printf %02d "$chosen")" > "$work/api" 2>&1 || return 1
  fi
  if [ "$current" != "$chosen" ];then
@@ -2984,8 +3151,8 @@ else
  # On failure/startup choose the first confirmed working candidate; no latency hopping within this round.
  if [ "$current_ok" != yes ];then
   round=0;selected=no
-  while [ "$round" -lt $((8*((count+7)/8))) ];do
-   if best_ready && apply "$best" 'отказ или запуск';then selected=yes;break;fi
+  while [ "$round" -lt $((8*((count+workers-1)/workers))) ];do
+   if best_ready && apply "$best" 'отказ или запуск';then selected=yes;touch "$work/selected";break;fi
    [ "$(find "$work" -name 'done-*' | wc -l)" -lt "$count" ] || break
    sleep 1;round=$((round+1))
   done
@@ -3065,6 +3232,23 @@ function queued(action, data, index) {
     if (result != 0) { unlink('/tmp/xray-smart-web-payload'); rmdir('/tmp/xray-smart-web-job.lock'); return {ok:false,message:'Не удалось запустить операцию.'}; }
     return {ok:true};
 }
+function copyError(){ return {ok:false,message:'Передача копии прервана. Повтори операцию.'}; }
+function savePart(p,token,data){
+    if (length(token)!=36) return false;
+    unlink(p);
+    let f=open(p,'wx',0o600);
+    if (!f) return false;
+    let ok=f.write(token+data)==length(data)+36;
+    f.close();
+    if (!ok) unlink(p);
+    return ok;
+}
+function loadPart(p,token){
+    let st=stat(p);
+    if (!st || time()-st.mtime>120 || length(token)!=36 || st.size>524324) return null;
+    let data=readfile(p);
+    return data && substr(data,0,36)==token ? substr(data,36) : null;
+}
 const logpaths={access:'/tmp/xray-smart-access.log',errors:'/tmp/xray-smart-error.log',manager:root+'manager.log',action:'/tmp/xray-smart-web-action.log'};
 function log_read(a) {
     let path=logpaths[a.kind];
@@ -3099,19 +3283,21 @@ return {
     logRead:{args:{kind:'',cursor:0,token:''},call:function(req){return log_read(req.args);}},
     clearLog:{args:{kind:''},call:function(req){return log_clear(req.args.kind);}},
     healthSettings:{call:function(){return parse(readfile(root+'health-settings.json')||'{}',{});}},
+    setDNS:{args:{data:''},call:function(req){let v=req.args.data;if(type(v)!='string'||length(v)>6144||type(parse(v,null))!='object')return {ok:false,message:'Проверь параметры DNS'};return queued('set-dns',v,null);}},
     setHealthSettings:{args:{data:''},call:function(req){let v=req.args.data;if(type(v)!='string'||length(v)>2048||type(parse(v,null))!='object')return {ok:false,message:'Неверные настройки проверок'};return queued('set-health-settings',v,null);}},
     devices:{call:function(){return parse(command('ucode /usr/libexec/xray-smart/devices.uc list')||'{}',{});}},
     setExclusions:{args:{data:''},call:function(req){let v=req.args.data;if(type(v)!='string'||length(v)>20000||type(parse(v,null))!='array')return {ok:false,message:'Неверные исключения'};return queued('set-exclusions',v,null);}},
     diagnosticReport:{call:function() { let text=readfile('/tmp/xray-smart-diagnostic.txt'); return text ? {ok:true,report:text} : {ok:false,message:'Сначала запусти диагностику.'}; }},
-    status:{call:function() { return parse(command('/bin/sh /usr/libexec/xray-smart/status.sh') || '{}',{}); }},
+    status:{args:{detail:0},call:function(req) { return parse(command('/bin/sh /usr/libexec/xray-smart/status.sh'+(req.args.detail==1?'':' brief')) || '{}',{}); }},
     links:{call:function() {
         let parked=access(root+'subscription.json')||length(parse(readfile(root+'profile.json')||'[]',[]))>0;
         let s=trim(readfile(root+(parked?'manual-links.txt':'links.txt'))||''); return {links:s?split(s,'\n'):[]}; }},
+    dnsSettings:{call:function(){return parse(readfile(root+'dns.json')||'{}',{});}},
     categories:{call:function() { return {routes:parse(readfile(root+'pending-routes.json')||readfile(root+'routes.json')||'{}',{}),pending:access(root+'pending-routes.json'),
         geosite:parse(readfile(root+'geosite-catalog.json')||'[]',[]),geoip:parse(readfile(root+'geoip-catalog.json')||'[]',[])}; }},
     core:{call:function() { return parse(readfile(root+'core-status.json')||'{}',{}); }},
     configuration:{call:function() {
-        let raw=command("jq '(.outbounds[]? | select(.protocol==\"vless\") | .settings) |= (if has(\"vnext\") then (.vnext[]?.users[]?.id)=\"MASKED\" else .id=\"MASKED\" end) | (.outbounds[]? | select(.protocol==\"vless\") | .streamSettings.realitySettings.publicKey)=\"MASKED\" | (.outbounds[]? | select(.protocol==\"vless\") | .streamSettings.realitySettings.shortId)=\"MASKED\"' /etc/xray-smart/config.json");
+        let raw=command("jq 'del(.dns.hosts) | .dns.servers=[.dns.servers[]? | if type==\"object\" then .address else . end | if startswith(\"https://\") then \"DoH (скрыто)\" else . end] | (.outbounds[]? | select(.protocol==\"vless\") | .settings) |= (if has(\"vnext\") then (.vnext[]?.users[]?.id)=\"MASKED\" else .id=\"MASKED\" end) | (.outbounds[]? | select(.protocol==\"vless\") | .streamSettings.realitySettings.publicKey)=\"MASKED\" | (.outbounds[]? | select(.protocol==\"vless\") | .streamSettings.realitySettings.shortId)=\"MASKED\"' /etc/xray-smart/config.json");
         if (!raw) return {ok:false,message:'Конфигурация ещё не создана.'};
         let routes=parse(readfile(root+'pending-routes.json')||readfile(root+'routes.json')||'{}',{});
         let categories={};
@@ -3177,14 +3363,37 @@ return {
         if(type(b)!='object'||type(b.action)!='string'||index(['sub-json','sub-json-use','sub-json-rename','sub-json-delete','sub-list','sub-apply','sub-import','sub-refresh','sub-forget','sub-manual','sub-use'],b.action)<0)return {ok:false,message:'Неверное действие'};
         return queued(b.action,s,null);
     }},
-    exportBackup:{call:function() {
-        let data=command('/bin/sh /usr/libexec/xray-smart/backup.sh export -');
-        if(data && length(data)>60000)return {ok:false,message:'Бэкап больше 60 КБ. Сократи списки перед экспортом.'};
-        return data ? {ok:true,backup:data} : {ok:false,message:'Не удалось создать бэкап. Дождись текущей операции.'};
+    exportBackup:{args:{offset:0,token:''},call:function(req) {
+        let a=req.args, p='/tmp/xray-smart-copy-out', data, token=a.token;
+        if (!a.offset) {
+            data=command('/bin/sh /usr/libexec/xray-smart/backup.sh export -');
+            if (!data || length(data)>524288) return {ok:false,message:'Не удалось собрать копию до 512 КиБ.'};
+            token=trim(readfile('/proc/sys/kernel/random/uuid')||'');
+            if (length(data)>24576 && !savePart(p,token,data)) return copyError();
+        } else {
+            data=loadPart(p,token);
+            if (!data || a.offset<0 || a.offset>=length(data)) return copyError();
+        }
+        let piece=substr(data,a.offset,24576), next=a.offset+length(piece);
+        if(next>=length(data)) unlink(p);
+        return {ok:true,chunk:b64enc(piece),offset:next,token:token,more:next<length(data)};
     }},
-    importBackup:{args:{data:''},call:function(req) {
-        let value=req.args.data;
-        if (type(value)!='string'||length(value)>60000) return {ok:false,message:'Бэкап больше 60 КБ.'};
+    importBackup:{args:{data:'',offset:0,token:'',more:false},call:function(req) {
+        let a=req.args, p='/tmp/xray-smart-copy-in', token=a.token;
+        if (length(a.data)>32768) return copyError();
+        let value=b64dec(a.data);
+        if (!value) return copyError();
+        if (a.offset) {
+            let prev=loadPart(p,token);
+            if (!prev || length(prev)!=a.offset) return copyError();
+            value=prev+value;
+        } else token=trim(readfile('/proc/sys/kernel/random/uuid')||'');
+        if (length(value)>524288) return copyError();
+        if (a.more) {
+            if (!savePart(p,token,value)) return copyError();
+            return {ok:true,token:token,offset:length(value)};
+        }
+        unlink(p);
         let b=parse(value,null);
         if (type(b)!='object'||b.format!='xray-smart-backup'||(b.version!=1&&b.version!=2)) return {ok:false,message:'Неверный формат бэкапа.'};
         return queued('import-backup',value,null);
@@ -3200,24 +3409,44 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261223-v54';
+var UI_VERSION='20261223-v55';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
-var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
+var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
-var saveRoutes=call('setCategories',['data']), exportBackup=call('exportBackup'), importBackup=call('importBackup',['data']), configCall=call('configuration');
+var saveRoutes=call('setCategories',['data']), getCopy=call('exportBackup',['offset','token']), putCopy=call('importBackup',['data','offset','token','more']), configCall=call('configuration');
 var devicesCall=call('devices'),setExclusions=call('setExclusions',['data']);
+var setDNS=call('setDNS',['data']),dnsSettings=call('dnsSettings');
 var healthSettings=call('healthSettings'),setHealthSettings=call('setHealthSettings',['data']);
 var diagnosticReport=call('diagnosticReport',[]);
 var logReadRPC=call('logRead',['kind','cursor','token']), clearLog=call('clearLog',['kind']);
 function logRead(a){return logReadRPC(a.kind,a.cursor,a.token);}
 function notify(r) { ui.addNotification(null,E('p',{},r.message||(r.ok?'Готово':'Ошибка')),r.ok?'info':'error'); }
+async function exportBackup(){
+    var chunks=[],res={offset:0,token:''};
+    do {
+        res=await getCopy(res.offset,res.token);
+        if(!res.ok)return res;
+        chunks.push(Uint8Array.from(atob(res.chunk),function(c){return c.charCodeAt(0);}));
+    }while(res.more);
+    return {ok:true,backup:new Blob(chunks,{type:'application/json'})};
+}
+async function importBackup(buf){
+    var bytes=new Uint8Array(buf),res={offset:0,token:''};
+    do {
+        var end=Math.min(res.offset+24576,bytes.length);
+        var part=btoa(String.fromCharCode.apply(null,bytes.subarray(res.offset,end)));
+        res=await putCopy(part,res.offset,res.token,end<bytes.length);
+        if(!res.ok||end===bytes.length)return res;
+        if(res.offset!==end)throw Error('Неверное смещение копии');
+    }while(true);
+}
 function download(name,text) {
     var url=URL.createObjectURL(new Blob([text],{type:name.endsWith('.log')?'text/plain;charset=utf-8':'application/json'}));
     var a=E('a',{href:url,download:name});document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(url);},1000);
 }
 function bytes(value) { value=Number(value)||0;var units=['Б','КиБ','МиБ','ГиБ','ТиБ'],n=0;while(value>=1024&&n<4){value/=1024;n++;}return value.toFixed(n?1:0)+' '+units[n]; }
 return view.extend({
- load:function(){return Promise.all([statusCall(),routesCall(),null,coreCall()]);},
+ load:function(){return Promise.all([statusCall(0),routesCall(),dnsSettings().catch(function(){return {}; }),coreCall()]);},
  render:function(data){
     var state=E('div',{class:'xs-grid'}),job=E('div',{class:'xs-job'}),notice=E('div'),core=E('pre',{class:'xs-core'}),links=E('div'),routeGrid=E('div');
     var githubText=E('p'),upgrade=call('upgrade',['digest']),installUpdate=E('button',{class:'btn cbi-button-action',click:function(){
@@ -3356,6 +3585,7 @@ return view.extend({
             if(reloadAfter){
                 var what=reloadAfter;reloadAfter=false;
                 if((s.job||'').indexOf('Ошибка:')!==0){
+                    if(what==='dns')net={servers:servers.value.split(/\r?\n/).map(function(x){return x.trim();}).filter(Boolean)};
                     if(what==='routes')routesCall().then(renderRoutes);
                     else if(what==='links')loadManualLinks().then(function(v){renderLinks(v.links||[]);setStatus(latest);});
                 }
@@ -3365,7 +3595,7 @@ return view.extend({
         wasBusy=!!s.busy;
     }
     function setCore(c){core.textContent=c.installed||data[0].core||'Версия неизвестна';if(c.repository)core.textContent+='\n'+c.repository;if(c.update_available)core.textContent+='\nДоступно обновление.';}
-    function refresh(){return statusCall().then(setStatus).catch(function(e){switcher.disabled=true;installUpdate.disabled=true;state.textContent='Не удалось прочитать состояние: '+e;});}
+    function refresh(){if(typeof document!='undefined'&&document.hidden&&!wasBusy)return Promise.resolve();return statusCall(activeTab===1&&!latest.subscription&&!latest.manualJSON?1:0).then(setStatus).catch(function(e){switcher.disabled=true;installUpdate.disabled=true;state.textContent='Не удалось прочитать состояние: '+e;});}
     function connectionName(raw,fallback){
         var name=String(raw||'');
         if(/^base64:/i.test(name)){
@@ -3834,9 +4064,9 @@ return view.extend({
     var upload=E('input',{type:'file',accept:'.json,application/json',style:'display:none',change:function(){
         var f=upload.files&&upload.files[0];if(!f)return;
         if(!window.confirm('Заменить текущие настройки данными из файла? Автоматическая копия на роутере не создаётся.')){upload.value='';return;}
-        if(f.size>60000){notify({ok:false,message:'Бэкап больше 60 КБ.'});upload.value='';return;}
+        if(!f.size||f.size>524288){notify({ok:false,message:'Выбери непустую копию до 512 КиБ.'});upload.value='';return;}
         afterAction='import-backup';
-        result(f.text().then(importBackup),true);upload.value='';
+        result(f.arrayBuffer().then(importBackup),true);upload.value='';
     }});
     function showReport(){diagnosticReport().then(function(r){if(!r.ok){notify(r);return;}ui.showModal('Диагностика · отчёт для ИИ',[E('textarea',{readonly:true,rows:24,style:'width:100%;font-family:monospace'},r.report),E('button',{class:'btn',click:function(){download('xray-smart-diagnostic.log',r.report);}},'Скачать отчёт для ИИ'),E('button',{class:'btn',click:ui.hideModal},'Закрыть')]);}).catch(function(e){notify({ok:false,message:String(e)});});}
     var deviceBox=E('div'),devicesContainer=E('div');
@@ -3875,7 +4105,7 @@ return view.extend({
     renderDevices();
 
 
-    var backupDownload=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){if(!window.confirm('Бэкап содержит открытые Ручные ключи. Сохранить его на это устройство?'))return;exportBackup().then(function(r){if(r.ok)download('xray-smart-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json',r.backup);else notify(r);});}},'Экспорт копии');
+    var backupDownload=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){if(!window.confirm('Бэкап содержит открытые Ручные ключи. Сохранить его на это устройство?'))return;exportBackup().catch(function(e){return {ok:false,message:String(e)};}).then(function(r){if(r.ok)download('xray-smart-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json',r.backup);else notify(r);});}},'Экспорт копии');
     var backupUpload=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){upload.click();}},'Импорт копии');
     renderRoutes(data[1]);setCore(data[3]);setStatus(data[0]);poll.add(refresh,10);
     var css=E('style',{},`
@@ -3952,6 +4182,7 @@ return view.extend({
     function activate(n){
         if(n===2&&latest.subscription)return;
         activeTab=n;mountInputs();
+        if(n===1&&!latest.subscription&&!latest.manualJSON)refresh();
         if(n===1&&!keysLoaded){
             keysLoaded=true;links.textContent='Загружаю ключи…';
             subLoad(false).then(loadManualLinks).then(function(v){
@@ -3985,6 +4216,27 @@ return view.extend({
     tab('Исключения',[
         E('h3',{},'Исключённые устройства и подсети'),E('p',{},'Можно указать MAC, IPv4 или подсеть IPv4/CIDR. Исключение по MAC действует и для IPv6; по IPv4/CIDR — только для IPv4. Срок сохраняется после перезагрузки.'),devicesContainer,
     ]);
+    var net=data[2]||{},mode=E('select',{class:'cbi-input-select'},[
+        E('option',{value:'default'},'Стандартные DNS Xray Smart'),
+        E('option',{value:'profile'},'Из подписки или ручного JSON'),
+        E('option',{value:'custom'},'Свои серверы')
+    ]),servers=E('textarea',{rows:4,style:'width:100%;margin:12px 0',placeholder:'1.1.1.1\ntcp://9.9.9.9\nhttps://cloudflare-dns.com/dns-query'}),
+    capture=E('input',{type:'checkbox'}),info=E('p');
+    mode.value=net.mode||'default';servers.value=(net.servers||[]).join('\n');capture.checked=!!net.capture;
+    function dnsView(){
+        servers.hidden=mode.value!=='custom';
+        info.textContent=mode.value==='profile'?'Если в профиле нет DNS, действуют стандартные серверы. Старую подписку нужно обновить один раз.':
+            mode.value==='custom'?'До 8 серверов по одному в строке. IPv4, TCP или HTTPS. Запросы отправляются напрямую.':'1.1.1.1, 8.8.8.8 и 77.88.8.8 напрямую.';
+    }
+    mode.onchange=dnsView;dnsView();
+    tab('DNS',[E('section',{class:'xs-panel'},[E('h3',{},'DNS для Xray'),mode,info,servers,
+        E('label',{},[capture,' Перехватывать DNS устройств LAN (IPv4, TCP и UDP, порт 53)']),
+        E('p',{},'Исключения сохраняются. Запросы к роутеру тоже попадут в Xray. Локальные имена могут перестать работать. DoH и DoT устройств не перехватываются.'),
+        E('button',{class:'btn cbi-button-action',click:function(){
+            var list=servers.value.split(/\r?\n/).map(function(x){return x.trim();}).filter(Boolean);
+            if(mode.value==='custom'&&(!list.length||list.length>8)){notify({ok:false,message:'Укажи от 1 до 8 DNS-серверов.'});return;}
+            result(setDNS(JSON.stringify({mode:mode.value,servers:mode.value==='custom'?list:(net.servers||[]),capture:!!capture.checked})),'dns');
+        }},'Сохранить DNS')])]);
     tabs[2].btn.hidden=!!latest.subscription;
     activate(0);
     return E('div',{class:'xs'},[css,E('section',{class:'xs-panel xs-head'},[
@@ -4004,13 +4256,13 @@ XRAY_LUCI
 {"admin/services/xray-smart":{"title":"Xray Smart","order":95,"action":{"type":"view","path":"xray-smart/status-$ui_hash"},"depends":{"acl":["xray-smart"]}}}
 XRAY_LUCI_MENU
     cat > /usr/share/rpcd/acl.d/xray-smart.json <<'XRAY_LUCI_ACL'
-{"xray-smart":{"description":"Xray Smart status and controls","read":{"ubus":{"xray-smart":["status","logs","logRead","categories","core","configuration","diagnosticReport","devices","healthSettings"]}},"write":{"ubus":{"xray-smart":["subscription","subscriptionAction","links","exportBackup","upgrade","control","clearLog","setLink","selectLink","addLink","deleteLink","setCategories","importBackup","setExclusions","setHealthSettings"]}}}}
+{"xray-smart":{"description":"Xray Smart status and controls","read":{"ubus":{"xray-smart":["status","logs","logRead","categories","core","configuration","diagnosticReport","devices","healthSettings"]}},"write":{"ubus":{"xray-smart":["subscription","subscriptionAction","links","exportBackup","upgrade","control","clearLog","setLink","selectLink","addLink","deleteLink","setCategories","importBackup","setExclusions","setHealthSettings","setDNS","dnsSettings"]}}}}
 XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261223-v54' > "$ROOT/version"
-    echo 2026122354 > "$ROOT/release-sequence"
+    printf '%s\n' '20261223-v55' > "$ROOT/version"
+    echo 2026122355 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -4028,7 +4280,7 @@ install_cron() (
     awk '!/#[[:space:]]*xray-smart[[:space:]]*$/ && !/\/usr\/libexec\/xray-smart\/(health|subscription|geo-update|github-update)[.]sh/' /etc/crontabs/root > "$cron_tmp"
     cat >> "$cron_tmp" <<'XRAY_CRON'
 0 0 * * * /bin/sh /usr/libexec/xray-smart/midnight.sh >> /tmp/xray-smart-manager.log 2>&1 # xray-smart
-* * * * * /bin/sh /usr/libexec/xray-smart/health.sh # xray-smart
+* * * * * /bin/sh /usr/libexec/xray-smart/health.sh watchdog >/dev/null 2>&1 # xray-smart
 43 */12 * * * /bin/sh /usr/libexec/xray-smart/subscription.sh daily >/dev/null 2>&1 # xray-smart
 
 XRAY_CRON
@@ -4078,7 +4330,7 @@ enable() {
     smart_detach
     touch "$ROOT/enabled"
     /etc/init.d/xray-smart enable
-    /etc/init.d/xray-smart restart
+    XS_RELOAD=1 /etc/init.d/xray-smart restart
     if ! smart_wait; then echo 'Xray не запустился. Проверь логи.'; return 1; fi
     if ! ready_nodes; then
         touch "$ROOT/degraded"
@@ -4093,7 +4345,7 @@ enable() {
 
 restart() {
     [ -f "$ROOT/enabled" ] || { echo 'Сначала включи сервис.'; return 1; }
-    /etc/init.d/xray-smart restart
+    XS_RELOAD=1 /etc/init.d/xray-smart restart
     if ! smart_wait; then
         nft delete table ip xray_smart 2>/dev/null || true
         nft delete table ip6 xray_smart 2>/dev/null || true
@@ -4112,95 +4364,6 @@ restart() {
     sh "$FW"
     echo 'Xray перезапущен.'
 }
-
-repair_dns() (
-    dnswork=$(mktemp -d /tmp/xray-smart-dns-probe.XXXXXX)
-    trap 'rm -rf "$dnswork"' EXIT
-    trap 'exit 1' HUP INT TERM
-    snapshot="$dnswork/dhcp"
-    cp -p /etc/config/dhcp "$snapshot"
-    lan_ip=$(smart_lan_ip)
-    upstream=''
-
-    {
-        for iface in wan wan6; do
-            ubus call "network.interface.$iface" status 2>/dev/null | jq -r '."dns-server"[]? // empty' 2>/dev/null || true
-        done
-        for file in /tmp/resolv.conf.d/resolv.conf.auto /tmp/resolv.conf.auto; do
-            [ ! -f "$file" ] || awk '$1=="nameserver" {print $2}' "$file"
-        done
-        printf '%s\n' 77.88.8.8 1.1.1.1 8.8.8.8
-    } | awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && !/^127\./ && $0!="0.0.0.0" && !seen[$0]++' > "$dnswork/servers"
-    while read -r resolver; do
-        dns_ok=yes
-        for domain in example.com www.youtube.com; do
-            if smart_timeout 6 nslookup -type=A "$domain" "$resolver" > "$dnswork/result" 2>&1; then
-                printf '%s DNS: %s через %s — OK\n' "$(date -Iseconds)" "$domain" "$resolver" >> "$ROOT/manager.log"
-            else
-                printf '%s DNS: %s через %s — ошибка\n' "$(date -Iseconds)" "$domain" "$resolver" >> "$ROOT/manager.log"
-                cat "$dnswork/result" >> "$ROOT/manager.log"
-                dns_ok=no; break
-            fi
-        done
-        if [ "$dns_ok" = yes ]; then upstream=$resolver; break; fi
-    done < "$dnswork/servers"
-
-    [ -n "$upstream" ] || { echo 'Ни один проверенный DNS не разрешил контрольные домены. Причины записаны в журнал менеджера. Настройки DNS не менялись; это не доказательство отключения WAN.'; return 1; }
-    : > "$snapshot.services"
-    for old in podkop passwall2 https-dns-proxy; do
-        if [ -x "/etc/init.d/$old" ]; then
-            was_enabled=no; was_running=no
-            "/etc/init.d/$old" enabled >/dev/null 2>&1 && was_enabled=yes || true
-            ubus call service list "{\"name\":\"$old\"}" 2>/dev/null | jq -e --arg name "$old" '.[$name].instances // {} | any(.[]; .running==true)' >/dev/null 2>&1 && was_running=yes || true
-            printf '%s %s %s\n' "$old" "$was_enabled" "$was_running" >> "$snapshot.services"
-            "/etc/init.d/$old" stop >> "$ROOT/manager.log" 2>&1 || true
-            "/etc/init.d/$old" disable >/dev/null 2>&1 || true
-        fi
-    done
-    if ! uci -q get 'dhcp.@dnsmasq[0]' >/dev/null; then uci add dhcp dnsmasq >/dev/null; fi
-    uci set 'dhcp.@dnsmasq[0].port=53'
-    uci set 'dhcp.@dnsmasq[0].noresolv=1'
-    uci set 'dhcp.@dnsmasq[0].localuse=1'
-    uci set 'dhcp.@dnsmasq[0].cachesize=150'
-    uci set 'dhcp.@dnsmasq[0].filter_aaaa=1'
-    uci -q delete 'dhcp.@dnsmasq[0].server' || true
-    uci add_list "dhcp.@dnsmasq[0].server=$upstream"
-    for value in $(uci -q get 'dhcp.@dnsmasq[0].confdir' || true); do
-        case "$value" in *passwall*|*podkop*) uci -q del_list "dhcp.@dnsmasq[0].confdir=$value" || true ;; esac
-    done
-    for value in $(uci -q get dhcp.lan.dhcp_option || true); do
-        case "$value" in 6,127.0.0.*) uci -q del_list "dhcp.lan.dhcp_option=$value" || true ;; esac
-    done
-    uci commit dhcp
-    /etc/init.d/dnsmasq enable
-    /etc/init.d/dnsmasq restart >> "$ROOT/manager.log" 2>&1 || true
-    # udhcpc's lease probe may print 'no lease' even after dnsmasq starts.
-    ok=no
-    for attempt in 1 2 3 4 5; do
-        if smart_timeout 5 nslookup -type=A example.com 127.0.0.1 >/dev/null 2>&1; then
-            if [ -z "$lan_ip" ] || smart_timeout 5 nslookup -type=A example.com "$lan_ip" >/dev/null 2>&1; then ok=yes; break; fi
-        fi
-        sleep 1
-    done
-    if [ "$ok" != yes ]; then
-        cp -p "$snapshot" /etc/config/dhcp
-        /etc/init.d/dnsmasq restart >> "$ROOT/manager.log" 2>&1 || true
-        while read -r old was_enabled was_running; do
-            [ "$was_enabled" != yes ] || "/etc/init.d/$old" enable >/dev/null 2>&1 || true
-            [ "$was_running" != yes ] || "/etc/init.d/$old" start >> "$ROOT/manager.log" 2>&1 || true
-        done < "$snapshot.services"
-        logread -e dnsmasq | tail -8
-        echo "DNS не ответил на localhost/LAN ${lan_ip:-не определён}. Прежняя конфигурация возвращена."
-        return 1
-    fi
-    # Restore the system resolver only after verifying the local service.
-    if [ ! -e /etc/resolv.conf ]; then
-        rm -f /etc/resolv.conf
-        printf 'nameserver 127.0.0.1\n' > /tmp/resolv.conf
-        ln -s /tmp/resolv.conf /etc/resolv.conf
-    fi
-    echo "DNS работает: ${lan_ip:-127.0.0.1}:53 → $upstream. Старые DNS-помощники отключены."
-)
 
 apply_links() {
     if [ "$LINKS" = "$ROOT/manual-links.txt" ];then
@@ -4363,7 +4526,7 @@ reset_settings() {
     echo '[]' > "$ROOT/exclusions.json"
     rm -rf /tmp/xray-smart-endpoints
     rm -f /tmp/xray-smart-dat-comparison /tmp/xray-smart-dat-phase /tmp/xray-smart-dat-memory /tmp/xray-smart-dat-check /tmp/xray-smart-dat-offer /tmp/xray-smart-active-node
-    rm -f "$ROOT"/import-seed "$ROOT"/subscription.json "$ROOT"/saved-subscription.json "$ROOT"/manual-links.txt "$ROOT"/manual-json.json "$ROOT"/profile.json "$ROOT"/pending-routes.json "$ROOT"/categories.json "$CONF" /tmp/xray-smart-pauses /tmp/xray-smart-sub-* /tmp/xray-smart-node-probe-* /tmp/xray-smart-miss
+    rm -f "$ROOT/dns.json" "$ROOT"/import-seed "$ROOT"/subscription.json "$ROOT"/saved-subscription.json "$ROOT"/manual-links.txt "$ROOT"/manual-json.json "$ROOT"/profile.json "$ROOT"/pending-routes.json "$ROOT"/categories.json "$CONF" /tmp/xray-smart-pauses /tmp/xray-smart-sub-* /tmp/xray-smart-node-probe-* /tmp/xray-smart-miss
     smart_detach
     echo 'Настройки сброшены.'
 }
@@ -4407,6 +4570,24 @@ set_health_settings() {
 }
 case "${1:-}" in
     set-exclusions) set_exclusions "$2" ;;
+    set-dns)
+        jq -ce 'select(type=="object" and (.mode=="custom" or .mode=="default" or .mode=="profile"))' "$2" > "$ROOT/dns.json.new" || { rm -f "$ROOT/dns.json.new";exit 1; }
+        trap 'rm -f "$ROOT/dns.json.new"' EXIT
+        export XRAY_DNS_FILE="$ROOT/dns.json.new"
+        if [ -s "$LINKS" ];then
+            if ! sh "$INSTALLER" render "$LINKS" >/dev/null 2>&1;then
+                echo 'DNS отклонён. Проверь адреса серверов, формат DNS профиля и наличие DAT. Старые настройки сохранены.'
+                exit 1
+            fi
+        else
+            XS_DNS="$(cat "$XRAY_DNS_FILE")" jq -n --argjson profile '[[]]' --argjson count 0 -f "$SYSTEM/profile.jq" >/dev/null || { echo 'Проверь DNS-серверы.';exit 1; }
+        fi
+        mv "$XRAY_DNS_FILE" "$ROOT/dns.json"
+        if [ -f "$ROOT/enabled" ] && smart_running;then
+            rm -f /tmp/xray-smart-exclusions-active
+            XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh" >/dev/null 2>&1 || { echo 'DNS сохранён. Проверь состояние перехвата LAN.';exit 1; }
+        fi
+        echo 'Настройки DNS сохранены.' ;;
     set-health-settings) set_health_settings "$2" ;;
     select-link) case "${2:-}" in [1-9]|[1-5][0-9]|6[0-4]) XRAY_SELECT=$2 XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh" ;; *) exit 2 ;; esac ;;
     switch-link) XRAY_MANUAL=1 sh "$SYSTEM/health.sh" ;;
@@ -4417,7 +4598,6 @@ case "${1:-}" in
     disable) disable ;;
     restart) restart ;;
     diagnose) sh "$SYSTEM/diagnostics.sh" "$1" ;;
-    repair-dns) repair_dns ;;
     set-link) set_link_file "$2" "$3" ;;
     add-link) add_link_file "$2" ;;
     delete-link) delete_link "$2" ;;
@@ -4454,6 +4634,11 @@ finish_migration() {
 }
 
 install() {
+    for other in passwall2 podkop; do
+        if [ -x "/etc/init.d/$other" ] && /etc/init.d/"$other" running >/dev/null 2>&1; then
+            fail "Активен $other. Отключи его перехват в LuCI перед установкой."
+        fi
+    done
     [ "$(id -u)" = 0 ] || fail 'Запусти от root на роутере.'
     for lock in /tmp/xray-smart-update.lock /tmp/xray-smart-restore.lock /tmp/xray-smart-core.lock; do
         [ ! -d "$lock" ] || fail 'Дождись текущего обновления или восстановления.'
@@ -4482,27 +4667,6 @@ install() {
     if [ "$0" != "$SYSTEM/installer.sh" ];then cp "$0" "$SYSTEM/installer.sh";chmod 700 "$SYSTEM/installer.sh";fi
     ensure_links
     migrate_service
-    if [ -x /etc/init.d/passwall2 ]; then
-        uci -q set 'passwall2.@global[0].enabled=0' || true
-        uci -q commit passwall2 || true
-        /etc/init.d/passwall2 stop >/dev/null 2>&1 || true
-        /etc/init.d/passwall2 disable >/dev/null 2>&1 || true
-    fi
-    if [ -x /etc/init.d/podkop ]; then
-        /etc/init.d/podkop stop >/dev/null 2>&1 || true
-        /etc/init.d/podkop disable >/dev/null 2>&1 || true
-    fi
-    upstream=$(uci -q get 'dhcp.@dnsmasq[0].server' || true)
-    case "$upstream" in
-        *127.0.0.42*|*127.0.0.1\#2002*|*127.0.0.1\#53*)
-            /usr/libexec/xray-smart/actions.sh repair-dns || fail 'Не удалось восстановить DNS. См. журнал менеджера.' ;;
-    esac
-    # Stop only recognized old interception hooks; never flush the entire firewall.
-    uci -q delete firewall.passwall2 || true
-    uci -q delete firewall.passwall2_server || true
-    uci -q delete firewall.podkop || true
-    nft delete table inet passwall2 2>/dev/null || true
-    nft delete table inet PodkopTable 2>/dev/null || true
     # Remove only the prior experimental Xray-only rules from older installations.
     uci -q delete firewall.xray_only || true
     nft delete table ip xray_only 2>/dev/null || true
@@ -4513,9 +4677,6 @@ install() {
     install_web
     install_fw
     install_cron
-    [ "$0" = "$SYSTEM/installer.sh" ] || cp "$0" "$SYSTEM/installer.sh"
-    chmod 700 "$SYSTEM/installer.sh"
-    install_manager
     if [ ! -s "$ROOT/links.txt" ]; then
         rm -f "$ROOT/enabled"
         finish_migration
@@ -4525,7 +4686,7 @@ install() {
     fi
     touch "$ROOT/enabled"
     /etc/init.d/xray-smart enable
-    /etc/init.d/xray-smart restart
+    XS_RELOAD=1 /etc/init.d/xray-smart restart
     . "$SYSTEM/runtime.sh"
     if ! smart_wait; then
         smart_detach
@@ -4571,7 +4732,7 @@ snapshot_settings() (
         and ((.routes // .categories)|type=="object")
         and (.settings.enabled|type=="boolean")) |
       .source_version=$version' "$tmp/settings" > "$dest.new"
-    [ "$(wc -c < "$dest.new")" -le 262144 ] || exit 1
+    [ "$(wc -c < "$dest.new")" -le 524288 ] || exit 1
     jq -e '.format=="xray-smart-backup"' "$dest.new" >/dev/null
     chmod 600 "$dest.new"
     mv -f "$dest.new" "$dest"
@@ -4616,7 +4777,7 @@ repair_components() {
     install_components
     install_manager
     ensure_assets
-    if [ -s "$ROOT/links.txt" ] || [ -f "$ROOT/enabled" ]; then validate_links "$ROOT/links.txt"; fi
+    [ ! -f "$ROOT/enabled" ] || [ -s "$ROOT/links.txt" ] || fail "Нет ключей для включённой службы."
     ensure_links
     if [ "$0" != "$SYSTEM/installer.sh" ]; then cp "$0" "$SYSTEM/installer.sh"; fi
     chmod 700 "$SYSTEM/installer.sh"
@@ -4651,10 +4812,6 @@ uninstall() {
         sed -i '/# xray-smart$/d' /etc/crontabs/root
         /etc/init.d/cron restart >/dev/null 2>&1 || true
     fi
-    if ! nslookup -type=A google.com 127.0.0.1 >/dev/null 2>&1 &&
-       [ -x /usr/libexec/xray-smart/actions.sh ]; then
-        /usr/libexec/xray-smart/actions.sh repair-dns || true
-    fi
     rm -f /usr/share/rpcd/ucode/xray-smart \
         /usr/share/rpcd/acl.d/xray-smart.json /usr/share/luci/menu.d/xray-smart.json \
         /www/luci-static/resources/view/xray-smart/status.js /tmp/luci-indexcache
@@ -4674,6 +4831,7 @@ uninstall() {
     # Keep a working DNS instead of restoring potentially broken old Podkop settings.
     /etc/init.d/firewall reload >/dev/null 2>&1 || true
     /etc/init.d/dnsmasq restart || true
+    rm -f /tmp/xray-smart-copy-in /tmp/xray-smart-copy-out /tmp/xray-smart-watch /tmp/xray-smart-scan /tmp/xray-smart-core-version /tmp/xray-smart-fw-time
     rm -f /tmp/xray-smart-diagnostic.txt /tmp/xray-smart-sub-preview /tmp/xray-smart-sub-report /tmp/xray-smart-sub-cooldown /tmp/xray-smart-sub-trace /tmp/xray-smart-dat-comparison /tmp/xray-smart-dat-phase /tmp/xray-smart-dat-memory /tmp/xray-smart-geo-message /tmp/xray-smart-github.json /tmp/xray-smart-pauses /tmp/xray-smart-sub-status /tmp/xray-smart-sub-list
     rm -rf "$ROOT" "$SYSTEM"
     echo 'Менеджер удалён; его конфигурация и правила откатаны. DNS проверка:'
