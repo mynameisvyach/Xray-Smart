@@ -11,6 +11,7 @@ script = root / 'install.sh'
 subprocess.run([sys.executable, str(root / 'tools/build.py')], check=True)
 subprocess.run(['node', '--check', str(root / 'src/web/status.js')], check=True)
 subprocess.run([sys.executable, str(root / 'tools/test_runtime.py')], check=True)
+subprocess.run(['node', str(root / 'tools/test_dashboard.js')], check=True)
 subprocess.run([sys.executable, str(root / 'tools/test_profile.py')], check=True)
 subprocess.run([sys.executable, str(root / 'tools/test_update.py')], check=True)
 data = script.read_bytes()
@@ -30,7 +31,7 @@ loader = root / 'get.sh'
 subprocess.run(['sh', '-n', str(loader)], check=True)
 if hashlib.sha256(loader.read_bytes()).hexdigest() not in (root / 'README.md').read_text():
     raise SystemExit('Refresh the get.sh checksum in README.md')
-for path in ('install.sh', 'get.sh', 'README.md', 'LICENSE', '.gitignore', 'tools/release.py', 'tools/build.py', 'tools/test_runtime.py', 'tools/test_profile.py', 'tools/test_update.py'):
+for path in ('install.sh', 'get.sh', 'README.md', 'LICENSE', '.gitignore', 'tools/release.py', 'tools/build.py', 'tools/test_dashboard.js', 'tools/test_runtime.py', 'tools/test_profile.py', 'tools/test_update.py'):
     content = (root / path).read_text()
     if any(re.search(expr, content) for expr in patterns):
         raise SystemExit(f'Possible embedded credential in {path}. Review before publishing.')

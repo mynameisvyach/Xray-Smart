@@ -49,3 +49,4 @@
 !/src/web/rpc.uc
 !/src/web/status.js
 !/src/web/status.sh
+!/tools/test_dashboard.js

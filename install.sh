@@ -2690,7 +2690,16 @@ smart_rotate_logs
 work=$(mktemp -d /tmp/xray-smart-status.XXXXXX) || exit 1
 trap 'rm -rf "$work"' EXIT
 running=false; enabled=false; intercept=false; degraded=false; busy=false
-smart_running && running=true
+uptime=null;pid=0;stats_ok=false
+if ubus call service list '{"name":"xray-smart"}' > "$work/service" 2>/dev/null &&
+    jq -e '.["xray-smart"].instances.main.running==true' "$work/service" >/dev/null 2>&1;then
+    running=true
+    pid=$(jq -r '.["xray-smart"].instances.main.pid // 0' "$work/service")
+    case "$pid" in ''|*[!0-9]*) pid=0;; esac
+    if [ "$pid" -gt 0 ] && [ -r "/proc/$pid/stat" ];then
+        uptime=$(awk 'NR==1 {u=$1;next} $22>0 {print int(u-$22/100)}' /proc/uptime "/proc/$pid/stat" 2>/dev/null)
+    fi
+fi
 [ ! -f "$ROOT/enabled" ] || enabled=true
 [ ! -f "$ROOT/degraded" ] || degraded=true
 lan=direct
@@ -2712,7 +2721,7 @@ done
 printf '{"stat":[]}\n' > "$work/stats.json"
 if [ "${1:-}" != brief ] && [ "$running" = true ]; then
     if /usr/bin/xray api statsquery --server=127.0.0.1:10085 --timeout=2 -pattern 'outbound>>>proxy-ru' > "$work/api.json" 2>/dev/null &&
-       jq -e 'type=="object"' "$work/api.json" >/dev/null 2>&1; then cp "$work/api.json" "$work/stats.json"; fi
+       jq -e 'type=="object"' "$work/api.json" >/dev/null 2>&1; then mv "$work/api.json" "$work/stats.json" && stats_ok=true; fi
 fi
 : > "$work/probes.txt"
 count=$(awk 'NF {n++} END {print n+0}' "$ROOT/links.txt")
@@ -2741,7 +2750,7 @@ case "$(smart_source)" in
     subscription) submode=true ;;
     json) jsonmode=true ;;
 esac
-jq -n --argjson manualJSON "$jsonmode" --argjson subscription "$submode" --argjson github "$github" --slurpfile pauses "$work/pauses" --argjson active "$active" --slurpfile stats "$work/stats.json" --rawfile probes "$work/probes.txt" \
+jq -n --argjson uptime "${uptime:-null}" --argjson pid "$pid" --argjson stats_ok "$stats_ok" --argjson manualJSON "$jsonmode" --argjson subscription "$submode" --argjson github "$github" --slurpfile pauses "$work/pauses" --argjson active "$active" --slurpfile stats "$work/stats.json" --rawfile probes "$work/probes.txt" \
     --argjson count "$count" --argjson running "$running" --argjson enabled "$enabled" \
     --arg lan "$lan" --argjson intercept "$intercept" --argjson degraded "$degraded" --argjson busy "$busy" \
     --arg pending "$(test ! -f "$ROOT/pending-routes.json" || echo yes)" \
@@ -2758,7 +2767,7 @@ jq -n --argjson manualJSON "$jsonmode" --argjson subscription "$submode" --argjs
     (reduce ($stats[0].stat // [])[] as $s ({};.[$s.name]=(($s.value|tonumber?) // 0))) as $bytes |
     ($probes|split("\n")) as $delays |
     def bytes($i;$direction): $bytes["outbound>>>proxy-ru"+(("0"+($i|tostring))[-2:])+">>>traffic>>>"+$direction] // 0;
-    {subscription:$subscription,manualJSON:$manualJSON,core_checked:$core_checked,core_offer:$core_offer,dat_phase:$dat_phase,dat_check:$dat_check,github:$github,active_node:$active,running:$running,enabled:$enabled,lan:$lan,intercept:$intercept,degraded:$degraded,busy:$busy,
+    {pid:$pid,uptime:$uptime,stats_ok:$stats_ok,subscription:$subscription,manualJSON:$manualJSON,core_checked:$core_checked,core_offer:$core_offer,dat_phase:$dat_phase,dat_check:$dat_check,github:$github,active_node:$active,running:$running,enabled:$enabled,lan:$lan,intercept:$intercept,degraded:$degraded,busy:$busy,
      core_update_message:$core_message,routes_pending:($subscription==false and $pending=="yes"),manager_version:$manager,core:$core,last_update:$last,job:$job,restore_status:$restore,
      nodes:[range(1;$count+1) as $i | {index:$i,pause:($pauses[$i-1] // 0),delay:$delays[$i-1],upload:bytes($i;"uplink"),download:bytes($i;"downlink")}]} '
 XRAY_STATUS
@@ -3572,9 +3581,9 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261223-v59';
+var UI_VERSION='20261223-v60';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
-var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
+var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
 var saveRoutes=call('setCategories',['data']), getCopy=call('exportBackup',['offset','token']), putCopy=call('importBackup',['data','offset','token','more']), configCall=call('configuration');
 var devicesCall=call('devices'),setExclusions=call('setExclusions',['data']);
@@ -3609,9 +3618,9 @@ function download(name,text) {
 }
 function bytes(value) { value=Number(value)||0;var units=['Б','КиБ','МиБ','ГиБ','ТиБ'],n=0;while(value>=1024&&n<4){value/=1024;n++;}return value.toFixed(n?1:0)+' '+units[n]; }
 return view.extend({
- load:function(){return Promise.all([statusCall(0),routesCall(),dnsSettings().catch(function(){return {}; }),coreCall()]);},
+ load:function(){return Promise.all([statusCall(1),routesCall(),dnsSettings().catch(function(){return {}; })]);},
  render:function(data){
-    var state=E('div',{class:'xs-grid'}),job=E('div',{class:'xs-job'}),notice=E('div'),core=E('pre',{class:'xs-core'}),links=E('div'),routeGrid=E('div');
+    var job=E('div',{class:'xs-job'}),notice=E('div'),links=E('div'),routeGrid=E('div');
     var githubText=E('p'),upgrade=call('upgrade',['digest']),installUpdate=E('button',{class:'btn cbi-button-action',click:function(){
         var g=latest.github||{};
         if(!installUpdate.disabled&&g.available&&window.confirm('Перед обновлением на роутере сохранится одна копия настроек с ключами и подпиской. Установить '+g.version+' из mynameisvyach/Xray-Smart? SHA-256 проверится автоматически. Служба перезапустится.')){
@@ -3690,9 +3699,9 @@ return view.extend({
             routeFooter.textContent=s.manualJSON?'PROXY использует первую непустую группу JSON или первый VLESS.':'При отказе всех узлов LAN переходит на прямой доступ, включая заблокированные адреса.';
             if(updateCounts&&routeHelp.mixed!==!!s.manualJSON){routeHelp.mixed=!!s.manualJSON;updateCounts();}
         }
-        if(tabs&&tabs[2]){
-            tabs[2].btn.hidden=!!s.subscription;
-            if(s.subscription&&!tabs[2].panel.hidden)activate(0);
+        if(tabs&&tabs[1]){
+            tabs[1].btn.hidden=!!s.subscription;
+            if(s.subscription&&!tabs[1].panel.hidden)activate(0);
         }
 
         var gh=s.github||{};
@@ -3704,16 +3713,8 @@ return view.extend({
         coreInstall.hidden=!s.core_offer;coreInstall.disabled=!!s.busy;
         datInstall.hidden=s.dat_check!=='available';datInstall.disabled=!!s.busy||!(s.nodes||[]).length;
         coreInfo.textContent=s.core_offer?'Есть обновление':s.core_checked?'Обновлений нет':'Проверка в 00:00';
-        datInfo.textContent=s.dat_phase || (s.dat_check==='available'?((s.nodes||[]).length?'Есть изменения':'Добавь ключ для установки'):s.dat_check==='current'?'Базы актуальны':'Автообновление в 00:00');
-        function tile(name,value,tone){
-            return E('div',{class:'xs-cell '+(tone||'')},[E('small',{},name),E('strong',{},document.createTextNode(String(value)))]);
-        }
-        var when=new Date(s.last_update),dt=isNaN(when.getTime())?'Нет данных':when.toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
-        var mode=!s.enabled?'Выключен':!s.running?'Остановлен':s.degraded?'Нет узлов':'Работает';
-        state.replaceChildren(tile('Служба',mode,!s.enabled?'':s.running&&!s.degraded?'ok':'warn'),
-          tile('Трафик LAN',s.lan==='held'?'Приостановлен':s.lan==='partial'?'Неполные правила':s.intercept?'Перехват':'Напрямую',s.intercept?'ok':s.enabled||s.lan==='held'||s.lan==='partial'?'warn':''),
-          s.subscription?tile('Источник','Подписка'):s.manualJSON?tile('Источник','Ручные ключи'):tile('Активный ключ',s.active_node?'№ '+s.active_node:'—'),tile('Обновление DAT',dt));
-
+        datInfo.textContent=s.dat_phase || (s.dat_check==='available'?((s.nodes||[]).length?'Есть изменения':'Добавь ключ для установки'):s.dat_check==='current'?'Базы актуальны':'Автообновление в 00:00')+(s.last_update?' · '+s.last_update:'');
+        overview(s);dnsLabel();
         Object.keys(selectButtons).forEach(function(k){
             var b=selectButtons[k],active=!s.subscription&&!s.manualJSON&&Number(k)===s.active_node&&s.running;
             b.disabled=!!s.busy||!s.enabled||!s.running||active;
@@ -3724,12 +3725,12 @@ return view.extend({
         switcher.title=switcher.disabled?'Нужны активный ключ, резервный ключ и свободная служба':'Проверить резерв и временно исключить текущий ключ';
         var names={'manager-check':'Проверка Xray Smart завершена','core-check':'Проверка ядра завершена','dat-check':'Проверка DAT завершена','reset-settings':'Настройки сброшены','delete-link':'Ключ удалён','add-link':'Ключ добавлен','set-link':'Ключ заменён','set-routes':'Маршруты сохранены','set-exclusions':'Исключения сохранены','set-health-settings':'Параметры проверок сохранены','update-geo':'Базы DAT обновлены','enable':'Служба включена','disable':'Служба выключена','restart':'Служба перезапущена','repair':'Диагностика завершена'};
         job.textContent=s.busy?((s.job||'').startsWith('Обновление ·')?s.job:'Выполняется операция…'):names[(s.job||'').replace(/^Готово: /,'')]||s.job||'';
-        notice.textContent=[s.nodes&&!s.nodes.length?'Добавь ключ или подписку в разделе «Подключения», затем включи службу и обнови DAT.':'',s.lan==='held'?'Правила LAN ещё активны, но работа службы не подтверждена. Связь может прерываться.':s.lan==='partial'?'Не хватает правил перехвата LAN. Если предупреждение не исчезнет, запусти диагностику.':s.enabled&&!s.intercept?'LAN работает напрямую. Правила Xray сейчас не действуют.':'',s.routes_pending?'Часть правил ожидает DAT. Обнови базы для применения всех категорий.':''].filter(Boolean).join(' ');
+        notice.textContent=[s.nodes&&!s.nodes.length?'Добавь ключ или подписку на главной, затем включи службу и обнови DAT.':'',s.lan==='held'?'Правила LAN ещё активны, но работа службы не подтверждена. Связь может прерываться.':s.lan==='partial'?'Не хватает правил перехвата LAN. Если предупреждение не исчезнет, запусти диагностику.':s.enabled&&!s.intercept?'LAN работает напрямую. Правила Xray сейчас не действуют.':'',s.routes_pending?'Часть правил ожидает DAT. Обнови базы для применения всех категорий.':''].filter(Boolean).join(' ');
         notice.className='xs-alert';
         if(!s.busy&&s.job==='Готово: manager-update')job.textContent='Обновление завершено';
         if(!s.busy&&(s.job||'')==='Готово: core-update')job.textContent=s.core_update_message||s.job;
         if(s.manager_version&&s.manager_version!==UI_VERSION)job.textContent+=' · Версия панели '+UI_VERSION+' отличается от менеджера '+s.manager_version+'. Обнови страницу без кэша.';
-        if(!s.subscription&&!s.manualJSON)(s.nodes||[]).forEach(function(n){if(metrics[n.index])metrics[n.index].textContent=(n.index===s.active_node?'Активен · ':'')+(n.pause?'Пауза ещё '+Math.ceil(n.pause/60)+' мин':'HTTPS · '+n.delay)+' · ↑ '+bytes(n.upload)+' · ↓ '+bytes(n.download);});
+        if(!s.subscription&&!s.manualJSON&&activeTab===0)(s.nodes||[]).forEach(function(n){if(metrics[n.index])metrics[n.index].textContent=(n.index===s.active_node?'Активен · ':'')+(n.pause?'Пауза ещё '+Math.ceil(n.pause/60)+' мин':'HTTPS · '+n.delay)+' · ↑ '+bytes(n.upload)+' · ↓ '+bytes(n.download);});
         if(wasBusy&&!s.busy){
             var done=afterAction;afterAction=null;
             if((done==='add-link'||done==='sub-json')&&(s.job||'').startsWith('Готово:'))clearNewKey();
@@ -3748,7 +3749,7 @@ return view.extend({
             if(reloadAfter){
                 var what=reloadAfter;reloadAfter=false;
                 if((s.job||'').indexOf('Ошибка:')!==0){
-                    if(what==='dns')net={servers:servers.value.split(/\r?\n/).map(function(x){return x.trim();}).filter(Boolean)};
+                    if(what==='dns'){net=pendingDNS;dnsLabel();}
                     if(what==='routes')routesCall().then(renderRoutes);
                     else if(what==='links')loadManualLinks().then(function(v){renderLinks(v.links||[]);setStatus(latest);});
                 }
@@ -3757,8 +3758,15 @@ return view.extend({
         }
         wasBusy=!!s.busy;
     }
-    function setCore(c){core.textContent=c.installed||data[0].core||'Версия неизвестна';if(c.repository)core.textContent+='\n'+c.repository;if(c.update_available)core.textContent+='\nДоступно обновление.';}
-    function refresh(){if(typeof document!='undefined'&&document.hidden&&!wasBusy)return Promise.resolve();return statusCall(activeTab===1&&!latest.subscription&&!latest.manualJSON?1:0).then(setStatus).catch(function(e){switcher.disabled=true;installUpdate.disabled=true;state.textContent='Не удалось прочитать состояние: '+e;});}
+    var statusRequest=0;
+    function refresh(){
+        if(document.hidden&&!wasBusy)return Promise.resolve();
+        var request=++statusRequest;
+        return statusCall(activeTab===0?1:0).then(function(s){
+            if(request!==statusRequest)return;
+            if(typeof s.running!=='boolean')throw Error('Нет данных LuCI');
+            setStatus(s);
+        }).catch(function(e){if(request!==statusRequest)return;switcher.disabled=true;installUpdate.disabled=true;power.disabled=true;hero.setAttribute('data-on','false');heading.textContent='Нет связи';clockStart=0;traffic({});job.textContent='Не удалось прочитать состояние: '+e;});}
     function connectionName(raw,fallback){
         var name=String(raw||'');
         if(/^base64:/i.test(name)){
@@ -3804,7 +3812,7 @@ return view.extend({
         return linksCall().then(function(v){hasManual=!!(v.links||[]).length;return v;});
     }
     function renderLinks(values){
-        keysLoaded=true;
+        if(!subActive&&!jsonActive&&sourceMode==='manual')nodeNames=values.map(function(v,i){return label(v)==='без примечания'?'Ключ № '+(i+1):label(v);});
         links.replaceChildren();metrics={};selectButtons={};
         if(!values.length&&!jsonKeys.length)links.appendChild(E('p',{},'Добавь первый ручной ключ.'));
         var parked=subActive||jsonActive;
@@ -3812,10 +3820,16 @@ return view.extend({
         if(!values.length&&jsonKeys.length&&subActive)manualSub.title='Включится первый сохранённый ключ.';
         else manualSub.title='';
         values.forEach(function(v,i){
-            var input=E('input',{type:'password',value:v,autocomplete:'off',spellcheck:false,style:'width:100%;margin:8px 0'});
+            var input=E('textarea',{rows:2,autocomplete:'off',spellcheck:'false',hidden:true,style:'width:100%;margin:8px 0'});
+            var reveal=E('button',{class:'btn',click:function(){
+                if(input.hidden){input.hidden=false;input.value=v;reveal.textContent='Скрыть и отменить правки';}
+                else{input.hidden=true;input.value='';reveal.textContent='Показать ключ';}
+                replace.hidden=input.hidden;
+            }},'Показать ключ');
+            var replace=E('button',{class:'btn cbi-button-action',hidden:true,click:function(){result(setLink(i+1,input.value),'links');}},'Заменить');
             selectButtons[i+1]=E('button',{class:'btn cbi-button-action',style:'margin:0 8px 6px 0',click:function(){
                 if(selectButtons[i+1].disabled)return;
-                if(input.value!==v){notify({ok:false,message:'Сначала сохрани изменение ключа.'});return;}
+                if(!input.hidden&&input.value!==v){notify({ok:false,message:'Сначала сохрани изменение ключа.'});return;}
                 if(parked){sendJSON({action:'sub-manual',target:i+1});return;}
                 var node=(latest.nodes||[]).find(function(n){return n.index===i+1;});
                 if(node&&node.pause&&!window.confirm('Проверить ключ №'+(i+1)+' и снять паузу после успешного переключения?'))return;
@@ -3826,10 +3840,10 @@ return view.extend({
             remove.disabled=!parked&&values.length<=1;
             remove.title=remove.disabled?'Нужен хотя бы один ключ':'';
             links.appendChild(E('div',{class:'xs-key'},[
-                E('strong',{},'Ключ '+(i+1)+' · VLESS'),E('span',{style:'margin-left:10px'},document.createTextNode(label(v))),
-                E('button',{class:'btn',click:function(){renameKey(i+1,v);}},'Переименовать'),metrics[i+1],input,selectButtons[i+1],
-                E('button',{class:'btn',click:function(e){input.type=input.type==='password'?'text':'password';e.currentTarget.textContent=input.type==='password'?'Показать':'Скрыть';}},'Показать'),                E('button',{class:'btn cbi-button-action',style:'margin-right:8px',click:function(){result(setLink(i+1,input.value),'links');}},'Заменить'),
-                remove
+                E('div',{class:'xs-line'},[E('strong',{},document.createTextNode(label(v)==='без примечания'?'Ключ № '+(i+1):label(v))),selectButtons[i+1]]),
+                metrics[i+1],E('details',{},[E('summary',{},'Изменить VLESS'),reveal,input,
+                E('button',{class:'btn',click:function(){renameKey(i+1,v);}},'Переименовать'),
+                replace,remove])
             ]));
         });
         jsonKeys.forEach(function(item,i){
@@ -3847,7 +3861,7 @@ return view.extend({
     var manualContainer=E('div',{},[links]);
     var subRead=call('subscription'),subSend=call('subscriptionAction',['data']);
     var subPane=E('section'),subURL=E('input',{type:'url',autocomplete:'off',autocapitalize:'off',autocorrect:'off','data-lpignore':'true','data-1p-ignore':'true','data-bwignore':'true',spellcheck:false,placeholder:'https://…',style:'flex:1 1 240px'}),
-        subSelect=E('select',{style:'width:100%'}),subMessage=E('p'),subTitle=E('strong'),subActions=E('div'),subChoice=E('div'),hasManual=false,subActive=false,linked=false,sourceURL='';
+        subSelect=E('select',{style:'width:100%'}),subMessage=E('p'),subActions=E('div'),subChoice=E('div'),hasManual=false,subActive=false,linked=false,sourceURL='';
     function subRun(action){
         if(latest.busy)return;
         var payload={action:action};
@@ -4019,7 +4033,7 @@ return view.extend({
             if(!deviceInputs[k].edited)deviceInputs[k].value=reuse?savedDevice[k]:'';
         });
     }
-    var healthBtn=E('button',{class:'btn',hidden:true,click:openHealthSettings},'Проверки узлов и пауза');
+    
     function showSource(mode,oneTime,keep){
         if(!keep){
             subURL.value='';sourceURL='';subChoice.hidden=true;
@@ -4034,26 +4048,30 @@ return view.extend({
         manualTab.setAttribute('aria-pressed',String(manual));
         subscriptionTab.setAttribute('aria-pressed',String(!manual));
         links.hidden=!manual||extracting;
-        jsonBox.hidden=!manual||extracting;
+        jsonBox.hidden=true;
         if(!manual&&!keep&&linked&&savedChoices.length)fillChoices(savedChoices,true);
+        addSource.textContent=extracting?'Отмена':'+ Добавить';
 
         extract.hidden=!manual||extracting;
         manualSub.hidden=!manual;
         manualSub.disabled=!subActive&&(!jsonActive||!hasManual);
         manualSub.textContent=subActive?'Включить ручной режим':jsonActive?'Включить список VLESS':'Ручной режим включён';
-        sourceForm.hidden=manual&&!extracting;
+        sourceForm.hidden=manual?!extracting:!!(linked&&savedChoices.length&&!keep);
+        if(!manual)addSource.textContent=sourceForm.hidden?'+ Добавить':'Скрыть форму';
         mountInputs();
         refreshSub.hidden=manual||!subActive||!linked;
         useSub.hidden=manual||subActive||!hasSaved;
         forgetSub.hidden=manual||(!subActive&&!hasSaved);
         deviceFields.hidden=extracting;
-        healthBtn.hidden=!manual;
+        more.hidden=!manual;switcher.hidden=!manual||!!latest.subscription||!!latest.manualJSON;
+        sourceHead.hidden=manual;manualSub.hidden=!manual||(!subActive&&!jsonActive);
+        profileList();
         subURL.placeholder=extracting||!linked?'https://…':'Оставь пустым для текущей подписки';
         applySub.hidden=extracting;
         importSub.hidden=!extracting;
     }
     sourceTabs.append(subscriptionTab,manualTab);
-    subActions.append(refreshSub,manualSub,useSub,forgetSub,extract);
+    subActions.append(manualSub,useSub,extract,switcher);
     subChoice.hidden=true;
     subURL.addEventListener('input',function(){
         invalidateChoice();
@@ -4085,7 +4103,54 @@ return view.extend({
     lanEntry.addEventListener('change',function(){applySub.disabled=!lanEntry.value;});
     subChoice.append(subSelect,entryRow,applySub,importSub,choiceNote);
     sourceForm.append(deviceFields,agentRow,E('div',{class:'xs-row'},[subURL,subBtn('Загрузить подключения','sub-list')]),subChoice);
-    subPane.append(subTitle,sourceTabs,subActions,sourceContainer,jsonBox,subMessage);
+    var profileRows=E('div',{class:'xs-profiles'}),profileHeader=E('strong'),sourceTools=E('div',{class:'xs-line'});
+    var addSource=E('button',{class:'xs-add',click:function(){
+        if(sourceMode==='manual'){
+            if(extracting){showSource('manual');return;}
+            jsonBox.hidden=!jsonBox.hidden;
+            if(!jsonBox.hidden)jsonText.focus();
+        }else{
+            sourceForm.hidden=!sourceForm.hidden;
+            addSource.textContent=sourceForm.hidden?'+ Добавить':'Скрыть форму';
+            mountInputs();
+            if(!sourceForm.hidden)subURL.focus();
+        }
+    }},'+ Добавить');
+    var more=E('button',{class:'xs-more',title:'Проверки и переключение узлов','aria-label':'Проверки и переключение узлов',click:openHealthSettings},'•••');
+    sourceTools.append(sourceTabs,addSource,more);
+    var sourceHead=E('div',{class:'xs-line xs-source-head'},[profileHeader,refreshSub]);
+    subPane.setAttribute('class','xs-source');
+    subPane.append(sourceTools,sourceHead,subActions,sourceContainer,jsonBox,profileRows,manualContainer,subMessage);
+    function profileList(){
+        profileRows.replaceChildren();
+        profileRows.hidden=sourceMode==='manual';
+        if(profileRows.hidden)return;
+        var choices=savedChoices.filter(function(x){return !x.group;});
+        profileHeader.textContent='Моя подписка'+(choices.length?'  ·  '+choices.length:'');
+        if(!choices.length&&subActive)profileRows.appendChild(E('strong',{},document.createTextNode(connectionName(savedName,'Сохранённый профиль'))));
+        choices.forEach(function(x){
+            var active=subActive&&savedName===x.name;
+            var text=connectionName(x.name,'Профиль'),match=text.match(/^[\u{1F1E6}-\u{1F1FF}]{2}/u);
+            var icon=match?match[0]:'✧';
+            if(match&&text.slice(icon.length).trim())text=text.slice(icon.length).trim();
+            var pick=E('button',{class:'xs-profile','aria-pressed':String(active),click:function(){
+                if(latest.busy)return;
+                if(!linked){notify({ok:false,message:'Для переключения добавь ссылку подписки.'});return;}
+                if(subURL.value.trim()||agentEdited||Object.keys(deviceInputs).some(function(k){return deviceInputs[k].edited;})){
+                    if(!window.confirm('Отменить правки и выбрать профиль сохранённой подписки?'))return;
+                }
+                showSource('subscription');
+                subSelect.value=x.name;describeChoice();
+                if(x.issue||x.complex||(x.entries||[]).length||x.skipped||!subSelect.value){
+                    sourceForm.hidden=false;addSource.textContent='Скрыть форму';mountInputs();subChoice.scrollIntoView({block:'nearest'});return;
+                }
+                if(!active)subRun('sub-apply');
+            }},[E('span',{class:'xs-symbol'},document.createTextNode(icon)),E('strong',{},document.createTextNode(text)),
+                E('small',{},x.issue||x.complex?'Подробнее':(x.count||0)+' VLESS'),E('span',{},active?'✓':'○')]);
+            profileRows.appendChild(pick);
+        });
+    }
+    sourceForm.appendChild(forgetSub);
     function fillChoices(choices,reuse){
         subSelect.replaceChildren(E('option',{value:''},'Выбери подключение'));
         choices.forEach(function(x,i){
@@ -4113,7 +4178,6 @@ return view.extend({
             subActive=!!v.active;linked=!!v.linked;hasManual=!!v.manual;
             subURL.placeholder=linked?'Оставь пустым для текущей подписки':'https://…';
             var currentName=connectionName(v.name,'Сохранённый профиль');
-            subTitle.textContent='Источник подключений · '+(subActive?'Подписка '+currentName:jsonActive?'Ручные ключи · '+v.jsonName:'Ручные ключи');
             subMessage.textContent=v.message||'';
             hasSaved=!!v.saved;
             savedAgent=v.userAgent||'';
@@ -4122,6 +4186,7 @@ return view.extend({
             var resetView=!sourceMode||(!showList&&(latest.job||'').startsWith('Готово:'));
             var keepManual=action==='sub-import'||(action&&action.indexOf('sub-json')===0);
             showSource(resetView?(subActive&&!keepManual?'subscription':'manual'):sourceMode,!resetView&&extracting,!resetView);
+            overview(latest);
             if(showList&&!(latest.job||'').startsWith('Ошибка:')){
                 fillChoices(v.options||[],!extracting&&!subURL.value.trim());
             }
@@ -4232,7 +4297,7 @@ return view.extend({
         result(f.arrayBuffer().then(importBackup),true);upload.value='';
     }});
     function showReport(){diagnosticReport().then(function(r){if(!r.ok){notify(r);return;}ui.showModal('Диагностика · отчёт для ИИ',[E('textarea',{readonly:true,rows:24,style:'width:100%;font-family:monospace'},r.report),E('button',{class:'btn',click:function(){download('xray-smart-diagnostic.log',r.report);}},'Скачать отчёт для ИИ'),E('button',{class:'btn',click:ui.hideModal},'Закрыть')]);}).catch(function(e){notify({ok:false,message:String(e)});});}
-    var deviceBox=E('div'),devicesContainer=E('div');
+    var deviceBox=E('div');
     function normalizeDevice(id){
         if(/^vless:\/\//i.test(id)){
             var url=new URL(id),kind=(url.searchParams.get('type')||'tcp').toLowerCase();
@@ -4249,7 +4314,8 @@ return view.extend({
     }
     var deviceDirty=false;function saveDevices(v){deviceDirty=true;return result(setExclusions(v));}
     function renderDevices(){devicesCall().then(function(v){
-        var exclusions=v.exclusions||[];deviceBox.replaceChildren();
+        clients=v.clients||[];clientCount.textContent=String(clients.length);
+        var exclusions=v.exclusions||[];excludedCount.textContent=String(exclusions.filter(function(x){return !x.until||x.until>(v.now||Date.now()/1000);}).length);deviceBox.replaceChildren();
         var table=E('table',{class:'table',style:'width:100%;border-collapse:collapse'},[E('tr',{},['Имя','Адрес','MAC / транспорт','Срок','Действия'].map(function(t){return E('th',{style:'text-align:left;padding:10px'},t);}))]);
         exclusions.forEach(function(row){
             var c=(v.clients||[]).find(function(x){return x.mac===row.id||x.ip===row.id;})||{};
@@ -4269,29 +4335,20 @@ return view.extend({
         deviceBox.appendChild(E('p',{},'Для другого сервера вставь VLESS. Браузер передаст только адрес, порт и транспорт. Обход действует для всех соединений с этой целью.'));
         deviceBox.appendChild(E('div',{style:'display:flex;flex-wrap:wrap;gap:8px;margin-top:14px'},[select,address,alias,term,duration,' минут ',E('button',{class:'btn',click:function(){var id=address.value.trim()||select.value;if(!id)return;try{id=normalizeDevice(id);}catch(e){notify({ok:false,message:'Проверь адрес или ссылку VLESS.'});return;}if(id.startsWith('vpn:')){address.value='';if(!alias.value.trim())alias.value='VLESS';}if(!alias.value.trim()){notify({ok:false,message:'Укажите название устройства или подсети'});return;}var n=term.value==='0'?0:Number(duration.value);if(!Number.isInteger(n)||(term.value!=='0'&&n<1)||n>525600)return;var rows=exclusions.filter(function(x){return x.id!==id;});rows.push({id:id,hostname:alias.value.trim(),label:alias.value.trim(),until:n?Math.floor(Date.now()/1000)+n*60:0});saveDevices(JSON.stringify(rows));}},'Исключить')]));
     }).catch(function(e){notify({ok:false,message:String(e)});});}
-    renderDevices();
 
 
     var backupDownload=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){if(!window.confirm('Бэкап содержит открытые Ручные ключи. Сохранить его на это устройство?'))return;exportBackup().catch(function(e){return {ok:false,message:String(e)};}).then(function(r){if(r.ok)download('xray-smart-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json',r.backup);else notify(r);});}},'Экспорт копии');
     var backupUpload=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){upload.click();}},'Импорт копии');
-    renderRoutes(data[1]);setCore(data[3]);setStatus(data[0]);poll.add(refresh,10);
+
     var css=E('style',{},`
     .xs{line-height:1.55;overflow-wrap:anywhere;min-width:0}
     .xs *{box-sizing:border-box;min-width:0}
     .xs .btn,.xs select,.xs input{max-width:100%}
     .xs .btn{white-space:normal;height:auto;margin:3px 4px 3px 0}
     .xs .btn:disabled{opacity:.48;cursor:not-allowed;filter:grayscale(.75)}
-    .xs .xs-head h2{flex-basis:145px!important;white-space:nowrap}
     .xs .xs-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 12px}
     .xs .xs-panel,.xs section{border:1px solid #8794a44d;border-radius:12px;padding:16px;margin:12px 0}
-    .xs .xs-head{background:linear-gradient(120deg,#0d948813,transparent);padding:clamp(12px,3vw,24px)}
-    .xs .xs-head h2{flex:1;margin:0;padding:0;border:0;font-size:23px;line-height:1.3}
     .xs small{display:block;opacity:.8;font-size:13px;margin:4px 0}
-    .xs .xs-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,152px),1fr));gap:10px}
-    .xs .xs-cell{background:#8392a014;border-radius:9px;padding:10px 12px}
-    .xs .xs-cell strong{display:block;font-size:15px;line-height:1.5}
-    .xs .ok strong:before,.xs .warn strong:before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:#12b886;margin-right:7px}
-    .xs .warn strong:before{background:#ed992a}
     .xs .xs-alert:not(:empty){border-left:3px solid #ed992a;background:#ed992a12;padding:9px 12px;margin-top:12px}
     .xs .xs-job:not(:empty){margin-top:12px;font-size:14px}
     .xs .xs-row .btn[aria-pressed=true]{background:#08796f;border-color:#08796f;color:white}
@@ -4301,7 +4358,6 @@ return view.extend({
     .xs .xs-board,.xs .xs-overview{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;align-items:start;margin:12px 0}
     .xs .xs-overview section{border:1px solid #8794a455;border-radius:12px;min-width:0;overflow-wrap:anywhere}
     .xs .xs-overview p{margin:0 0 8px;line-height:1.45}
-    .xs .xs-overview h4{border-top:1px solid #8794a433;padding-top:10px!important;margin-top:6px!important}
     .xs .xs-overview .btn{max-width:100%;white-space:normal;height:auto}
     .xs .xs-overview .xs-danger .btn{color:#e06b68;border-color:#cc595980}
     .xs .xs-overview section,.xs .xs-lane{margin:0;padding:14px}
@@ -4313,7 +4369,6 @@ return view.extend({
     .xs .xs-tag{display:inline-flex;align-items:center;gap:6px;text-align:left;overflow-wrap:anywhere;max-width:100%;white-space:normal;line-height:1.4;padding:5px 9px;border-radius:8px;border:1px solid #8794a455;background:#8294a314;color:inherit;cursor:pointer}
     .xs .xs-tag:hover,.xs .xs-tag:focus{border-color:var(--xs-accent)}
     .xs .xs-tag span{opacity:.7}.xs summary{cursor:pointer;padding:7px 0}
-    .xs .xs-core{max-height:155px;white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere}
     .xs .xs-overview section{background:linear-gradient(155deg,#8392a010,transparent);padding:16px;border-radius:14px}
     .xs .xs-overview h3{font-size:17px;padding-bottom:10px;border-bottom:1px solid #8794a435;margin-bottom:12px}
     .xs .xs-overview .btn{margin:0 5px 7px 0!important;padding:6px 10px;border-radius:7px}
@@ -4322,7 +4377,6 @@ return view.extend({
     .xs .xs-update p{font-size:12px;opacity:.8;margin:0 0 12px}
     .xs .xs-update>.btn{background:#08796f;color:white;border:0;width:100%}
     .xs .xs-danger{border-top:1px solid #8794a433;margin-top:8px;padding-top:6px}
-    .xs .xs-danger summary{color:#e0746d}
     .xs input,.xs select,.xs .btn{border-radius:7px}
     .xs .xs-key{padding:14px;margin:10px 0;border:1px solid #8794a455;border-radius:12px;background:#8392a008}
     .xs .xs-device{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr));gap:10px}
@@ -4333,56 +4387,235 @@ return view.extend({
     .xs table td{vertical-align:middle}
     .xs table .btn{margin:3px}
     @media(max-width:760px){.xs .xs-board,.xs .xs-overview{grid-template-columns:1fr}}
+    .xs-app,.xs-dialog{--line:#2b3441;--muted:#a3b2c5;--mint:#4ceac2;--panel:#151b23;background:#0e1219;color:#f1f5fa;padding:clamp(12px,2vw,26px);border-radius:16px;font:15px/1.5 system-ui,sans-serif;color-scheme:dark;container-type:inline-size}
+    .xs-app button,.xs-dialog button{cursor:pointer;color:inherit;font:inherit;border:0;background:transparent;box-shadow:none;text-shadow:none}
+    .xs button:focus-visible,.xs summary:focus-visible{outline:2px solid #60e7cf;outline-offset:2px}
+    .xs-app .btn,.xs-dialog .btn,.xs input,.xs textarea,.xs select{font:inherit;font-size:14px;color:#e4edf7;background:#202b36;border:1px solid #344454;box-shadow:none;text-shadow:none;padding:7px 11px;border-radius:9px;max-width:100%;height:auto}
+    .xs input:not([type=checkbox]),.xs textarea,.xs select{background:#101720}
+    .xs .btn:hover:not(:disabled),.xs button:hover:not(:disabled){color:var(--mint);border-color:#399887}
+    .xs .xs-row .btn[aria-pressed=true]{background:#2b3745;color:white;border:0}
+    .xs-app button:disabled{cursor:default}
+    .xs-app .xs-top,.xs-app .xs-nav,.xs-foot,.xs-main,.xs-bottom,.xs-app .xs-overview,.xs-setting,.xs-item,.xs-profile,.xs-rates{display:flex;align-items:center;gap:16px}
+    .xs-app .xs-top,.xs-setting,.xs-rates,.xs-foot{flex-wrap:wrap;justify-content:space-between}
+    .xs-top strong{font-size:clamp(22px,3vw,30px);letter-spacing:-.7px}
+    .xs-top strong:before{content:"✕";color:var(--mint);margin-right:12px}
+    .xs-app small,.xs-muted,.xs-foot a,.xs-foot button,.xs-route span,.xs-rates,.xs-item span:nth-child(2){color:var(--muted);opacity:1}
+    .xs-app .xs-nav{margin:12px 0 18px;gap:clamp(10px,4cqw,42px);border-bottom:1px solid var(--line);flex-wrap:wrap}
+    .xs-app .xs-nav button{padding:10px 0 12px;color:var(--muted);font-weight:600;border-bottom:3px solid transparent}
+    .xs-nav button[aria-pressed=true]{border-color:var(--mint);color:var(--mint)}
+    .xs-app .xs-main,.xs-app .xs-bottom,.xs-app .xs-overview{display:grid;grid-template-columns:36fr 62fr;align-items:stretch;margin:0 0 16px}
+    .xs-app .xs-bottom{grid-template-columns:62fr 38fr}
+    .xs-app .xs-overview{grid-template-columns:1fr 1fr}
+    .xs-app section,.xs-app .xs-overview section{background:var(--panel);border:1px solid var(--line);border-radius:18px;margin:0;padding:clamp(14px,2cqw,24px)}
+    .xs-app h3,.xs-app .xs-overview h3{margin:0;color:#f1f5fa;font-size:19px;border:0;padding:0 0 10px;background:transparent;line-height:1.4}
+    .xs-app .xs-hero{position:relative;display:flex;flex-direction:column;justify-content:space-between;align-items:center;text-align:center;overflow:hidden;background:radial-gradient(circle at 50% 39%,#174d44,transparent 58%),var(--panel);min-height:388px}
+    .xs-hero:before{content:"";position:absolute;inset:30% -18% 44%;transform:rotate(-8deg) skewY(4deg);opacity:.16;background:repeating-radial-gradient(ellipse at 60% 120%,transparent 0 9px,#49baaa 10px,transparent 11px);mask-image:linear-gradient(transparent,black,transparent);pointer-events:none}
+    .xs-hero .xs-line{width:100%;font-size:14px}
+    .xs-hero .xs-line:first-child span:first-child{color:#fac17a}
+    .xs-hero[data-on=true] .xs-line:first-child span:first-child,.xs-source .xs-add,.xs-rates span:first-child{color:var(--mint)}
+    .xs-hero .xs-line:first-child span:first-child:before{content:"●";font-size:10px;margin-right:8px}
+    .xs-hero .xs-line:first-child span+span{font-variant-numeric:tabular-nums;color:var(--muted)}
+    .xs-hero>.xs-route{margin-top:16px;padding-top:16px;border-top:1px solid var(--line)}
+    .xs-hero>strong{font-size:clamp(20px,2.4cqw,28px)}
+    .xs-hero .xs-muted{max-width:100%;overflow:auto;max-height:54px}
+    .xs-hero .xs-power{width:clamp(122px,14cqw,172px);aspect-ratio:1;border-radius:50%;background:#364654;box-shadow:0 0 0 12px #172831,0 0 0 13px #475866,0 0 0 26px #162429,0 0 0 27px #344652;margin:42px 0;position:relative;display:grid;place-items:center}
+    .xs-hero[data-on=true] .xs-power{background:linear-gradient(#55f7d0,#1bcca7);box-shadow:0 0 0 12px #194842,0 0 0 13px #288774,0 0 0 26px #173a38,0 0 0 27px #23534e,0 0 68px #32edc33b}
+    .xs-hero .xs-power:disabled{opacity:.63}
+    .xs-power span{width:42%;aspect-ratio:1;border:clamp(5px,.6cqw,8px) solid #d5e0e6;border-top-color:transparent;border-radius:50%;position:relative}
+    .xs-hero[data-on=true] .xs-power span{border-color:#103a35;border-top-color:transparent}
+    .xs-power span:after{content:"";position:absolute;top:-18%;height:62%;left:44%;width:12%;border-radius:8px;background:#d5e0e6}
+    .xs-hero[data-on=true] .xs-power span:after{background:#103a35}
+    .xs-source{max-height:480px;overflow:auto;scrollbar-width:thin}
+    .xs-source>.xs-line:first-child{margin-bottom:13px}
+    .xs-source .xs-line>.xs-row{margin:0 auto 0 0;background:#0e131a;border-radius:12px;padding:4px;gap:2px}
+    .xs-source .xs-line>.xs-row .btn{flex:auto;margin:0;background:transparent;border:0;color:var(--muted);font-weight:600;padding:8px 14px}
+    .xs-source .xs-line>.xs-row .btn[aria-pressed=true]{color:white;background:#2b3745}
+    .xs-source-head{margin:6px 0 10px}
+    .xs-source-head .btn,.xs-source .xs-add,.xs-source .xs-more{padding:6px;background:none;border:0}
+    .xs-source-head .btn,.xs-source .xs-more{color:var(--muted)}
+    .xs-source .xs-profile,.xs-net .xs-item{width:100%;text-align:left;padding:14px 10px;gap:12px;min-height:54px;border-bottom:1px solid var(--line);border-radius:0}
+    .xs-profile strong,.xs-item span:first-child{flex:1}
+    .xs-profile small{margin:0;white-space:nowrap}
+    .xs-symbol{font-size:23px;color:var(--mint);line-height:1.1}
+    .xs-profile span:last-child{font-size:21px;color:#718396}
+    .xs-source .xs-profile[aria-pressed=true]{background:#163630;border:1px solid #286453;color:var(--mint);border-radius:11px}
+    .xs-profile[aria-pressed=true] span:last-child{color:var(--mint)}
+    .xs-net .xs-item{padding:12px 0}.xs-net .xs-item:last-child,.xs-source .xs-profile:last-child:not([aria-pressed=true]){border:0}
+    .xs-rates{justify-content:flex-start;gap:22px;font-size:14px;margin:9px 0 14px;color:#89afff}
+    .xs-rates strong{color:white;display:inline-block;margin-left:6px}
+    .xs-bottom canvas{width:100%;height:85px;display:block}
+    .xs-foot{font-size:13px;margin-top:18px;gap:12px}.xs-foot a{margin-right:auto}.xs-foot .btn{background:transparent;padding:0;margin:0;border:0}
+    .xs-app .xs-setting,.xs-app .xs-update,.xs-client{border-top:1px solid var(--line);padding:14px 0}
+    .xs-setting>div{flex:1 1 165px}.xs-setting .btn{margin:0!important}
+    .xs-app .xs-danger .btn{background:#342126;color:#ff9997}
+    .xs-app .xs-update p{margin:0;color:var(--muted)}
+    .xs-app .xs-alert:not(:empty),.xs-app .xs-job:not(:empty){margin:0 0 12px}
+    .xs-app .xs-job,.xs-source p{font-size:13px;color:var(--muted)}
+    .xs-dialog{max-height:70vh;overflow:auto;margin-bottom:12px}
+    .xs-dialog table,.xs-dialog th,.xs-dialog td{background:transparent;color:inherit}
+    @container(max-width:750px){
+        .xs-app .xs-main,.xs-app .xs-bottom,.xs-app .xs-overview,.xs-app .xs-board{grid-template-columns:1fr}
+        .xs-app .xs-hero{min-height:300px}.xs-hero .xs-power{width:108px;margin:33px 0}
+        .xs-top small{font-size:12px}.xs-app .xs-top{gap:4px}.xs-app .xs-nav{font-size:clamp(11px,3.55cqw,15px);gap:3cqw}
+        .xs-source .xs-line>.xs-row .btn{padding:8px;font-size:13px}.xs-source .xs-line>.xs-row{width:100%}
+        .xs-source .xs-profile{gap:7px;font-size:14px;padding:10px 5px}
+        .xs-source .xs-profile small{font-size:11px}.xs-rates{gap:7px}.xs-foot a{width:100%}
+    }
+
+    @media(max-width:760px){.xs-app .xs-main,.xs-app .xs-bottom,.xs-app .xs-overview{grid-template-columns:1fr}}
+    .xs-app .xs-source>.xs-line:first-child{position:sticky;top:0;background:var(--panel);z-index:1}
+    .xs-app .xs-source .xs-profile strong{white-space:normal;text-align:left}
+    .xs-app .xs-source .xs-key{padding:10px 12px}
+    .xs-app .xs-lane{border-top:3px solid var(--xs-accent)}
+    .xs-app .xs-hero .xs-power{padding:0;min-height:0;height:auto}
+    .xs-app .xs-top strong{color:#f1f5fa}
+    .xs-app .xs-source .xs-profile,.xs-app .xs-item{white-space:normal;height:auto}
+    .xs-app button,.xs-app select,.xs-dialog select{max-width:100%}
     .xs [hidden]{display:none!important}
     `);
-    var nav=E('div',{class:'xs-row'}),body=E('div'),tabs=[];
-    var keysLoaded=false,activeTab=0;
+    // The router supplies counters, not rates. Keep at most one minute in this view.
+    var nav=E('div',{class:'xs-nav'}),body=E('div'),tabs=[],activeTab=0;
+    var heading=E('strong'),sourceName=E('div',{class:'xs-muted'}),lanState=E('span'),clock=E('span'),routeName=E('strong');
+    var nodeNames=[],sample=null,history=[],lastReading=0,clockStart=0,clockBase=0;
+    var graph=E('canvas',{height:85,'aria-label':'Скорость прокси за последнюю минуту'}),rx=E('strong'),tx=E('strong');
+    var power=E('button',{class:'xs-power',type:'button',click:function(){
+        if(latest.busy||power.disabled)return;
+        var action=latest.enabled?'disable':'enable';
+        if(action==='disable'&&!window.confirm('Отключить Xray Smart? Трафик LAN пойдёт напрямую.'))return;
+        power.disabled=true;afterAction=action;result(controlCall(action));
+    }},[E('span')]);
+    var hero=E('section',{class:'xs-hero'},[
+        E('div',{class:'xs-line'},[lanState,clock]),power,heading,sourceName,
+        E('div',{class:'xs-line xs-route'},[E('span',{},'Маршрутизация'),routeName])
+    ]);
+    function tickClock(){
+        var n=Math.floor(clockBase+(Date.now()-clockStart)/1000);
+        clock.textContent=clockStart?[Math.floor(n/3600),Math.floor(n/60)%60,n%60].map(function(a){return String(a).padStart(2,'0');}).join(':'):'';
+    }
+    function drawTraffic(){
+        var width=graph.clientWidth;
+        if(!width||!graph.getContext)return;
+        var ratio=Math.min(window.devicePixelRatio||1,2),ctx=graph.getContext('2d');
+        if(!ctx)return;
+        graph.width=width*ratio;graph.height=85*ratio;ctx.scale(ratio,ratio);
+        ctx.strokeStyle='#2d3946';
+        [8,42,76].forEach(function(y){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(width,y);ctx.stroke();});
+        if(!history.length){
+            ctx.fillStyle='#a3b2c5';ctx.font='13px system-ui';
+            ctx.fillText(!latest.running?'Служба остановлена':sample?'Собираю статистику…':'Нет данных Xray',0,29);return;
+        }
+        var max=Math.max(0.01,...history.map(function(h){return Math.max(h.up,h.down);}));
+        ['down','up'].forEach(function(k,i){
+            var color=i?'#89afff':'#4ceac2';
+            ctx.beginPath();ctx.lineWidth=2;ctx.strokeStyle=color;
+            history.forEach(function(h,j){
+                var x=width*(1-(lastReading-h.time)/60000),y=76-h[k]*67/max;
+                if(!j)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+            });
+            ctx.stroke();
+            var end=history[history.length-1];
+            ctx.beginPath();ctx.fillStyle=color;ctx.arc(width-3,76-end[k]*67/max,3,0,Math.PI*2);ctx.fill();
+        });
+    }
+    function traffic(s){
+        if(!s.stats_ok||!s.running){
+            sample=null;history=[];rx.textContent=tx.textContent='—';drawTraffic();return;
+        }
+        var now=Date.now(),a={time:now,pid:s.pid,down:0,up:0};
+        (s.nodes||[]).forEach(function(n){a.down+=Number(n.download)||0;a.up+=Number(n.upload)||0;});
+        var ms=sample?now-sample.time:0;
+        if(!sample||sample.pid!==a.pid||ms>25000||sample.up>a.up||sample.down>a.down){
+            sample=a;history=[];rx.textContent=tx.textContent='—';drawTraffic();return;
+        }
+        if(ms<2000)return;
+        var point={time:now};
+        ['down','up'].forEach(function(k,i){
+            var rate=point[k]=(a[k]-sample[k])*0.008/ms;
+            (i?tx:rx).textContent=rate.toLocaleString('ru-RU',{maximumFractionDigits:2})+' Мбит/с';
+        });
+        if(!history.length)history.push({time:sample.time,up:point.up,down:point.down});
+        lastReading=now;history.push(point);history=history.filter(function(h){return now-h.time<=60000;});
+        sample=a;drawTraffic();
+    }
+    function overview(s){
+        var on=!!(s.running&&s.enabled&&s.intercept&&!s.degraded);
+        hero.setAttribute('data-on',String(on));
+        lanState.textContent=s.lan==='held'?'Перехват приостановлен':s.lan==='partial'?'Неполные правила':s.intercept?'Перехват LAN':'LAN напрямую';
+        heading.textContent=on?'Подключено':!s.enabled?'Выключено':!s.running?'Служба остановлена':s.degraded?'Нет доступных узлов':'Нет перехвата';
+        power.disabled=!!s.busy||(!s.enabled&&!(s.nodes||[]).length);
+        power.title=s.enabled?'Выключить Xray Smart':'Включить Xray Smart';
+        power.setAttribute('aria-label',power.title);power.setAttribute('aria-pressed',String(!!s.enabled));
+        sourceName.textContent=s.subscription?connectionName(savedName,'Подписка'):s.manualJSON?activeJSONName||'Ручной JSON':s.active_node?nodeNames[s.active_node-1]||'Ключ № '+s.active_node:'Ручные ключи';
+        routeName.textContent=s.subscription?'По подписке':s.manualJSON?'Свои правила и JSON':'Свои правила';
+        if(s!==lastStatus){
+            clockBase=Number(s.uptime);clockStart=s.running&&s.uptime!=null&&clockBase>=0?Date.now():0;
+            tickClock();if(activeTab===0)traffic(s);lastStatus=s;
+        }
+
+        if(more)more.hidden=sourceMode!=='manual';
+        if(sourceMode!=='manual')switcher.hidden=true;
+        if(sourceMode==='manual'&&extracting)switcher.hidden=true;
+    }
+    var lastStatus=null,clientCount=E('span'),excludedCount=E('span'),dnsValue=E('span'),clients=[];
+    function dismiss(){ui.hideModal();}
+    function dialog(name,contents){
+        ui.showModal(name,[E('div',{class:'xs xs-dialog'},contents),E('button',{class:'btn',click:dismiss},'Закрыть')]);
+    }
+    function networkItem(title,value,click){
+        return E('button',{class:'xs-item',click:click},[E('span',{},title),value,E('span',{},'›')]);
+    }
+    function showClients(){
+        devicesCall().then(function(v){clients=v.clients||[];clientCount.textContent=String(clients.length);clientList();})
+            .catch(function(){notify({ok:false,message:'Не удалось получить список DHCP.'});});
+    }
+    function clientList(){
+        dialog('Устройства DHCP',clients.length?clients.map(function(c){
+            return E('div',{class:'xs-line xs-client'},[E('strong',{},document.createTextNode(c.hostname||'Без имени')),E('span',{},document.createTextNode([c.ip,c.mac].join(' · ')))]);
+        }):[E('p',{},'Нет записей DHCP.')]);
+    }
+    function showDevices(){
+        dialog('Исключения',[E('p',{},'MAC действует для IPv4 и IPv6. Адрес или подсеть IPv4 — только для IPv4.'),deviceBox]);
+        renderDevices();
+    }
     function mountInputs(){
-        devicesContainer.replaceChildren();
-        sourceContainer.replaceChildren();
-        manualContainer.replaceChildren();
-        if(activeTab===3)devicesContainer.appendChild(deviceBox);
-        if(activeTab!==1||!sourceMode)return;
+        sourceContainer.replaceChildren();manualContainer.replaceChildren();
+        if(activeTab!==0||!sourceMode)return;
         if(!sourceForm.hidden)sourceContainer.appendChild(sourceForm);
         if(!links.hidden)manualContainer.appendChild(links);
     }
     function activate(n){
-        if(n===2&&latest.subscription)return;
+        if(n===1&&latest.subscription)return;
         activeTab=n;mountInputs();
-        if(n===1&&!latest.subscription&&!latest.manualJSON)refresh();
-        if(n===1&&!keysLoaded){
-            keysLoaded=true;links.textContent='Загружаю ключи…';
-            subLoad(false).then(loadManualLinks).then(function(v){
-                if(!Array.isArray(v.links))throw Error('Для просмотра ключей нужен доступ на запись.');
-                renderLinks(v.links);setStatus(latest);
-            }).catch(function(e){keysLoaded=false;links.textContent=String(e);});
-        }
-        tabs.forEach(function(t,i){t.panel.hidden=i!==n;t.btn.setAttribute('aria-pressed',String(n===i));});}
+        tabs.forEach(function(t,i){t.panel.hidden=i!==n;t.btn.setAttribute('aria-pressed',String(n===i));});
+        if(!n)drawTraffic();
+    }
     function tab(title,items){
-        var i=tabs.length,panel=E('div',{},items),btn=E('button',{class:'btn',click:function(){activate(i);}},title);
+        var i=tabs.length,panel=E('div',{},items),btn=E('button',{type:'button',click:function(){activate(i);}},title);
         tabs.push({panel:panel,btn:btn});nav.appendChild(btn);body.appendChild(panel);
     }
-    tab('Обзор',[
-        E('div',{class:'xs-overview'},[
-            E('section',{},[E('h3',{},'Служба'),button('Включить','enable'),button('Выключить','disable'),button('Перезапустить','restart'),
-                button('Диагностика','diagnose'),
-                E('h4',{},'Журналы'),logButton('access','Подключения'),logButton('errors','Ошибки ядра'),logButton('manager','Управление')]),
-            E('section',{},[E('h3',{},'Настройки'),configButton,button('Сбросить все настройки','reset-settings','Выключить службу, удалить ключи и подписку, сбросить маршруты, исключения и проверки? Сначала сделай экспорт копии. LAN пойдёт напрямую.'),
-                E('h4',{},'Резервные копии'),backupDownload,backupUpload,upload,
-                E('details',{class:'xs-danger'},[E('summary',{},'Удаление Xray Smart'),button('Удалить Xray Smart','uninstall','Удалить Xray Smart, настройки и локальный автобэкап? Сначала скачай бэкап на ПК.')])]),
-            E('section',{},[E('h3',{},'Обновления'),updateRow('Xray Smart',0,githubText,installUpdate),updateRow('Ядро Xray',1,coreInfo,coreInstall),updateRow('Базы DAT',2,datInfo,datInstall)])
-
-
-        ])
-    ]);
-    tab('Подключения',[subPane,healthBtn,manualContainer]);
-    tab('Маршрутизация',[
-        E('div',{class:'xs-line'},[E('h3',{},'Маршрутизация'),E('label',{},['Если нет совпадений ',fallbackSelect])]),
-        routeHelp,routeGrid,save,button('Обновить DAT','update-geo'),routeFooter
-    ]);
-    tab('Исключения',[
-        E('h3',{},'Исключённые устройства и подсети'),E('p',{},'Можно указать MAC, IPv4 или подсеть IPv4/CIDR. Исключение по MAC действует и для IPv6; по IPv4/CIDR — только для IPv4. Срок сохраняется после перезагрузки.'),devicesContainer,
-    ]);
+    function openLogs(){
+        dialog('Журналы',[logButton('access','Подключения'),logButton('errors','Ошибки ядра'),logButton('manager','Управление')]);
+    }
+    var logs=E('button',{class:'btn',click:openLogs},'Журналы');
+    function row(name,desc,btn){
+        return E('div',{class:'xs-setting'},[E('div',{},[E('strong',{},name),E('small',{},desc)]),btn]);
+    }
+    var service=E('section',{},[E('h3',{},'Служба и диагностика'),
+        row('Перезапуск службы','Связь может ненадолго прерваться',button('Перезапустить','restart')),
+        row('Конфигурация Xray','Данные доступа скрыты',configButton),
+        row('Проверка службы','Получить отчёт для анализа',button('Диагностика','diagnose')),
+        row('Журналы','Подключения, ошибки ядра и управление',logs)]);
+    var updates=E('section',{},[E('h3',{},'Обновления'),updateRow('Xray Smart',0,githubText,installUpdate),
+        updateRow('Ядро Xray',1,coreInfo,coreInstall),updateRow('Базы DAT',2,datInfo,datInstall),
+        E('small',{},'Проверка в 00:00. Автоматически обновляются только базы DAT.')]);
+    var backups=E('section',{},[E('h3',{},'Резервные копии'),
+        row('Экспорт копии','Сохранить настройки и ключи на ПК',backupDownload),
+        row('Импорт копии','Восстановить настройки из файла на ПК',backupUpload),upload]);
+    var danger=E('section',{class:'xs-danger'},[E('h3',{},'Сброс и удаление'),
+        row('Сброс настроек','Удалить ключи, маршруты и исключения',button('Сбросить все настройки','reset-settings','Выключить службу, удалить ключи и подписку, сбросить маршруты, исключения и проверки? Сначала сделай экспорт копии. LAN пойдёт напрямую.')),
+        row('Удаление панели','Удалить Xray Smart и его настройки',button('Удалить Xray Smart','uninstall','Удалить Xray Smart, настройки и локальный автобэкап? Сначала скачай бэкап на ПК.'))]);
+    renderDevices();
+    var pendingDNS;
     var net=data[2]||{},mode=E('select',{class:'cbi-input-select'},[
         E('option',{value:'default'},'Стандартные DNS Xray Smart'),
         E('option',{value:'profile'},'Из подписки или ручного JSON'),
@@ -4396,20 +4629,42 @@ return view.extend({
             mode.value==='custom'?'До 8 серверов по одному в строке. IPv4, TCP или HTTPS. Запросы отправляются напрямую.':'1.1.1.1, 8.8.8.8 и 77.88.8.8 напрямую.';
     }
     mode.onchange=dnsView;dnsView();
-    tab('DNS',[E('section',{class:'xs-panel'},[E('h3',{},'DNS для Xray'),mode,info,servers,
+    var dnsPanel=E('section',{class:'xs-panel'},[E('h3',{},'DNS для Xray'),mode,info,servers,
         E('label',{},[capture,' Перехватывать DNS устройств LAN (IPv4, TCP и UDP, порт 53)']),
         E('p',{},'Исключения сохраняются. Запросы к роутеру тоже попадут в Xray. Локальные имена могут перестать работать. DoH и DoT устройств не перехватываются.'),
         E('button',{class:'btn cbi-button-action',click:function(){
             var list=servers.value.split(/\r?\n/).map(function(x){return x.trim();}).filter(Boolean);
             if(mode.value==='custom'&&(!list.length||list.length>8)){notify({ok:false,message:'Укажи от 1 до 8 DNS-серверов.'});return;}
-            result(setDNS(JSON.stringify({mode:mode.value,servers:mode.value==='custom'?list:(net.servers||[]),capture:!!capture.checked})),'dns');
-        }},'Сохранить DNS')])]);
-    tabs[2].btn.hidden=!!latest.subscription;
-    activate(0);
-    return E('div',{class:'xs'},[css,E('section',{class:'xs-panel xs-head'},[
-        E('div',{class:'xs-row'},[E('h2',{},'Xray Smart'),versions,switcher]),state,notice,job
-    ]),nav,body,E('small',{},['Xray Smart by ',E('a',{href:'https://github.com/mynameisvyach/Xray-Smart',rel:'noreferrer noopener',target:'_blank'},'@mynameisvyach')])]);
-
+            pendingDNS={mode:mode.value,servers:mode.value==='custom'?list:(net.servers||[]),capture:!!capture.checked};
+            dismiss();result(setDNS(JSON.stringify(pendingDNS)),'dns');
+        }},'Сохранить DNS')]);
+    function dnsLabel(){
+        dnsValue.textContent=net.mode==='custom'?'Свои серверы':net.mode==='profile'?(latest.subscription?'Из подписки':'Из профиля'):'Стандартные';
+    }
+    function showDNS(){
+        mode.value=net.mode||'default';servers.value=(net.servers||[]).join('\n');capture.checked=!!net.capture;dnsView();
+        dialog('DNS',[dnsPanel]);
+    }
+    var trafficBox=E('section',{},[E('div',{class:'xs-line'},[E('h3',{},'Трафик прокси'),E('small',{},'Последняя минута')]),
+        E('div',{class:'xs-rates'},[E('span',{},['↓ Загрузка  ',rx]),E('span',{},['↑ Отдача  ',tx])]),graph]);
+    var network=E('section',{class:'xs-net'},[E('h3',{},'Домашняя сеть'),
+        networkItem('Устройства DHCP',clientCount,showClients),networkItem('Исключения',excludedCount,showDevices),networkItem('DNS',dnsValue,showDNS)]);
+    tab('Главное',[E('div',{class:'xs-main'},[hero,subPane]),E('div',{class:'xs-bottom'},[trafficBox,network])]);
+    tab('Маршрутизация',[E('section',{},[
+        E('div',{class:'xs-line'},[E('h3',{},'Маршрутизация'),E('label',{},['Если нет совпадений ',fallbackSelect])]),
+        routeHelp,routeGrid,save,button('Обновить DAT','update-geo'),routeFooter])]);
+    tab('Настройки',[E('div',{class:'xs-overview'},[service,updates,backups,danger])]);
+    renderRoutes(data[1]);setStatus(data[0]);dnsLabel();activate(0);
+    if(typeof requestAnimationFrame==='function')requestAnimationFrame(drawTraffic);
+    poll.add(refresh,10);
+    poll.add(function(){if(!document.hidden&&activeTab===0)tickClock();return Promise.resolve();},1);
+    subLoad(false).then(loadManualLinks).then(function(v){
+        renderLinks(v.links||[]);setStatus(latest);
+    }).catch(function(){subMessage.textContent='Нет доступа к подключениям. Проверь права LuCI и обнови страницу.';});
+    return E('div',{class:'xs xs-app'},[css,E('div',{class:'xs-top'},[E('strong',{},'Xray Smart'),versions]),
+        nav,notice,job,body,E('div',{class:'xs-foot'},[
+        E('a',{href:'https://github.com/mynameisvyach/Xray-Smart',rel:'noreferrer noopener',target:'_blank'},'Xray Smart  ·  @mynameisvyach'),
+        E('button',{click:openLogs},'Журналы'),button('Диагностика','diagnose'),E('button',{click:function(){activate(2);updates.scrollIntoView({block:'nearest'});}},'Обновления')])]);
  },handleSaveApply:null,handleSave:null,handleReset:null
 });
 XRAY_LUCI
@@ -4430,8 +4685,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
-    printf '%s\n' '20261223-v59' > "$ROOT/version"
-    echo 2026122359 > "$ROOT/release-sequence"
+    printf '%s\n' '20261223-v60' > "$ROOT/version"
+    echo 2026122360 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
