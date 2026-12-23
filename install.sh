@@ -357,8 +357,7 @@ node_json() {
        --arg uuid "$uuid" --arg flow "$flow" --arg sni "$sni" \
        --arg pbk "$pbk" --arg fp "$fp" --arg sid "$sid" '
       {tag:("proxy-ru" + (("0"+$index)[-2:])),protocol:"vless",
-       settings:{vnext:[{address:$host,port:($port|tonumber),
-                          users:[{id:$uuid,encryption:"none",flow:$flow}]}]},
+       settings:{address:$host,port:($port|tonumber),id:$uuid,encryption:"none",flow:$flow},
        streamSettings:({network:$net,security:$security,sockopt:{mark:2,domainStrategy:"ForceIPv4"}} +
           (if $net=="grpc" then {grpcSettings:{serviceName:$path,authority:$authority,multiMode:($mode=="multi")}}
            elif $net=="ws" then {wsSettings:{path:$path,host:$authority}}
@@ -437,8 +436,12 @@ render() (
     trap 'rm -rf "$stage"' EXIT
     trap 'exit 1' HUP INT TERM
     CANDIDATE=$stage/next.json
-    candidate "$1" "$selected_file" "$ROOT/geo/" "$CANDIDATE" "$fallback" &&
-        XRAY_LOCATION_ASSET="$ROOT/geo" /usr/bin/xray run -test -c "$CANDIDATE" || fail 'Новый конфиг не прошёл проверку; прежний сохранён.'
+    candidate "$1" "$selected_file" "$ROOT/geo/" "$CANDIDATE" "$fallback" || fail 'Сборка конфигурации не удалась.'
+    XRAY_LOCATION_ASSET="$ROOT/geo" /usr/bin/xray run -test -c "$CANDIDATE" || {
+        rc=$?
+        echo "XRAY_TEST_RC=$rc" >&2
+        fail 'Новый конфиг не прошёл проверку; прежний сохранён.'
+    }
     [ ! -f "$CONF" ] || cp -p "$CONF" "$stage/current.json"
     mv "$CANDIDATE" "$CONF"
     if [ -f "$stage/current.json" ] && smart_running; then
@@ -1013,14 +1016,17 @@ else
   (if $modern then $input[0] else {defaultSlot:1,strategy:"AsIs"} end) as $meta |
   (if $modern then $input[1:] else $input end) as $rules |
   ($meta.groups // []) as $groups |
-  if ($groups|type)!="array" or (safeChain($groups)|not) or
+  if ($rules|length)>512 then error("XS_RULE_LIMIT")
+  elif ($groups|type)!="array" or (safeChain($groups)|not) then error("XS_GROUPS")
+  elif any($rules[];fields($groups|length)|not) then
+    error("XS_RULE_"+(first(range(0;($rules|length)) as $i | select($rules[$i]|fields($groups|length)|not) | ($i+1)|tostring)))
+  elif
      (($groups|length)>0 and all($groups[];(.members|length)==0)) or
      any($groups[];(.kind!="random" and .kind!="roundRobin" and .kind!="leastPing" and .kind!="leastLoad") or
        (.settings!=null and (.kind!="leastLoad" or (.settings|validLoad|not))) or
        (.next!=null and .fallback!=null) or
        (.fallback!=null and (.fallback|type!="number" or .!=floor or .< -1 or .>$count)) or
        ((.members|length)==0 and (.kind!="leastLoad" or .fallback!=0)) or (.members|type!="array" or length>$count or any(.[];type!="number" or .!=floor or .<1 or .>$count))) or
-     ($rules|length)>512 or (all($rules[]; fields($groups|length))|not) or
      any($rules[];.slot < -1 and ($groups[-2-.slot].members|length)==0) or
      ($meta.defaultSlot|type!="number" or .!=floor or .< -1 or .>$count) or
      (["AsIs","IPIfNonMatch","IPOnDemand"]|index($meta.strategy))==null then error("profile")
@@ -1385,7 +1391,7 @@ def rule:
  settings:(.strategy|obj|.settings|schema(["expected","maxRTT","tolerance","baselines","costs"])),
  emptyFallback:(.fallbackTag==""),fallback:(.fallbackTag|id),members:[$outs[]|.tag|strings|. as $tag|select(any(($g.selector|list[]|strings);. as $prefix|$tag|startswith($prefix)))|id]}],
  rules:[$rules|to_entries[]|rule]}};
-{format:"xray-smart-subscription-v1",version:"20261223-v50",
+{format:"xray-smart-subscription-v1",version:"20261223-v51",
  profiles:[map(select(.group!=true))|to_entries[]|.key as $idx|.value|report+{index:($idx+1)}]}
 XRAY_INSPECT
     cat > "$SYSTEM/subscription.sh" <<'XRAY_SUB'
@@ -1421,10 +1427,12 @@ finish(){
     trap - EXIT HUP INT TERM
     set +e
     if [ "$changing" = yes ];then
+        restart_old=yes
+        if cmp -s "$work/old/config.json" "$ROOT/config.json" && smart_running; then restart_old=no; fi
         for f in $source_files;do
             if [ -f "$work/old/$f" ];then cp -p "$work/old/$f" "$ROOT/$f";else rm -f "$ROOT/$f";fi
         done
-        if [ -f "$ROOT/enabled" ];then /etc/init.d/xray-smart restart >/dev/null 2>&1;fi
+        if [ -f "$ROOT/enabled" ] && [ "$restart_old" = yes ];then /etc/init.d/xray-smart restart >/dev/null 2>&1;fi
     fi
     release_health
     rm -rf "$work"
@@ -1456,9 +1464,31 @@ begin_change(){
 has_profile(){
     [ -f "$meta" ] || { [ -s "$ROOT/profile.json" ] && jq -e 'length>0' "$ROOT/profile.json" >/dev/null; }
 }
+# Never expose raw core or jq messages: these can include credentials.
+source_problem(){
+    rule=$(sed -n 's/^jq:.*: XS_RULE_\([0-9]\{1,3\}\)$/\1/p' "$work/check" | head -n1)
+    rc=$(sed -n 's/^XRAY_TEST_RC=\([0-9]\{1,3\}\)$/\1/p' "$work/check" | head -n1)
+    if [ -n "$rule" ]; then why="недопустимые условия правила №$rule после обработки"
+    elif grep -q 'XS_RULE_LIMIT' "$work/check"; then why='больше 512 правил'
+    elif grep -q 'XS_GROUPS' "$work/check"; then why='ошибка цепочки балансировщиков'
+    elif grep -q 'Xray не запустился' "$work/check"; then why='служба не запустилась после проверки'
+    elif grep -qi 'no space left' "$work/check"; then why='закончилось место'
+    elif [ "$rc" = 137 ] || grep -Eqi 'out of memory|cannot allocate memory|Killed' "$work/check"; then why='проверка прервана, проверь свободную память'
+    elif [ -n "$rc" ]; then
+        why="ядро отклонило конфигурацию (код $rc)"
+        for field in vnext shortId publicKey fingerprint serverName UUID realitySettings flow leastLoad maxRTT baselines balancer observatory geoip geosite regexp domain port routing outbound inbound; do
+            if grep -iFq "$field" "$work/check"; then why="$why · $field"; break; fi
+        done
+        node=$(sed -n 's/.*with tag proxy-ru\([0-9][0-9]\).*/\1/p' "$work/check" | head -n1)
+        if [ -n "$node" ]; then why="$why · узел №$node"; fi
+    elif grep -q 'profile.jq\|: profile$' "$work/check"; then why='ошибка сборки маршрутов профиля'
+    elif grep -q 'jq:' "$work/check"; then why='ошибка сборки JSON'
+    else why='не удалось собрать или записать конфигурацию'; fi
+    version=$(/usr/bin/xray version 2>/dev/null | sed -n '1s/^Xray \([0-9.]*\) .*/\1/p' | cut -c1-24)
+    stop "Xray ${version:-—} · $why. Прежний источник сохранён."
+}
 prepare_source(){
-    XRAY_PROFILE_FILE=$work/rules sh "$SYSTEM/installer.sh" render "$work/links" > "$work/check" 2>&1 ||
-        stop 'Конфигурация источника отклонена. Прежний источник сохранён.'
+    XRAY_PROFILE_FILE=$work/rules sh "$SYSTEM/installer.sh" render "$work/links" > "$work/check" 2>&1 || source_problem
     mv "$work/links" "$ROOT/links.txt"
 }
 prepare_profile_data(){
@@ -2677,7 +2707,7 @@ CACHE=/tmp/xray-smart-endpoints
 [ ! -L "$CACHE" ] || exit 1
 mkdir -p "$CACHE";chmod 700 "$CACHE"
 now=$(date +%s)
-key=$(jq -c --argjson now "$now" --slurpfile bypass "$ROOT/exclusions.json" '[.outbounds[]?|select(.protocol=="vless")|(.streamSettings.network // "tcp") as $net|.settings.vnext[]?|{host:.address,port:.port,proto:(if ($net=="quic" or $net=="kcp" or $net=="mkcp" or $net=="hysteria") then "udp" else "tcp" end)}] + [$bypass[0][]?|select((.until==0 or .until>$now) and (.id|startswith("vpn:")))|.id|split(":")|{proto:.[1],host:.[2],port:(.[3]|tonumber)}]|unique' /etc/xray-smart/config.json)
+key=$(jq -c --argjson now "$now" --slurpfile bypass "$ROOT/exclusions.json" '[.outbounds[]?|select(.protocol=="vless")|(.streamSettings.network // "tcp") as $net|(.settings.vnext // [.settings])[]|{host:.address,port:.port,proto:(if ($net=="quic" or $net=="kcp" or $net=="mkcp" or $net=="hysteria") then "udp" else "tcp" end)}] + [$bypass[0][]?|select((.until==0 or .until>$now) and (.id|startswith("vpn:")))|.id|split(":")|{proto:.[1],host:.[2],port:(.[3]|tonumber)}]|unique' /etc/xray-smart/config.json)
 printf '%s' "$key" | jq -e 'length>0 and length<=72 and all(.[];
  (.proto=="tcp" or .proto=="udp") and (.host|type=="string" and length>0 and length<=253 and (explode|all(.[]; (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122) or .==45 or .==46 or .==58))) and
  (.port|type=="number" and .==floor and .>=1 and .<=65535))' >/dev/null
@@ -3033,7 +3063,7 @@ return {
         geosite:parse(readfile(root+'geosite-catalog.json')||'[]',[]),geoip:parse(readfile(root+'geoip-catalog.json')||'[]',[])}; }},
     core:{call:function() { return parse(readfile(root+'core-status.json')||'{}',{}); }},
     configuration:{call:function() {
-        let raw=command("jq '(.outbounds[]? | select(.protocol==\"vless\") | .settings.vnext[]?.users[]?.id)=\"MASKED\" | (.outbounds[]? | select(.protocol==\"vless\") | .streamSettings.realitySettings.publicKey)=\"MASKED\" | (.outbounds[]? | select(.protocol==\"vless\") | .streamSettings.realitySettings.shortId)=\"MASKED\"' /etc/xray-smart/config.json");
+        let raw=command("jq '(.outbounds[]? | select(.protocol==\"vless\") | .settings) |= (if has(\"vnext\") then (.vnext[]?.users[]?.id)=\"MASKED\" else .id=\"MASKED\" end) | (.outbounds[]? | select(.protocol==\"vless\") | .streamSettings.realitySettings.publicKey)=\"MASKED\" | (.outbounds[]? | select(.protocol==\"vless\") | .streamSettings.realitySettings.shortId)=\"MASKED\"' /etc/xray-smart/config.json");
         if (!raw) return {ok:false,message:'Конфигурация ещё не создана.'};
         let routes=parse(readfile(root+'pending-routes.json')||readfile(root+'routes.json')||'{}',{});
         let categories={};
@@ -3132,7 +3162,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261223-v50';
+var UI_VERSION='20261223-v51';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -3862,8 +3892,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261223-v50' > "$ROOT/version"
-    echo 2026122350 > "$ROOT/release-sequence"
+    printf '%s\n' '20261223-v51' > "$ROOT/version"
+    echo 2026122351 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
