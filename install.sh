@@ -697,9 +697,9 @@ smart_profile_categories() {
     jq -cs '
         [.[] | if type=="array" then .[] else .profile[]? end |
           (.domain[]?,.ip[]?,.source[]?) | strings | ascii_downcase |
-          select(test("^geo(site|ip):")) | split("@")[0] | split(":") |
+          select(startswith("geosite:") or startswith("geoip:")) | split("@")[0] | split(":") |
           {k:.[0],v:(.[1]|ltrimstr("!"))}] |
-        if any(.[];(.v|test("^[a-z0-9_!-]{1,80}$")|not)) then error("invalid DAT name")
+        if any(.[];(.v|length>0 and length<=80 and (explode|all(.[];(.>=97 and .<=122) or (.>=48 and .<=57) or .==95 or .==33 or .==45))|not)) then error("invalid DAT name")
         else {geosite:([.[]|select(.k=="geosite")|.v]|unique),geoip:([.[]|select(.k=="geoip")|.v]|unique)} end' "$@"
 }
 XRAY_RUNTIME
@@ -729,7 +729,7 @@ warn(){ issues=$((issues+1)); echo "• $*" >> "$work/problems"; }
 {
 echo "Xray Smart · $(date -Iseconds) · https://github.com/mynameisvyach/Xray-Smart"
 echo "Сборка $(grep -E '^[0-9]+-v[0-9]+$' "$ROOT/version") · Xray $(/usr/bin/xray version 2>/dev/null | awk 'NR==1 && $2~/^[0-9.]+$/{print $2}') · $(uname -m)"
-echo "OpenWrt $(ubus call system board 2>/dev/null | jq -r '.release.version|select(test("^[0-9.]+$"))')"
+echo "OpenWrt $(ubus call system board 2>/dev/null | jq -r '.release.version|select(type=="string" and length>0 and (explode|all(.[];(.>=48 and .<=57) or .==46)))')"
 echo 'Схема: LAN → исключения MAC/IP и серверы VLESS → TPROXY IPv4 → Block, Direct, Proxy, остаток. При полном отказе узлов LAN идёт напрямую.'
 echo 'Цель анализа: отделить ошибки DNS, узлов, API, перехвата и DAT. Укажи доказательства и недостающие данные. Проверки выполнены с роутера.'
 enabled=no; running=no; fw=no
@@ -978,7 +978,7 @@ def fields($total):
   (.slot|type=="number" and .==floor and .>=(-1-$total) and .<=$count) and
   (has("domain") or has("ip") or has("network") or has("port") or has("protocol") or has("source") or has("sourcePort")) and
   ([.domain,.ip,.source,.protocol]|all(.[];.==null or (type=="array" and length>0 and length<=1024 and all(.[];clean)))) and
-  (.sourcePort==null or (.sourcePort|tostring|test("^[0-9,-]{1,128}$"))) and
+  (.sourcePort==null or (.sourcePort|tostring|length>0 and length<=128 and (explode|all(.[];(.>=48 and .<=57) or .==44 or .==45)))) and
   (.network==null or .network=="tcp" or .network=="udp" or .network=="tcp,udp" or .network=="udp,tcp") and
   (.port==null or (.port|tostring|length>0 and length<=128 and (explode|all(.[];(.>=48 and .<=57) or .==44 or .==45))));
 def tag:
@@ -1057,27 +1057,43 @@ def link:
 def strategy:
   (. // "AsIs") as $s | ({"asis":"AsIs","ipifnonmatch":"IPIfNonMatch","ipondemand":"IPOnDemand"}[$s|ascii_downcase] // $s);
 def arr: if type=="array" then . else [.] end;
+def aslist($label):
+  if .==null then [] elif type=="array" then .
+  elif type=="object" then [.] else error($label) end;
+def textlist($label):
+  arr | map(select(.!=null and .!="")) |
+  if length>0 and all(.[];type=="string") then . else error($label) end;
 def normalize:
+  if type!="object" then error("rule") else . end |
   del(.domainMatcher,.ruleTag) | with_entries(select(.value!=null and .value!=[] and .value!="")) |
   if has("domains") and (has("domain")|not) then .domain=.domains|del(.domains) else . end |
-  if has("domain") then .domain|=arr else . end |
-  if has("ip") then .ip|=arr else . end |
-  if has("protocol") then .protocol|=arr else . end |
-  if has("network") then .network|=(arr|join(",")|ascii_downcase|gsub(" ";"")) else . end |
-  if has("port") then .port|=(arr|map(tostring)|join(",")|gsub(" ";"")) else . end;
+  if has("domain") then .domain|=textlist("domain") else . end |
+  if has("ip") then .ip|=textlist("ip") else . end |
+  if has("source") then .source|=textlist("source") else . end |
+  if has("protocol") then .protocol|=textlist("protocol") else . end |
+  if has("network") then .network|=(textlist("network")|join(",")|ascii_downcase|split(" ")|join("")) else . end |
+  if has("sourcePort") then .sourcePort|=(arr|map(tostring)|join(",")|split(" ")|join("")) else . end |
+  if has("port") then .port|=(arr|map(tostring)|join(",")|split(" ")|join("")) else . end;
 def profile:
   if type=="string" then
     select(startswith("vless://")) |
     (split("#")|.[1:]|join("#")) as $fragment |
     {name:(if ($fragment|nameok) then $fragment else (split("@")|last|split("?")[0]) end),links:[.],rules:[],complex:false,encoded:true}
   elif type=="object" and (.outbounds|type=="array") then
+    if any(.outbounds[];type!="object") then error("outbounds") else . end |
+    if .routing!=null and (.routing|type)!="object" then error("routing") else . end |
+    if (.routing.domainStrategy // "AsIs"|type)!="string" then error("strategy") else . end |
     . as $cfg | [.outbounds[]|select(.protocol=="vless")] as $nodes |
     [$nodes[] | try link catch empty] as $supported |
     (($nodes|length)-($supported|length)) as $skipped |
     ($nodes|map(.tag)) as $tags |
     [.outbounds[]|select(.protocol=="blackhole")|.tag] as $deny |
     [.outbounds[]|select(.protocol=="freedom")|.tag] as $direct |
-    [($cfg.routing.balancers // [])[] | . as $b |
+    [($cfg.routing.balancers|aslist("balancer"))[] |
+       if type!="object" then error("balancer") else . end |
+       if (.strategy|type)=="string" then .strategy={type:.strategy} else . end |
+       if (.strategy // {}|type)!="object" then error("balancer") else . end |
+       .selector|=textlist("balancer") | . as $b |
        {name:.tag,kind:(.strategy.type // "random"),
         members:[range(0;($tags|length)) as $n |
           select(any($b.selector[]?; . as $prefix | ($tags[$n] // "") | startswith($prefix))) | $n+1],
@@ -1087,8 +1103,9 @@ def profile:
           elif ($deny|index($b.fallbackTag))!=null then 0 else "unknown" end),
         unsupported:((.strategy.settings // {})!={} or (.selector|type)!="array")} ] as $groups |
     ($groups|map(.name)) as $names |
-    [($cfg.inbounds // [])[] | select(.protocol=="socks" or .protocol=="http" or .protocol=="tun" or .protocol=="mixed" or .protocol=="dokodemo-door")|.tag|strings] as $lan |
-    [($cfg.routing.rules // [])[] | normalize |
+    [($cfg.inbounds|aslist("inbounds"))[] | objects | select(.protocol=="socks" or .protocol=="http" or .protocol=="tun" or .protocol=="mixed" or .protocol=="dokodemo-door")|.tag|strings] as $lan |
+    [($cfg.routing.rules|aslist("rule")) | to_entries[] | .key as $pos |
+      (.value | try normalize catch error("rule#"+(($pos+1)|tostring)+"#"+.)) |
       if has("inboundTag") then
         if any((.inboundTag|arr)[]; . as $t | (($lan+["http","socks","tun","mixed","socks-in","http-in","tun-in","lan-tproxy4","local-socks"])|index($t))!=null)
         then del(.inboundTag) | if (keys-["type","outboundTag","balancerTag"]|length)==0 then .network="tcp,udp" else . end
@@ -1128,13 +1145,30 @@ def profile:
   else empty end;
 . as $raw | unpack | if .==[] then ($raw|compact|@base64d|unpack) else . end |
 (if type=="array" then . else [.] end) |
+# Only emit local labels. Raw jq errors can include the subscription contents.
+def problem:
+  def field:
+    ({"domain":"domain","ip":"ip","network":"network","protocol":"protocol","source":"source"}[.] // "структура");
+  if type!="string" then "Структура профиля"
+  elif startswith("rule#") then
+    split("#") as $parts |
+    if ($parts[1]|length>0 and length<=6 and (explode|all(.[];.>=48 and .<=57)))
+    then "Правило №"+$parts[1]+" · "+($parts[2]|field) else "Проверь routing.rules" end
+  else ({"rule":"Проверь routing.rules","routing":"Проверь раздел routing",
+         "strategy":"Проверь routing.domainStrategy","balancer":"Проверь routing.balancers",
+         "outbounds":"Проверь список outbounds","inbounds":"Проверь список inbounds"}[.] //
+        "Не удалось разобрать связи между правилами и выходами") end;
 def unavailable($reason):
-  {name:([.remarks,.remark,.name,.ps,.title,"Xray"]|map(select(nameok))|first),
-   links:[],rules:[],complex:true,encoded:false,issue:$reason};
+  [.outbounds[]? | objects | select(.protocol=="vless")] as $nodes |
+  [$nodes[] | try link catch empty] as $valid |
+  {name:([.remarks,.remark,.name,.ps,.title,$nodes[0].tag,"Xray"]|map(select(nameok))|first),
+   links:$valid,rules:[],complex:true,encoded:false,reason:$reason,
+   skipped:(($nodes|length)-($valid|length)),
+   issue:(if ($valid|length)==0 then $reason elif ($valid|length)>64 then "Более 64 узлов" else null end)};
 [.[] | . as $entry |
     (try profile catch (
-        $entry | select(type=="object" and has("outbounds")) |
-        unavailable("Ошибка формата профиля")
+        problem as $reason | $entry | select(type=="object" and has("outbounds")) |
+        unavailable($reason)
     )) |
     select(.name|nameok) |
     if all(.links[];type=="string" and length<=2048 and (explode|all(.[];.>=32 and .!=127)))
@@ -1475,7 +1509,7 @@ if [ "$mode" = sub-list ]; then
 fi
 jq -ec --slurpfile pick "$input" '[.[]|select(.name==$pick[0].name)]|select(length==1)|.[0]' "$work/options" > "$work/selected" || stop 'Имя отсутствует или повторяется. Обнови список подключений.'
 if jq -e '.issue!=null' "$work/selected" >/dev/null; then
-    stop 'Профиль требует от 1 до 64 совместимых VLESS с Reality или TLS.'
+    stop "$(jq -r '.issue' "$work/selected")"
 fi
 if jq -e '(.skipped // 0)>0' "$work/selected" >/dev/null; then
     case "$mode" in
@@ -1487,6 +1521,9 @@ fi
 if [ "$mode" = sub-import ];then
     echo '[]' > "$work/rules"
 else
+    if jq -e '.complex and (.reason|type=="string")' "$work/selected" >/dev/null;then
+        stop "$(jq -r '.reason' "$work/selected"). Прежний профиль сохранён."
+    fi
     jq -ce 'select(.complex==false and .group!=true) |
         [{defaultSlot:(.defaultSlot // 1),strategy:(.strategy // "AsIs"),groups:(.groups // [])}] + .rules' "$work/selected" > "$work/rules" ||
         stop 'Правила этого профиля не поддерживаются. Для импорта узлов открой «VLESS-ключи».'
@@ -2850,7 +2887,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261223-v46';
+var UI_VERSION='20261223-v47';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -3541,8 +3578,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261223-v46' > "$ROOT/version"
-    echo 2026122346 > "$ROOT/release-sequence"
+    printf '%s\n' '20261223-v47' > "$ROOT/version"
+    echo 2026122347 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
