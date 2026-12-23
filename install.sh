@@ -3581,7 +3581,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261223-v60';
+var UI_VERSION='20261223-v61';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -4395,11 +4395,11 @@ return view.extend({
     .xs .btn:hover:not(:disabled),.xs button:hover:not(:disabled){color:var(--mint);border-color:#399887}
     .xs .xs-row .btn[aria-pressed=true]{background:#2b3745;color:white;border:0}
     .xs-app button:disabled{cursor:default}
-    .xs-app .xs-top,.xs-app .xs-nav,.xs-foot,.xs-main,.xs-bottom,.xs-app .xs-overview,.xs-setting,.xs-item,.xs-profile,.xs-rates{display:flex;align-items:center;gap:16px}
-    .xs-app .xs-top,.xs-setting,.xs-rates,.xs-foot{flex-wrap:wrap;justify-content:space-between}
+    .xs-app .xs-top,.xs-app .xs-nav,.xs-main,.xs-bottom,.xs-app .xs-overview,.xs-setting,.xs-item,.xs-profile,.xs-rates{display:flex;align-items:center;gap:16px}
+    .xs-app .xs-top,.xs-setting,.xs-rates{flex-wrap:wrap;justify-content:space-between}
     .xs-top strong{font-size:clamp(22px,3vw,30px);letter-spacing:-.7px}
     .xs-top strong:before{content:"✕";color:var(--mint);margin-right:12px}
-    .xs-app small,.xs-muted,.xs-foot a,.xs-foot button,.xs-route span,.xs-rates,.xs-item span:nth-child(2){color:var(--muted);opacity:1}
+    .xs-app small,.xs-muted,.xs-foot a,.xs-route span,.xs-rates,.xs-item span:nth-child(2){color:var(--muted);opacity:1}
     .xs-app .xs-nav{margin:12px 0 18px;gap:clamp(10px,4cqw,42px);border-bottom:1px solid var(--line);flex-wrap:wrap}
     .xs-app .xs-nav button{padding:10px 0 12px;color:var(--muted);font-weight:600;border-bottom:3px solid transparent}
     .xs-nav button[aria-pressed=true]{border-color:var(--mint);color:var(--mint)}
@@ -4444,7 +4444,7 @@ return view.extend({
     .xs-rates{justify-content:flex-start;gap:22px;font-size:14px;margin:9px 0 14px;color:#89afff}
     .xs-rates strong{color:white;display:inline-block;margin-left:6px}
     .xs-bottom canvas{width:100%;height:85px;display:block}
-    .xs-foot{font-size:13px;margin-top:18px;gap:12px}.xs-foot a{margin-right:auto}.xs-foot .btn{background:transparent;padding:0;margin:0;border:0}
+    .xs-foot{font-size:13px;margin-top:18px}
     .xs-app .xs-setting,.xs-app .xs-update,.xs-client{border-top:1px solid var(--line);padding:14px 0}
     .xs-setting>div{flex:1 1 165px}.xs-setting .btn{margin:0!important}
     .xs-app .xs-danger .btn{background:#342126;color:#ff9997}
@@ -4459,7 +4459,7 @@ return view.extend({
         .xs-top small{font-size:12px}.xs-app .xs-top{gap:4px}.xs-app .xs-nav{font-size:clamp(11px,3.55cqw,15px);gap:3cqw}
         .xs-source .xs-line>.xs-row .btn{padding:8px;font-size:13px}.xs-source .xs-line>.xs-row{width:100%}
         .xs-source .xs-profile{gap:7px;font-size:14px;padding:10px 5px}
-        .xs-source .xs-profile small{font-size:11px}.xs-rates{gap:7px}.xs-foot a{width:100%}
+        .xs-source .xs-profile small{font-size:11px}.xs-rates{gap:7px}
     }
 
     @media(max-width:760px){.xs-app .xs-main,.xs-app .xs-bottom,.xs-app .xs-overview{grid-template-columns:1fr}}
@@ -4663,8 +4663,7 @@ return view.extend({
     }).catch(function(){subMessage.textContent='Нет доступа к подключениям. Проверь права LuCI и обнови страницу.';});
     return E('div',{class:'xs xs-app'},[css,E('div',{class:'xs-top'},[E('strong',{},'Xray Smart'),versions]),
         nav,notice,job,body,E('div',{class:'xs-foot'},[
-        E('a',{href:'https://github.com/mynameisvyach/Xray-Smart',rel:'noreferrer noopener',target:'_blank'},'Xray Smart  ·  @mynameisvyach'),
-        E('button',{click:openLogs},'Журналы'),button('Диагностика','diagnose'),E('button',{click:function(){activate(2);updates.scrollIntoView({block:'nearest'});}},'Обновления')])]);
+        E('a',{href:'https://github.com/mynameisvyach/Xray-Smart',rel:'noreferrer noopener',target:'_blank'},'Xray Smart  ·  @mynameisvyach')])]);
  },handleSaveApply:null,handleSave:null,handleReset:null
 });
 XRAY_LUCI
@@ -4685,8 +4684,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
-    printf '%s\n' '20261223-v60' > "$ROOT/version"
-    echo 2026122360 > "$ROOT/release-sequence"
+    printf '%s\n' '20261223-v61' > "$ROOT/version"
+    echo 2026122361 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }

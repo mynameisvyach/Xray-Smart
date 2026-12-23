@@ -84,7 +84,13 @@ async function run(){
     assert(visible(root).some(n=>n.placeholder&&n.placeholder.includes('JSON Xray')));
     state.subscription=false;state.active_node=1;
     await ticks[10]();await click(get('Маршрутизация'));assert(get('Сохранить маршруты'));
-    await click(get('Настройки'));assert(get('Экспорт копии')&&get('Импорт копии')&&get('Показать конфигурацию'));
+    const footer=visible(find('xs-foot'));
+    assert.equal(footer.filter(n=>n.tag==='button').length,0);
+    assert(footer.some(n=>n.tag==='a'&&allText(n).includes('@mynameisvyach')));
+    await click(get('Настройки'));
+    assert(get('Журналы')&&get('Диагностика'));
+    assert.equal(visible(root).filter(n=>n.tag==='button'&&allText(n)==='Проверить').length,3);
+    assert(get('Экспорт копии')&&get('Импорт копии')&&get('Показать конфигурацию'));
     assert(!get('Установить обновление'));
     state.core_offer=true;await ticks[10]();assert(get('Установить обновление'));
     await click(get('Главное'));await click(find('xs-power'));
