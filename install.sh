@@ -971,6 +971,25 @@ if (writefile(ARGV[2], ARGV[0]=='normalize' ? result : requested) == null) die('
 XRAY_ROUTES_UC
     cat > "$SYSTEM/profile.jq" <<'XRAY_PROFILE'
 # Treat profile data and restored backups as untrusted.
+def duration:
+  type=="string" and length>0 and length<=32 and
+  (explode|all(.[];(.>=48 and .<=57) or .==46 or .==104 or .==109 or .==115 or .==117 or .==110));
+def validLoad:
+  type=="object" and (keys-["expected","maxRTT","tolerance","baselines","costs"]|length)==0 and
+  (.expected==null or (.expected|type=="number" and .==floor and .>=0 and .<=65535)) and
+  (.maxRTT==null or (.maxRTT|duration)) and
+  (.tolerance==null or (.tolerance|type=="number" and .>=0 and .<=1)) and
+  (.baselines==null or (.baselines|type=="array" and length<=64 and all(.[];duration))) and
+  (.costs==null or (.costs|type=="array" and length<=64 and all(.[];
+    type=="object" and (keys-["regexp","match","value"]|length)==0 and .regexp==false and
+    (.match|type=="string" and startswith("proxy-ru") and length==10 and (.[8:]|explode|all(.[];.>=48 and .<=57))) and
+    (.value|type=="number" and .>=0))));
+def safeChain($gs):
+  def walkNext($seen):
+    . as $n | if .==null then true
+    elif type!="number" or .!=floor or .<0 or .>=($gs|length) or ($seen|index($n))!=null then false
+    else $gs[$n].next|walkNext($seen+[$n]) end;
+  ($gs|length)<=64 and all(range(0;($gs|length));walkNext([]));
 def clean: type=="string" and length>0 and length<=1024 and (explode|all(.[];.>=32 and .!=127)) and
   (ascii_downcase | (startswith("ext:") or startswith("ext-ip:") or startswith("ext-domain:") or startswith("ext+"))|not);
 def fields($total):
@@ -994,11 +1013,15 @@ else
   (if $modern then $input[0] else {defaultSlot:1,strategy:"AsIs"} end) as $meta |
   (if $modern then $input[1:] else $input end) as $rules |
   ($meta.groups // []) as $groups |
-  if ($groups|type)!="array" or ($groups|length)>64 or
+  if ($groups|type)!="array" or (safeChain($groups)|not) or
+     (($groups|length)>0 and all($groups[];(.members|length)==0)) or
      any($groups[];(.kind!="random" and .kind!="roundRobin" and .kind!="leastPing" and .kind!="leastLoad") or
+       (.settings!=null and (.kind!="leastLoad" or (.settings|validLoad|not))) or
+       (.next!=null and .fallback!=null) or
        (.fallback!=null and (.fallback|type!="number" or .!=floor or .< -1 or .>$count)) or
-       (.members|type!="array" or length==0 or length>$count or any(.[];type!="number" or .!=floor or .<1 or .>$count))) or
+       ((.members|length)==0 and (.kind!="leastLoad" or .fallback!=0)) or (.members|type!="array" or length>$count or any(.[];type!="number" or .!=floor or .<1 or .>$count))) or
      ($rules|length)>512 or (all($rules[]; fields($groups|length))|not) or
+     any($rules[];.slot < -1 and ($groups[-2-.slot].members|length)==0) or
      ($meta.defaultSlot|type!="number" or .!=floor or .< -1 or .>$count) or
      (["AsIs","IPIfNonMatch","IPOnDemand"]|index($meta.strategy))==null then error("profile")
   else
@@ -1007,7 +1030,12 @@ else
     del(.routing.balancers) |
     (if ($groups|length)>0 then
        .routing.balancers=[range(0;($groups|length)) as $n |
-         {tag:("profile-"+($n|tostring)),strategy:{type:$groups[$n].kind},selector:[$groups[$n].members[]|tag]}+
+         select(($groups[$n].members|length)>0) |
+         {tag:("profile-"+($n|tostring)),strategy:({type:$groups[$n].kind}+
+           (if $groups[$n].settings!=null then {settings:$groups[$n].settings} else {} end)),selector:[$groups[$n].members[]|tag]}+
+         (if $groups[$n].next!=null then
+            {fallbackTag:(if ($groups[$groups[$n].next].members|length)==0 then "block" else "profile-loop-"+($n|tostring) end)}
+          else {} end)+
          (if $groups[$n].fallback!=null then {fallbackTag:($groups[$n].fallback|tag)} else {} end)]
      else . end) |
     (if any($groups[];.kind=="leastPing" or .kind=="leastLoad") then
@@ -1017,8 +1045,13 @@ else
     (if any($rules[];.dnsTarget==true) then
        .outbounds+=[{tag:"profile-dns",protocol:"dns",settings:{}}]
      else . end) |
+    [range(0;($groups|length)) as $n | $groups[$n].next as $to |
+      select($to!=null and ($groups[$to].members|length)>0) |
+      {tag:("profile-loop-"+($n|tostring)),target:("profile-"+($to|tostring))}] as $hops |
+    .outbounds+=[$hops[]|{tag,protocol:"loopback",settings:{inboundTag:.tag}}] |
     .routing.domainStrategy=$meta.strategy |
     .routing.rules = ([.routing.rules[]|select(.inboundTag!=null)] +
+      [$hops[]|{type:"field",inboundTag:[.tag],balancerTag:.target}] +
       [$rules[]|.slot as $i|.dnsTarget as $dns|del(.slot,.dnsTarget)|with_entries(select(.value!=null))|
        .+{type:"field"}+(if $dns then {outboundTag:"profile-dns"} elif $i < -1 then {balancerTag:("profile-"+((-2-$i)|tostring))} else {outboundTag:($i|tag)} end)])
   end
@@ -1089,6 +1122,38 @@ def normalize:
   if has("network") then .network|=(textlist("network")|join(",")|ascii_downcase|split(" ")|join("")) else . end |
   if has("sourcePort") then .sourcePort|=(arr|map(tostring)|join(",")|split(" ")|join("")) else . end |
   if has("port") then .port|=(arr|map(tostring)|join(",")|split(" ")|join("")) else . end;
+def duration:
+  type=="string" and length>0 and length<=32 and
+  (explode|all(.[];(.>=48 and .<=57) or .==46 or .==104 or .==109 or .==115 or .==117 or .==110));
+def validLoad:
+  type=="object" and (keys-["expected","maxRTT","tolerance","baselines","costs"]|length)==0 and
+  (.expected==null or (.expected|type=="number" and .==floor and .>=0 and .<=65535)) and
+  (.maxRTT==null or (.maxRTT|duration)) and
+  (.tolerance==null or (.tolerance|type=="number" and .>=0 and .<=1)) and
+  (.baselines==null or (.baselines|type=="array" and length<=64 and all(.[];duration))) and
+  (.costs==null or (.costs|type=="array" and length<=64 and all(.[];
+    type=="object" and (keys-["regexp","match","value"]|length)==0 and .regexp==false and
+    (.match|type=="string" and startswith("proxy-ru") and length==10 and (.[8:]|explode|all(.[];.>=48 and .<=57))) and
+    (.value|type=="number" and .>=0))));
+def safeChain($gs):
+  def walkNext($seen):
+    . as $n | if .==null then true
+    elif type!="number" or .!=floor or .<0 or .>=($gs|length) or ($seen|index($n))!=null then false
+    else $gs[$n].next|walkNext($seen+[$n]) end;
+  ($gs|length)<=64 and all(range(0;($gs|length));walkNext([]));
+# Convert literal tag costs to local outbound names before discarding provider labels.
+def loadSettings($tags):
+  if .==null then {} elif type!="object" then error("balancer") else . end |
+  with_entries(select(.value!=null)) |
+  if .costs==[] then del(.costs)
+  elif has("costs") then
+    .costs as $costs |
+    if ($costs|type)!="array" or any($costs[];.regexp==true or (.match|type)!="string") then error("balancer") else
+      .costs=[range(0;($tags|length)) as $i |
+        first($costs[]|. as $c|select(($tags[$i] // "")|contains($c.match))) |
+        {regexp:false,match:("proxy-ru"+(("0"+(($i+1)|tostring))[-2:])),value:.value}]
+    end
+  else . end;
 def profile:
   if type=="string" then
     select(startswith("vless://")) |
@@ -1105,26 +1170,43 @@ def profile:
     [.outbounds[]|select(.protocol=="blackhole")|.tag] as $deny |
     [.outbounds[]|select(.protocol=="freedom")|.tag] as $direct |
     [.outbounds[]|select(.protocol=="dns" and ((.settings // {})|del(.userLevel))=={} and .proxySettings==null)|.tag|strings] as $dnsTags |
+    [($cfg.routing.balancers|aslist("balancer"))[]|.tag] as $bn |
+    [.outbounds[]|select(.protocol=="loopback" and (.settings.inboundTag|nameok) and (.tag|nameok)) |
+        . as $loop |
+        [($cfg.routing.rules|aslist("rule"))[] | select(.disabled!=true and .enabled!=false and
+          ((.inboundTag|arr|index($loop.settings.inboundTag))!=null))] as $routes |
+        {tag:.tag,input:.settings.inboundTag,target:(
+          if ($routes|length)==1 and ($routes[0]|keys-["type","inboundTag","balancerTag","ruleTag","network"]|length)==0 and
+             ($routes[0].network==null or $routes[0].network=="tcp,udp") and ($routes[0].balancerTag|type)=="string"
+          then ($bn|index($routes[0].balancerTag)) else null end)}] as $loops |
     [($cfg.routing.balancers|aslist("balancer"))[] |
        if type!="object" then error("balancer") else . end |
        if (.strategy|type)=="string" then .strategy={type:.strategy} else . end |
        if (.strategy // {}|type)!="object" then error("balancer") else . end |
-       .selector|=textlist("balancer") | . as $b |
+       .selector|=(if .==[] or .==[""] then . else textlist("balancer") end) | . as $b |
+       (.strategy.settings|loadSettings($tags)) as $settings |
+       ([$loops[]|select(.tag==$b.fallbackTag)]|first) as $loop |
        {name:.tag,kind:(.strategy.type // "random"),
         members:[range(0;($tags|length)) as $n |
           select(any($b.selector[]?; . as $prefix | ($tags[$n] // "") | startswith($prefix))) | $n+1],
-        fallback:(if (.fallbackTag // "")=="" then null
+        settings:(if $settings!={} then $settings else null end),next:$loop.target,
+        fallback:(if (.fallbackTag // "")=="" or $loop.target!=null then null
           elif ($tags|index($b.fallbackTag))!=null then ($tags|index($b.fallbackTag))+1
           elif ($direct|index($b.fallbackTag))!=null then -1
           elif ($deny|index($b.fallbackTag))!=null then 0 else "unknown" end),
-        unsupported:((.strategy.settings // {})!={} or (.selector|type)!="array")} ] as $groups |
+        unsupported:(($settings!={} and (.strategy.type!="leastLoad" or ($settings|validLoad|not))) or
+          ($loop!=null and $loop.target==null))} ] as $rawGroups |
+    ($rawGroups|map(
+      if .kind=="leastLoad" and (.fallback=="unknown" or (.members|length)==0) and (.unsupported|not)
+      then .fallback=0 | .guard=true | del(.next) else . end)) as $groups |
+    (safeChain($groups) and (($groups|length)==0 or any($groups[];(.members|length)>0))) as $acyclic |
     ($groups|map(.name)) as $names |
     # Resolve client input labels without opening remote listeners. DNS and API
     # producers are local to the original client and must never match all LAN.
     [($cfg.inbounds|aslist("inbounds"))[] | objects | select(
         .protocol=="socks" or .protocol=="http" or .protocol=="tun" or .protocol=="mixed" or
         .protocol=="dokodemo-door" or .protocol=="tunnel") | .tag | strings] as $lan |
-    ([($cfg.api|objects|.tag), ($cfg.metrics|objects|.tag), ($cfg.dns|objects|.tag),
+    ([$loops[].input,($cfg.api|objects|.tag), ($cfg.metrics|objects|.tag), ($cfg.dns|objects|.tag),
        ($cfg.dns|objects|.servers[]? | objects | .tag)] |
        map(strings) | unique) as $services |
     def service:
@@ -1157,6 +1239,7 @@ def profile:
       elif ($r|keys-["type","outboundTag","balancerTag"]|length)==0 then reject("нет условий маршрутизации")
       elif $r.balancerTag!=null then
         if ($r.balancerTag|type)!="string" or $group==null then reject("balancerTag не найден в balancers")
+        elif ($groups[$group].members|length)==0 then del(.type,.balancerTag)+{slot:0}
         else del(.type,.balancerTag)+{slot:(-2-$group)} end
       elif ($r.outboundTag|type)!="string" then reject("нет outboundTag или balancerTag")
       elif $idx!=null then del(.type,.outboundTag)+{slot:($idx+1)}
@@ -1179,19 +1262,20 @@ def profile:
      entries:(if $different then $routesIn else [] end),
      issue:(if ($supported|length)==0 then "Нет совместимых VLESS с TLS или Reality"
             elif ($supported|length)>64 then "Более 64 узлов" else null end),
-     groups:[$groups[]|{kind,members,fallback}|with_entries(select(.value!=null))],
+     guarded:any($groups[];.guard==true),directReserve:any($groups[];.fallback == -1),
+     groups:[$groups[]|{kind,members,fallback,settings,next}|with_entries(select(.value!=null))],
      defaultSlot:(if .outbounds[0].protocol=="freedom" then -1 elif .outbounds[0].protocol=="blackhole" then 0 else 1 end),
      strategy:(.routing.domainStrategy|strategy),
      rules:$rules,encoded:false,
      complex:($skipped>0 or (["AsIs","IPIfNonMatch","IPOnDemand"]|index($cfg.routing.domainStrategy|strategy))==null or
        ([.outbounds[].tag|strings] | length!=(unique|length)) or any($rules[]?; .!=null and any(.domain[]?,.ip[]?;ascii_downcase|startswith("ext:") or startswith("ext-ip:") or startswith("ext-domain:"))) or ($problems|length)>0 or ($names|length!=(unique|length)) or
-       any($groups[];.unsupported or .fallback=="unknown" or (.name|type)!="string" or (.members|length)==0 or (.kind!="roundRobin" and .kind!="random" and .kind!="leastPing" and .kind!="leastLoad")) or .routing.script!=null or
+       ($acyclic|not) or any($groups[];.unsupported or .fallback=="unknown" or (.name|type)!="string" or ((.members|length)==0 and .guard!=true) or (.kind!="roundRobin" and .kind!="random" and .kind!="leastPing" and .kind!="leastLoad")) or .routing.script!=null or
        (["vless","blackhole","freedom"]|index($cfg.outbounds[0].protocol))==null)}
     | if .complex then .reason=(
         if $skipped>0 then "Есть несовместимые транспорты VLESS"
         elif $cfg.routing.script!=null then "Сценарий маршрутизации"
         elif ($problems|length)>0 then "Правила "+($problems[:3]|join(" / "))+(if ($problems|length)>3 then " и ещё "+((($problems|length)-3)|tostring) else "" end)
-        elif any($groups[];.unsupported or .fallback=="unknown" or (.members|length)==0 or (.kind!="roundRobin" and .kind!="random" and .kind!="leastPing" and .kind!="leastLoad")) then "Параметры балансировщика"
+        elif ($acyclic|not) or any($groups[];.unsupported or .fallback=="unknown" or ((.members|length)==0 and .guard!=true) or (.kind!="roundRobin" and .kind!="random" and .kind!="leastPing" and .kind!="leastLoad")) then "Параметры балансировщика"
         elif any($rules[];any(.domain[]?,.ip[]?;ascii_downcase|startswith("ext"))) then "Внешний файл правил"
         else "Проверь теги выходов и стратегию маршрутизации" end) else . end
   else empty end;
@@ -1289,7 +1373,7 @@ def rule:
    schema(["type","inboundTag","outboundTag","balancerTag","ruleTag","domainMatcher","domain","domains","ip","port","network","protocol","source","sourcePort","sourceIP","localIP","localPort","attrs","user","process","processName","app","packageName","vlessRoute","action","outbound","ruleSet","enabled","disabled","remarks","comment","name","tag","id"]);
 {
  source:(if $p.group then "list" elif $p.encoded then "VLESS" else "Xray JSON" end),
- result:{compatible:($p.complex!=true and $p.issue==null and $p.group!=true),reason:($p.reason // $p.issue),usable:($p.links|length),skipped:($p.skipped // 0),mappedRules:($p.rules|length),lanChoices:($p.entries|refs)},
+ result:{directReserve:($p.directReserve==true),guarded:($p.guarded==true),compatible:($p.complex!=true and $p.issue==null and $p.group!=true),reason:($p.reason // $p.issue),usable:($p.links|length),skipped:($p.skipped // 0),mappedRules:($p.rules|length),lanChoices:($p.entries|refs)},
  structure:($cfg|schema(["inbounds","outbounds","dns","routing","fakedns","fakeDns","api","metrics","log","stats","observatory","burstObservatory","policy","reverse","transport","remarks","name","version"])),
  inbounds:[$ins[]|{tag:(.tag|id),protocol:(.protocol|proto),
    settings:(.settings|schema(["network","address","port","followRedirect","udp","auth","accounts","clients","userLevel","mtu","name"])),
@@ -1298,9 +1382,10 @@ def rule:
  dns:{tags:($dnsTags|ids),servers:($dns.servers|list|length)},api:($cfg.api|obj|.tag|id),metrics:($cfg.metrics|obj|.tag|id),
  routing:{strategy:($routing.domainStrategy|enum(["AsIs","IPIfNonMatch","IPOnDemand"])),script:($routing.script!=null),
  balancers:[$groups[]|. as $g|{tag:(.tag|id),strategy:((if (.strategy|type)=="string" then .strategy else (.strategy|obj|.type) end)|kind),
- fallback:(.fallbackTag|id),members:[$outs[]|.tag|strings|. as $tag|select(any(($g.selector|list[]|strings);. as $prefix|$tag|startswith($prefix)))|id]}],
+ settings:(.strategy|obj|.settings|schema(["expected","maxRTT","tolerance","baselines","costs"])),
+ emptyFallback:(.fallbackTag==""),fallback:(.fallbackTag|id),members:[$outs[]|.tag|strings|. as $tag|select(any(($g.selector|list[]|strings);. as $prefix|$tag|startswith($prefix)))|id]}],
  rules:[$rules|to_entries[]|rule]}};
-{format:"xray-smart-subscription-v1",version:"20261223-v49",
+{format:"xray-smart-subscription-v1",version:"20261223-v50",
  profiles:[map(select(.group!=true))|to_entries[]|.key as $idx|.value|report+{index:($idx+1)}]}
 XRAY_INSPECT
     cat > "$SYSTEM/subscription.sh" <<'XRAY_SUB'
@@ -1626,7 +1711,7 @@ if [ "$mode" = sub-list ]; then
     if [ "$inspect" = 1 ] && { echo "$expires"; jq -ace -f "$SYSTEM/inspect.jq" "$work/options"; } > "$work/report" 2>/dev/null; then
         expiry=$expires
     fi
-    jq -c --argjson expiry "$expiry" '[.[]|{name,complex,group,issue,reason,skipped,entries:(.entries|select(type=="array" and length>0) // null),count:(.links|length),rules:(.rules|length)} | with_entries(select(.value!=null and .value!=false))] | if $expiry>0 then .[0].reportExpiry=$expiry else . end' "$work/options" > "$work/public"
+    jq -c --argjson expiry "$expiry" '[.[]|{name,complex,group,issue,reason,skipped,guarded,directReserve,entries:(.entries|select(type=="array" and length>0) // null),count:(.links|length),rules:(.rules|length)} | with_entries(select(.value!=null and .value!=false))] | if $expiry>0 then .[0].reportExpiry=$expiry else . end' "$work/options" > "$work/public"
     [ "$(wc -c < "$work/public")" -le 48000 ] || stop 'Слишком большой список профилей.'
     jq -c --arg request "$request_id" --argjson expires "$expires" '
         {request:$request,expires:$expires,options:map(del(.sourceProfile))}
@@ -3047,7 +3132,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261223-v49';
+var UI_VERSION='20261223-v50';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -3487,6 +3572,8 @@ return view.extend({
                     if(x.group&&!extracting)return;
                     var name=connectionName(x.name,'Подключение №'+(i+1));
                     var detail=x.issue||x.count+' VLESS'+(extracting?'':x.complex?' · '+(x.reason||'доступно только извлечение'):' · правил '+x.rules);
+                    if(x.directReserve&&!extracting)detail+=' · резерв напрямую по правилам подписки';
+                    if(x.guarded&&!extracting)detail+=' · нет резервного выхода, при отказе блокировка';
                     if(x.skipped&&!x.issue)detail+=' · пропущено '+x.skipped;
                     var opt=E('option',{value:x.name},document.createTextNode(name+' · '+detail));
                     opt.entries=Array.isArray(x.entries)?x.entries:[];
@@ -3775,8 +3862,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261223-v49' > "$ROOT/version"
-    echo 2026122349 > "$ROOT/release-sequence"
+    printf '%s\n' '20261223-v50' > "$ROOT/version"
+    echo 2026122350 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
