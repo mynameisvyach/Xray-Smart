@@ -1,0 +1,72 @@
+{
+  "log": {
+    "loglevel": "info",
+    "access": "/tmp/xray-smart-access.log",
+    "error": "/tmp/xray-smart-error.log"
+  },
+  "env": {
+    "XRAY_LOCATION_ASSET": "/etc/xray-smart/geo/"
+  },
+  "inbounds": [
+    {
+      "tag": "lan-tproxy4",
+      "listen": "127.0.0.1",
+      "port": 15353,
+      "protocol": "dokodemo-door",
+      "settings": {
+        "network": "tcp,udp",
+        "followRedirect": true
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": true
+      },
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      }
+    },
+    {
+      "tag": "local-socks",
+      "listen": "127.0.0.1",
+      "port": 10808,
+      "protocol": "socks",
+      "settings": {
+        "auth": "noauth",
+        "udp": true
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom",
+      "settings": {},
+      "streamSettings": {
+        "sockopt": {
+          "mark": 2,
+          "domainStrategy": "ForceIPv4"
+        }
+      }
+    }
+  ],
+  "routing": {
+    "domainStrategy": "IPOnDemand",
+    "rules": []
+  },
+  "dns": {
+    "servers": [
+      "1.1.1.1",
+      "8.8.8.8",
+      "77.88.8.8"
+    ],
+    "queryStrategy": "UseIPv4",
+    "tag": "bootstrap-dns"
+  }
+}

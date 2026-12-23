@@ -389,6 +389,7 @@ validate_links() {
 }
 
 candidate() (
+    . "$SYSTEM/runtime.sh"
     linkfile=$1
     routefile=$2
     assets=$3
@@ -398,7 +399,18 @@ candidate() (
     work=$(mktemp -d /tmp/xray-smart-render.XXXXXX)
     trap 'rm -rf "$work"' EXIT
     trap 'exit 1' INT TERM HUP
-    ucode "$SYSTEM/routes.uc" normalize "$routefile" "$work/routes.json" || { rm -rf "$work"; return 1; }
+    profile=${XRAY_PROFILE_FILE:-$ROOT/profile.json}
+    if [ -n "${XRAY_PROFILE_FILE:-}" ];then source_mode=$(smart_source "$profile") || return 1
+    else source_mode=$(smart_source) || return 1;fi
+    case "$source_mode" in
+        subscription) echo '{"providerOnly":true}' > "$work/routes.json" ;;
+        keys|json)
+            ucode "$SYSTEM/routes.uc" normalize "$routefile" "$work/routes.json" || return 1
+            if [ "$source_mode" = json ]; then
+                jq '.manualJSON=true' "$work/routes.json" > "$work/mixed" && mv "$work/mixed" "$work/routes.json" || return 1
+            fi ;;
+        *) return 1 ;;
+    esac
     nodes="$work/nodes.jsonl"
     : > "$nodes"
     i=1
@@ -409,10 +421,6 @@ candidate() (
     done < "$linkfile"
     has_geo=true
     [ "$fallback" != yes ] || has_geo=false
-    profile=${XRAY_PROFILE_FILE:-$ROOT/profile.json}
-    if [ -s "$profile" ] && jq -e '.[0].manualJSON==true' "$profile" >/dev/null;then
-        jq '.manualJSON=true' "$work/routes.json" > "$work/mixed" && mv "$work/mixed" "$work/routes.json" || return 1
-    fi
     if ! jq -c --slurpfile nodes "$nodes" --slurpfile routes "$work/routes.json" \
         --argjson node_count "$((i-1))" --argjson has_geo "$has_geo" --arg assets "$assets" \
         -f "$SYSTEM/routing.jq" "$ROOT/base-geo.json" > "$output"; then
@@ -536,13 +544,15 @@ LAST_OK=$(cat /tmp/xray-smart-healthy 2>/dev/null || echo 0)
 NOW=$(date +%s)
 [ "$LAST_OK" -gt 0 ] && [ "$NOW" -ge "$LAST_OK" ] &&
     [ $((NOW - LAST_OK)) -le 180 ] || nft list table ip xray_smart >/dev/null 2>&1 || exit 0
-ip route replace local default dev lo table 167 || exit 1
-if ! ip rule show | grep -Eq '^167:.*fwmark 0x67.*lookup 167'; then
-    ip rule show | grep -q '^167:' && exit 1
+rules=$(ip rule show) || exit 1
+if printf '%s\n' "$rules" | grep -q '^167:'; then
+    printf '%s\n' "$rules" | grep -Eq '^167:.*fwmark 0x67(/0xffffffff)?[[:space:]]+lookup 167([[:space:]]|$)' || exit 1
+else
     ip rule add fwmark 0x67 lookup 167 pref 167 || exit 1
 fi
+ip route replace local default dev lo table 167 || exit 1
 # Remove policy routing from older Xray Smart installs: IPv6 is blocked for LAN.
-ip -6 rule del pref 167 2>/dev/null || true
+ip -6 rule del pref 167 fwmark 0x67 lookup 167 2>/dev/null || true
 LAN_IF=$(ubus call network.interface.lan status 2>/dev/null | jq -r '.l3_device // .device // empty')
 [ -n "$LAN_IF" ] || LAN_IF=$(uci -q get network.lan.device || echo br-lan)
 case "$LAN_IF" in ''|*[!a-zA-Z0-9_.:-]*) exit 1 ;; esac
@@ -611,6 +621,41 @@ install_components() {
     cat > "$SYSTEM/runtime.sh" <<'XRAY_RUNTIME'
 #!/bin/sh
 # Shared helpers; no network or mutations when sourced.
+# Shared mode selection for running data and isolated render candidates.
+smart_source() {
+    if [ "$#" = 0 ] && [ -f /etc/xray-smart/subscription.json ]; then
+        echo subscription
+    elif [ -s "${1:-/etc/xray-smart/profile.json}" ]; then
+        jq -er 'if type!="array" then error("profile") elif length==0 then "keys"
+            elif .[0].manualJSON==true then "json" else "subscription" end' "${1:-/etc/xray-smart/profile.json}"
+    else
+        echo keys
+    fi
+}
+smart_profile_active() { [ "$(smart_source)" != keys ]; }
+
+# Never remove a lock held by another live process or a legacy installer.
+smart_health_lock() {
+    xs_lock=/tmp/xray-smart-health.lock
+    if ! mkdir -m 700 "$xs_lock" 2>/dev/null; then
+        [ ! -L "$xs_lock" ] && [ -d "$xs_lock" ] || return 1
+        for marker in "$xs_lock"/owner.*; do
+            [ -f "$marker" ] || return 1
+            owner_pid=${marker##*.}
+            case "$owner_pid" in ''|*[!0-9]*) return 1;; esac
+            [ ! -d "/proc/$owner_pid" ] || return 1
+            rm "$marker" 2>/dev/null && rmdir "$xs_lock" 2>/dev/null || return 1
+            break
+        done
+        mkdir -m 700 "$xs_lock" 2>/dev/null || return 1
+    fi
+    touch "$xs_lock/owner.$$" || { rmdir "$xs_lock" 2>/dev/null || true; return 1; }
+}
+smart_health_unlock() {
+    rm /tmp/xray-smart-health.lock/owner.$$ 2>/dev/null &&
+        rmdir /tmp/xray-smart-health.lock 2>/dev/null || true
+}
+
 # Reserve capacity for forwarding. Go and shell probes share the same budget.
 smart_workers() {
     awk -v live="${1:-0}" '
@@ -647,6 +692,10 @@ smart_ports() {
     echo 0
     [ -s /etc/xray-smart/links.txt ] && [ -f /etc/xray-smart/enabled ] && smart_running || return 0
     smart_now=$(date +%s)
+    if [ ! -s /tmp/xray-smart-pauses ] || ! awk -v n="$smart_now" '$2>n{ok=1;exit}END{exit !ok}' /tmp/xray-smart-pauses;then
+        awk -v p="$(cat /tmp/xray-smart-active-node 2>/dev/null || echo 0)" 'NF && NR<=64 {if(NR==p)print 10840+NR;else rest[NR]=1} END{for(i=1;i<=64;i++)if(rest[i])print 10840+i}' /etc/xray-smart/links.txt
+        return
+    fi
     preferred=$(cat /tmp/xray-smart-active-node 2>/dev/null || echo 0)
     awk -v p="$preferred" 'NF && NR<=64 {if(NR==p)print NR;else rest[NR]=1} END{for(i=1;i<=64;i++)if(rest[i])print i}' /etc/xray-smart/links.txt |
     while read -r slot; do
@@ -672,6 +721,10 @@ smart_apk() (
     done
     exit 1
 )
+smart_policy_ready() {
+    ip rule show 2>/dev/null | grep -Eq '^167:.*fwmark 0x67(/0xffffffff)?[[:space:]]+lookup 167([[:space:]]|$)' &&
+        ip route show table 167 2>/dev/null | grep -Eq '^local (default|0[.]0[.]0[.]0/0) dev lo([[:space:]]|$)'
+}
 smart_running() {
     ubus call service list '{"name":"xray-smart"}' 2>/dev/null |
         jq -e '.["xray-smart"].instances.main.running == true' >/dev/null 2>&1
@@ -679,8 +732,8 @@ smart_running() {
 smart_detach() {
     nft delete table ip xray_smart 2>/dev/null || true
     nft delete table ip6 xray_smart 2>/dev/null || true
-    ip rule del pref 167 2>/dev/null || true
-    ip -6 rule del pref 167 2>/dev/null || true
+    ip rule del pref 167 fwmark 0x67 lookup 167 2>/dev/null || true
+    ip -6 rule del pref 167 fwmark 0x67 lookup 167 2>/dev/null || true
     rm -f /tmp/xray-smart-active-node /tmp/xray-smart-health-success /tmp/xray-smart-exclusions-active /tmp/xray-smart-health-next /tmp/xray-smart-health-pid /tmp/xray-smart-reserve-last /tmp/xray-smart-better-node /tmp/xray-smart-last-switch /tmp/xray-smart-healthy
 }
 smart_wait() {
@@ -802,7 +855,8 @@ nft list table ip xray_smart 2>/dev/null | grep -q tproxy && fw=yes
 active=$(cat /tmp/xray-smart-active-node 2>/dev/null || true)
 case "$active" in [1-9]|[1-5][0-9]|6[0-4]) ;; *) active=0;;esac
 echo "Включено=$enabled процесс=$running TPROXY=$fw активный=$active"
-echo "Параллельных проверок сейчас: $(smart_probes)"
+diag_workers=$(smart_probes)
+echo "Параллельных проверок сейчас: $diag_workers"
 if [ -s "$ROOT/config.json" ];then
     jq -r '"DNS Xray: серверов "+((.dns.servers|length)|tostring)+", перехват порта 53="+(any(.outbounds[]?;.tag=="xs-dns-out")|tostring)+", теги профиля="+((.dns.tag // "" | startswith("xs-resolver"))|tostring)' "$ROOT/config.json" 2>/dev/null || true
 fi
@@ -853,8 +907,9 @@ if [ -s /tmp/xray-smart-dat-memory ]; then echo "Последняя провер
 echo "Последние 200 строк: переключения $(tail -200 "$ROOT/manager.log" 2>/dev/null|grep -c failover), сбои DAT $(tail -200 "$ROOT/manager.log" 2>/dev/null|grep -Ec 'Killed|geo: .*сохранены'), отказы Reality $(tail -200 /tmp/xray-smart-error.log 2>/dev/null|grep -ic 'reality verification failed')"
 count=$(awk 'NF{n++} END{print n+0}' "$ROOT/links.txt")
 case "$count" in [1-9]|[1-5][0-9]|6[0-4]) ;; *) warn 'Нет допустимого списка узлов.';count=0;;esac
-if [ -f "$ROOT/subscription.json" ] || { [ -s "$ROOT/profile.json" ] && jq -e 'length>0' "$ROOT/profile.json" >/dev/null; }; then
-echo "Подписка. Узлов $count. Выход выбирают правила профиля."
+source_mode=$(smart_source)
+if [ "$source_mode" != keys ]; then
+case "$source_mode" in json) echo "Ручной JSON. Узлов $count. Сначала действуют локальные правила.";; subscription) echo "Подписка. Узлов $count. Выход выбирают правила профиля.";; *) warn 'Ошибка профиля.';; esac
 else
 echo "Узлов $count. Проверка HTTPS 204 через SOCKS. Пауза в секундах."
 if [ "$running" = yes ];then
@@ -869,7 +924,7 @@ while [ "$index" -le "$count" ]; do
         done
         printf '%s\n' "$result" > "$work/node-$index"
     ) &
-    if [ $((index%8)) -eq 0 ];then wait;fi
+    if [ $((index%diag_workers)) -eq 0 ];then wait;fi
     index=$((index+1))
 done
 wait
@@ -1484,7 +1539,7 @@ work=''
 held=no
 changing=no
 release_health(){
-    if [ "$held" = yes ];then rmdir /tmp/xray-smart-health.lock 2>/dev/null || true;held=no;fi
+    if [ "$held" = yes ];then smart_health_unlock;held=no;fi
 }
 finish(){
     rc=$?
@@ -1513,7 +1568,7 @@ for lock in update restore core manager-update;do
 done
 begin_change(){
     tries=0
-    while ! mkdir /tmp/xray-smart-health.lock 2>/dev/null; do
+    while ! smart_health_lock; do
         [ "$tries" -lt 15 ] || stop 'Проверка узлов занята. Повтори позже.'
         sleep 1;tries=$((tries+1))
     done
@@ -1525,9 +1580,7 @@ begin_change(){
     done
     changing=yes
 }
-has_profile(){
-    [ -f "$meta" ] || { [ -s "$ROOT/profile.json" ] && jq -e 'length>0' "$ROOT/profile.json" >/dev/null; }
-}
+has_profile(){ smart_profile_active; }
 # Never expose raw core or jq messages: these can include credentials.
 source_problem(){
     rule=$(sed -n 's/^jq:.*: XS_RULE_\([0-9]\{1,3\}\)$/\1/p' "$work/check" | head -n1)
@@ -1573,9 +1626,7 @@ prepare_profile_data(){
         break
     done
 }
-is_json(){
-    [ -s "$ROOT/profile.json" ] && jq -e '.[0].manualJSON==true' "$ROOT/profile.json" >/dev/null
-}
+is_json(){ [ "$(smart_source)" = json ]; }
 save_subscription(){
     jq -cn --rawfile links "$ROOT/links.txt" \
         --slurpfile profile "$(test -s "$ROOT/profile.json" && echo "$ROOT/profile.json" || echo /dev/null)" \
@@ -1989,8 +2040,8 @@ def rules_for($action):
 .inbounds += [range(1;$node_count+1) | {tag:("probe-ru"+tostring),listen:"127.0.0.1",port:(10840+.),protocol:"socks",settings:{auth:"noauth",udp:false}}] |
 .routing.domainStrategy="IPOnDemand" |
 .routing.rules = ([{type:"field",inboundTag:["bootstrap-dns"],outboundTag:"direct"}] + [range(1;$node_count+1) | {type:"field",inboundTag:[("probe-ru"+tostring)],outboundTag:("proxy-ru"+(("0"+tostring)[-2:]))}] +
-  rules_for("block") + rules_for("direct") + rules_for("proxy") +
-  [{type:"field",network:"tcp,udp"} + target($routes[0].fallback // "direct")]) |
+  (if $routes[0].providerOnly then [] else rules_for("block") + rules_for("direct") + rules_for("proxy") +
+  [{type:"field",network:"tcp,udp"} + target($routes[0].fallback // "direct")] end)) |
 if $node_count == 1 then del(.routing.balancers,.observatory)
 else .routing.balancers=[{tag:"auto-proxy",selector:["proxy-ru"],strategy:{type:"random"}}] | del(.observatory,.burstObservatory)
 end
@@ -2445,15 +2496,22 @@ if [ "$mode" = install ]; then
     [ -n "$offered" ] && [ "$offered" = "$pin" ] || { echo 'Версия не совпадает с ночной проверкой.'; exit 1; }
 fi
 got=no
-for via in $(smart_ports); do
+ports=$(smart_ports)
+for via in $ports; do
+    rm -f "$work/update.json"
     if smart_get "$via" --connect-timeout 4 --max-time 12 --max-filesize 4096 "$base/update.json" -o "$work/update.json" && valid_manifest; then got=yes; break; fi
 done
 [ "$got" = yes ] || { report false 'Не удалось получить данные о версии с GitHub.';exit 1; }
-version=$(jq -r .version "$work/update.json")
-digest=$(jq -r .sha256 "$work/update.json")
-sequence=$(jq -r .sequence "$work/update.json")
+read -r version digest sequence <<MANIFEST
+$(jq -r '[.version,.sha256,.sequence]|@tsv' "$work/update.json")
+MANIFEST
 current=$(cat "$ROOT/release-sequence")
-if [ "$sequence" -le "$current" ]; then report false 'Установлена актуальная версия Xray Smart.';exit 0; fi
+case "$current" in ''|*[!0-9]*) report false 'Повреждён номер установленной версии.'; exit 1;; esac
+if [ "$sequence" -lt "$current" ];then
+    report false 'Получен устаревший выпуск. Установка отменена.'
+    exit 1
+fi
+if [ "$sequence" -eq "$current" ]; then report false 'Установлена актуальная версия Xray Smart.';exit 0; fi
 if [ "$mode" != install ]; then report true "Доступна версия $version"; exit 0; fi
 if [ "$pin" != "$digest" ] || [ "$(jq -r .sequence "$offer")" != "$sequence" ] || [ "$(jq -r .version "$offer")" != "$version" ];then
     report false 'Выпуск изменился. Следующая проверка в 00:00.'
@@ -2463,13 +2521,13 @@ smart_storage_ready
 echo 'Обновление · [2/6] Загружаю установщик' > /tmp/xray-smart-job-status
 got=no
 failure='Не удалось загрузить установщик. Текущая версия сохранена.'
-for via in $(smart_ports); do
+for via in $ports; do
     rm -f "$work/install.sh"
     if smart_get "$via" --connect-timeout 5 --max-time 45 --max-filesize 1048576 "$base/install.sh" -o "$work/install.sh"; then
         echo 'Обновление · [3/6] Проверяю SHA-256' > /tmp/xray-smart-job-status
         if [ "$(sha256sum "$work/install.sh" | cut -d ' ' -f1)" != "$pin" ]; then
             failure='SHA-256 установщика не совпадает. Установка отменена.'
-            continue
+            break
         fi
         sh -n "$work/install.sh" || { failure='Ошибка синтаксиса установщика. Установка отменена.'; break; }
         got=yes
@@ -2478,16 +2536,22 @@ for via in $(smart_ports); do
 done
 [ "$got" = yes ] || { report true "$failure"; exit 1; }
 echo 'Обновление · [4/6] SHA-256 совпадает. Сохраняю настройки' > /tmp/xray-smart-job-status
+sh -n "$SYSTEM/installer.sh" || { report true 'Не удалось проверить установщик для отката.'; exit 1; }
 cp "$SYSTEM/installer.sh" "$work/previous.sh"
+old_sha=$(sha256sum "$work/previous.sh" | cut -d ' ' -f1)
 if XRAY_LUCI_UPDATE=1 XRAY_SMART_UPDATER=1 sh "$work/install.sh" repair-components &&
    [ "$(cat "$ROOT/version")" = "$version" ] &&
    [ "$(sha256sum "$SYSTEM/installer.sh" | cut -d ' ' -f1)" = "$pin" ]; then
     echo "$sequence" > "$ROOT/release-sequence"
     report false "Установлена версия $version · SHA-256 совпадает"
 else
-    XRAY_SMART_ROLLBACK=1 XRAY_SMART_UPDATER=1 sh "$work/previous.sh" repair-components || true
-    echo "$current" > "$ROOT/release-sequence"
-    report false 'Ошибка обновления. Выполнена попытка отката. Проверь службу.'
+    if XRAY_SMART_ROLLBACK=1 XRAY_SMART_UPDATER=1 sh "$work/previous.sh" repair-components &&
+       [ "$(sha256sum "$SYSTEM/installer.sh" | cut -d ' ' -f1)" = "$old_sha" ]; then
+        echo "$current" > "$ROOT/release-sequence"
+        report false 'Ошибка обновления. Возвращён прежний установщик. Проверь службу.'
+    else
+        report false 'Не удалось подтвердить откат. Проверь службу и запусти диагностику.'
+    fi
     exit 1
 fi
 XRAY_GITHUB
@@ -2633,7 +2697,7 @@ lan=direct
 if nft list chain ip xray_smart lan >/dev/null 2>&1; then
     if [ "$running" != true ] || [ "$enabled" != true ]; then
         lan=held
-    elif nft list chain ip6 xray_smart lan >/dev/null 2>&1; then
+    elif nft list chain ip6 xray_smart lan >/dev/null 2>&1 && smart_policy_ready; then
         lan=intercept
         intercept=true
     else
@@ -2654,7 +2718,7 @@ fi
 count=$(awk 'NF {n++} END {print n+0}' "$ROOT/links.txt")
 i=1
 : > "$work/pauses"
-if [ -s /tmp/xray-smart-pauses ];then
+if [ "${1:-}" != brief ] && [ -s /tmp/xray-smart-pauses ];then
     smart_now=$(date +%s)
     if ! awk -v n="$smart_now" '$2>n{ok=1;exit}END{exit !ok}' /tmp/xray-smart-pauses;then smart_now=0;fi
 else smart_now=0;fi
@@ -2672,10 +2736,11 @@ if [ -s "$ROOT/github-offer.json" ]; then
         github=$(cat /tmp/xray-smart-github.json)
     fi
 fi
-submode=false
-if [ -f "$ROOT/subscription.json" ] || { [ -s "$ROOT/profile.json" ] && jq -e 'length>0' "$ROOT/profile.json" >/dev/null; }; then submode=true;fi
-jsonmode=false
-if [ ! -f "$ROOT/subscription.json" ] && [ -s "$ROOT/profile.json" ] && jq -e '.[0].manualJSON==true' "$ROOT/profile.json" >/dev/null;then jsonmode=true;submode=false;fi
+submode=false;jsonmode=false
+case "$(smart_source)" in
+    subscription) submode=true ;;
+    json) jsonmode=true ;;
+esac
 jq -n --argjson manualJSON "$jsonmode" --argjson subscription "$submode" --argjson github "$github" --slurpfile pauses "$work/pauses" --argjson active "$active" --slurpfile stats "$work/stats.json" --rawfile probes "$work/probes.txt" \
     --argjson count "$count" --argjson running "$running" --argjson enabled "$enabled" \
     --arg lan "$lan" --argjson intercept "$intercept" --argjson degraded "$degraded" --argjson busy "$busy" \
@@ -2955,7 +3020,7 @@ esac
 XRAY_BACKUP
     cat > "$SYSTEM/endpoints.sh" <<'XRAY_ENDPOINTS'
 #!/bin/sh
-# Exempt only TCP endpoints from configured VLESS outbounds, not whole devices.
+# Exempt only matching TCP/UDP endpoints from configured VLESS outbounds, not whole devices.
 set -eu
 . /usr/libexec/xray-smart/runtime.sh
 ROOT=/etc/xray-smart
@@ -2963,12 +3028,16 @@ CACHE=/tmp/xray-smart-endpoints
 [ ! -L "$CACHE" ] || exit 1
 mkdir -p "$CACHE";chmod 700 "$CACHE"
 now=$(date +%s)
+# Cache only the fingerprint. Expiring VPN exceptions invalidate it early.
+fingerprint=$(sha256sum "$ROOT/config.json" "$ROOT/exclusions.json") || exit 1
+if [ -s "$CACHE/stamp" ] && [ -f "$CACHE/4.nft" ] && [ -f "$CACHE/6.nft" ] &&
+   read -r since expires < "$CACHE/stamp" && [ "$now" -ge "$since" ] && [ "$now" -lt "$expires" ] &&
+   [ "$(cat "$CACHE/fingerprint" 2>/dev/null)" = "$fingerprint" ];then exit 0;fi
 key=$(jq -c --argjson now "$now" --slurpfile bypass "$ROOT/exclusions.json" '[.outbounds[]?|select(.protocol=="vless")|(.streamSettings.network // "tcp") as $net|(.settings.vnext // [.settings])[]|{host:.address,port:.port,proto:(if ($net=="quic" or $net=="kcp" or $net=="mkcp" or $net=="hysteria") then "udp" else "tcp" end)}] + [$bypass[0][]?|select((.until==0 or .until>$now) and (.id|startswith("vpn:")))|.id|split(":")|{proto:.[1],host:.[2],port:(.[3]|tonumber)}]|unique' /etc/xray-smart/config.json)
 printf '%s' "$key" | jq -e 'length>0 and length<=128 and all(.[];
  (.proto=="tcp" or .proto=="udp") and (.host|type=="string" and length>0 and length<=253 and (explode|all(.[]; (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122) or .==45 or .==46 or .==58))) and
  (.port|type=="number" and .==floor and .>=1 and .<=65535))' >/dev/null
-saved=$(cat "$CACHE/key" 2>/dev/null || true);last=$(cat "$CACHE/last" 2>/dev/null || echo 0)
-if [ "$saved" = "$key" ] && [ "$now" -ge "$last" ] && [ $((now-last)) -lt 60 ] && [ -f "$CACHE/4.nft" ] && [ -f "$CACHE/6.nft" ];then exit 0;fi
+saved=$(cat "$CACHE/key" 2>/dev/null || true)
 if ! mkdir "$CACHE/lock" 2>/dev/null;then
     [ "$saved" = "$key" ] && [ -f "$CACHE/4.nft" ] && [ -f "$CACHE/6.nft" ] && exit 0
     exit 1
@@ -3008,8 +3077,14 @@ if jq -e 'length==0' "$work/addresses.json" >/dev/null; then exit 1;fi
 # even if a DNS refresh or manager restart changes the endpoint address set.
 jq -r '.[]|select(.ip|contains(":")|not)|"  ip daddr \(.ip) \(.proto) dport \(.port) ct mark set ct mark | 0x20000000 counter return"' "$work/addresses.json" > "$work/4.nft"
 jq -r '.[]|select(.ip|contains(":"))|"  ip6 daddr \(.ip) \(.proto) dport \(.port) ct mark set ct mark | 0x20000000 counter return"' "$work/addresses.json" > "$work/6.nft"
+expires=$(jq -r --argjson now "$now" '[$now+60, (.[]?|select(.until>$now and (.id|startswith("vpn:")))|.until)]|min' "$ROOT/exclusions.json")
+[ "$fingerprint" = "$(sha256sum "$ROOT/config.json" "$ROOT/exclusions.json")" ] || exit 1
+rm -f "$CACHE/stamp"
 for file in addresses.json 4.nft 6.nft;do mv "$work/$file" "$CACHE/$file";done
 printf '%s' "$key" > "$CACHE/key";printf '%s\n' "$now" > "$CACHE/last"
+printf '%s' "$fingerprint" > "$CACHE/fingerprint"
+printf '%s %s\n' "$now" "$expires" > "$work/stamp"
+mv "$work/stamp" "$CACHE/stamp"
 XRAY_ENDPOINTS
     chmod 700 "$SYSTEM/endpoints.sh"
     cat > "$SYSTEM/health-settings.uc" <<'XRAY_HEALTH_SETTINGS'
@@ -3058,7 +3133,7 @@ for lock in manager-update restore update core; do
 done
 [ -f "$ROOT/enabled" ] || abort_check 'Сначала включи Xray.'
 tries=0
-while ! mkdir /tmp/xray-smart-health.lock 2>/dev/null; do
+while ! smart_health_lock; do
  [ "$manual$forced" != 00 ] || exit 0
  if [ "$tries" -ge 15 ];then
   echo 'Проверка занята. Действующие правила сохранены.'
@@ -3067,10 +3142,16 @@ while ! mkdir /tmp/xray-smart-health.lock 2>/dev/null; do
  tries=$((tries+1)); sleep 1
 done
 work=''
-trap 'rm -rf "$work";rmdir /tmp/xray-smart-health.lock 2>/dev/null || true' EXIT
+trap 'rm -rf "$work";smart_health_unlock' EXIT
 trap 'exit 1' HUP INT TERM
 work=$(mktemp -d /tmp/xray-smart-health.XXXXXX)
-smart_running || { sleep 1; smart_running || { smart_detach;abort_check 'Служба остановлена.'; }; }
+# A missing ubus response is not evidence that the tunnel failed.
+smart_running || { sleep 1; smart_running || {
+ if ubus call service list '{"name":"xray-smart"}' 2>/dev/null | jq -e '.["xray-smart"].instances.main.running == false' >/dev/null 2>&1;then
+  smart_detach;abort_check 'Служба остановлена.'
+ fi
+ abort_check 'Статус Xray недоступен. Действующие правила сохранены.'
+}; }
 setting(){ jq -r --arg key "$1" --argjson default "$2" '.[$key] // $default' "$ROOT/health-settings.json" 2>/dev/null || echo "$2"; }
 now=$(date +%s);next=0
 [ ! -s /tmp/xray-smart-health-next ] || read -r next < /tmp/xray-smart-health-next || next=0
@@ -3079,9 +3160,9 @@ refresh_fw(){
  sh /usr/libexec/xray-smart/endpoints.sh || return 1
  hash=$({ ucode /usr/libexec/xray-smart/devices.uc rules 4 2>/dev/null;ucode /usr/libexec/xray-smart/devices.uc rules 6 2>/dev/null;cat /tmp/xray-smart-endpoints/4.nft /tmp/xray-smart-endpoints/6.nft; } | sha256sum | cut -d ' ' -f1)
  saved=$(cat /tmp/xray-smart-exclusions-active 2>/dev/null || true)
- if [ "$hash" != "$saved" ] || ! nft list chain ip xray_smart lan >/dev/null 2>&1 || ! nft list chain ip6 xray_smart lan >/dev/null 2>&1;then sh "$ROOT/firewall.sh";fi
+ if [ "$hash" != "$saved" ] || ! nft list chain ip xray_smart lan >/dev/null 2>&1 || ! nft list chain ip6 xray_smart lan >/dev/null 2>&1 || ! smart_policy_ready;then XRAY_EXCLUSIONS_ONLY=1 sh "$ROOT/firewall.sh";fi
 }
-if [ -f "$ROOT/subscription.json" ] || { [ -s "$ROOT/profile.json" ] && jq -e 'length>0' "$ROOT/profile.json" >/dev/null; }; then
+if smart_profile_active; then
  [ "$manual" = 0 ] && [ "$target" = 0 ] || abort_check 'Выбор ключа доступен только в режиме VLESS.'
  last=$(cat /tmp/xray-smart-sub-fw 2>/dev/null || echo 0)
  if [ "$forced" != 1 ] && [ "$now" -ge "$last" ] && [ $((now-last)) -lt 15 ];then exit 0;fi
@@ -3172,7 +3253,7 @@ apply(){
 best_ready(){
  best=0;delay=2147483647;i=1
  while [ "$i" -le "$count" ];do
-  if [ -f "$work/value-$i" ];then value=$(cat "$work/value-$i");if [ "$value" -lt "$delay" ];then best=$i;delay=$value;fi;fi
+  if [ -f "$work/value-$i" ];then read -r value < "$work/value-$i";if [ "$value" -lt "$delay" ];then best=$i;delay=$value;fi;fi
   i=$((i+1))
  done
  [ "$best" -gt 0 ]
@@ -3259,7 +3340,7 @@ if best_ready || [ "$current_ok" = yes ];then
  logger -t xray-smart 'Usable node, failed to apply selection. Retaining interception.'
  exit 1
 fi
-if [ "$pid" = "$oldpid" ] && [ "$current" -gt 0 ] && nft list table ip xray_smart >/dev/null 2>&1;then
+if nft list table ip xray_smart >/dev/null 2>&1;then
  if [ ! -f /tmp/xray-smart-miss ];then
   touch /tmp/xray-smart-miss
   echo 0 > /tmp/xray-smart-health-next
@@ -3491,7 +3572,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261223-v58';
+var UI_VERSION='20261223-v59';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -4349,8 +4430,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
-    printf '%s\n' '20261223-v58' > "$ROOT/version"
-    echo 2026122358 > "$ROOT/release-sequence"
+    printf '%s\n' '20261223-v59' > "$ROOT/version"
+    echo 2026122359 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -4390,7 +4471,7 @@ FW=$ROOT/firewall.sh
 LINKS=$ROOT/links.txt
 case "${1:-}" in
     add-link|set-link|delete-link)
-        if [ -f "$ROOT/subscription.json" ] || { [ -s "$ROOT/profile.json" ] && jq -e 'length>0' "$ROOT/profile.json" >/dev/null; }; then
+        if smart_profile_active; then
             LINKS=$ROOT/manual-links.txt
             if [ ! -f "$LINKS" ]; then umask 077; : > "$LINKS"; fi
         fi ;;
@@ -4398,10 +4479,7 @@ esac
 CONF=/etc/xray-smart/config.json
 
 disable() {
-    nft delete table ip xray_smart 2>/dev/null || true
-    nft delete table ip6 xray_smart 2>/dev/null || true
-    ip rule del pref 167 2>/dev/null || true
-    ip -6 rule del pref 167 2>/dev/null || true
+    smart_detach
     rm -f "$ROOT/enabled"
     rm -f "$ROOT/degraded" "/tmp/xray-smart-healthy"
     /etc/init.d/xray-smart disable 2>/dev/null || true
@@ -4512,8 +4590,7 @@ set_link_file() {
         line_number=$((line_number+1))
     done < "$LINKS" > "$tmp"
     original=$(sed -n "${index}p" "$LINKS")
-    if [ "${original%%#*}" = "${link%%#*}" ] && [ ! -f "$ROOT/subscription.json" ] &&
-       ! { [ -s "$ROOT/profile.json" ] && jq -e 'length>0' "$ROOT/profile.json" >/dev/null; }; then
+    if [ "${original%%#*}" = "${link%%#*}" ] && ! smart_profile_active; then
         chmod 600 "$tmp"
         mv "$tmp" "$LINKS"
         return 0
@@ -4550,7 +4627,8 @@ delete_link() {
 }
 
 set_categories() {
-    [ ! -f "$ROOT/subscription.json" ] || { echo 'Маршруты доступны в режиме VLESS.';return 1; }
+    source_mode=$(smart_source) || return 1
+    [ "$source_mode" != subscription ] || { echo 'Маршруты доступны в режиме ручных ключей.';return 1; }
     smart_storage_ready || return 1
     source=$1
     [ ! -d /tmp/xray-smart-restore.lock ] || { echo 'Идёт восстановление бэкапа.'; return 1; }
@@ -4561,7 +4639,7 @@ set_categories() {
     if ! ucode "$SYSTEM/routes.uc" normalize "$source" "$candidate"; then rm -f "$candidate"; return 1; fi
     local_check=$(mktemp -d /tmp/xray-smart-local-routes.XXXXXX)
     mixed=''
-    if [ -s "$ROOT/profile.json" ] && jq -e '.[0].manualJSON==true' "$ROOT/profile.json" >/dev/null;then mixed=mixed;fi
+    if [ "$source_mode" = json ];then mixed=mixed;fi
     ucode "$SYSTEM/routes.uc" categories "$candidate" "$local_check/categories.json" "$mixed"
     missing=no
     for kind in geosite geoip; do
@@ -4594,8 +4672,8 @@ set_categories() {
 
 reset_settings() {
     smart_storage_ready
-    mkdir /tmp/xray-smart-health.lock 2>/dev/null || return 1
-    trap 'rmdir /tmp/xray-smart-health.lock 2>/dev/null || true' EXIT
+    smart_health_lock || return 1
+    trap 'smart_health_unlock' EXIT
     ucode "$SYSTEM/health-settings.uc" defaults > "$ROOT/health-settings.json.new"
     disable
     mv "$ROOT/health-settings.json.new" "$ROOT/health-settings.json"
@@ -4618,12 +4696,12 @@ done
 set_exclusions() {
     smart_storage_ready || return 1
     tries=0
-    while ! mkdir /tmp/xray-smart-health.lock 2>/dev/null;do
+    while ! smart_health_lock;do
         [ "$tries" -lt 30 ] || return 1
         tries=$((tries+1));sleep 1
     done
     tmp=''
-    trap 'rm -rf "$tmp";rmdir /tmp/xray-smart-health.lock 2>/dev/null || true' EXIT
+    trap 'rm -rf "$tmp";smart_health_unlock' EXIT
     tmp=$(mktemp -d /tmp/xray-smart-exclusions.XXXXXX)
     ucode "$SYSTEM/devices.uc" validate "$1" "$tmp/new"
     cp "$ROOT/exclusions.json" "$tmp/old"
@@ -4894,8 +4972,8 @@ uninstall() {
     nft delete table ip6 xray_smart 2>/dev/null || true
     nft delete table ip xray_only 2>/dev/null || true
     nft delete table ip6 xray_only 2>/dev/null || true
-    ip rule del pref 167 2>/dev/null || true
-    ip -6 rule del pref 167 2>/dev/null || true
+    ip rule del pref 167 fwmark 0x67 lookup 167 2>/dev/null || true
+    ip -6 rule del pref 167 fwmark 0x67 lookup 167 2>/dev/null || true
     ip rule del pref 166 2>/dev/null || true
     ip -6 rule del pref 166 2>/dev/null || true
     uci -q delete firewall.xray_smart || true

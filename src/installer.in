@@ -1,0 +1,849 @@
+#!/bin/sh
+# Xray Smart Attribution License 1.0
+#
+# Copyright (c) 2026 @mynameisvyach
+# https://github.com/mynameisvyach/Xray-Smart
+#
+# Permission is granted free of charge to use, copy, modify, distribute,
+# sublicense and sell this software, including as part of a commercial
+# product or hosted service, subject to the following conditions.
+#
+# 1. Keep this copyright notice and the complete license in all copies
+#    and substantial portions of the software, including modified versions.
+#
+# 2. When using the software, retain the following visible credit in its
+#    user interface. If the software is used without a user interface,
+#    keep the credit in its documentation or command-line help.
+#
+#    Xray Smart by @mynameisvyach
+#    https://github.com/mynameisvyach/Xray-Smart
+#
+#    A clickable link on the author's name to the project satisfies the
+#    URL requirement. For products or services offered to others, the
+#    credit must be accessible to their users. Private use does not
+#    require a public announcement or disclosure of network details.
+#
+# 3. Identify modified versions as modified. Do not imply endorsement by
+#    the original author.
+#
+# This license covers the original Xray Smart code only. Third-party
+# components and data remain subject to their own licenses.
+#
+# THE SOFTWARE IS PROVIDED AS IS, WITHOUT WARRANTY OF ANY KIND, EXPRESS
+# OR IMPLIED, INCLUDING MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE
+# AND NON-INFRINGEMENT. TO THE FULL EXTENT PERMITTED BY LAW, THE AUTHORS
+# AND COPYRIGHT HOLDERS ARE NOT LIABLE FOR ANY CLAIM, DAMAGE OR OTHER
+# LIABILITY ARISING FROM THE SOFTWARE OR ITS USE.
+# https://github.com/mynameisvyach/Xray-Smart — see LICENSE for attribution terms.
+set -eu
+umask 077
+ROOT=/etc/xray-smart
+SYSTEM=/usr/libexec/xray-smart
+CONF=/etc/xray-smart/config.json
+
+
+remove_old_agent() {
+    if [ -x /etc/init.d/xray-smart-agent ]; then
+        /etc/init.d/xray-smart-agent disable >/dev/null 2>&1 || true
+        /etc/init.d/xray-smart-agent stop >/dev/null 2>&1 || true
+        if ubus call service list '{"name":"xray-smart-agent"}' 2>/dev/null |
+           jq -e 'any(.["xray-smart-agent"].instances[]?; .running==true)' >/dev/null; then
+            fail 'Не удалось остановить старый агент. Перезагрузи роутер и повтори обновление.'
+        fi
+    fi
+    rm -f /etc/rc.d/S98xray-smart-agent /etc/rc.d/K08xray-smart-agent
+    rm -f /etc/init.d/xray-smart-agent /tmp/xray-smart-control-core /tmp/xray-smart-control-transport
+    rm -f "$SYSTEM/control.sh" "$SYSTEM/control-network.sh" "$SYSTEM/control-settings.uc" "$SYSTEM/control-loop.sh" \
+        "$SYSTEM/remote-action.sh" "$SYSTEM/terminal.sh" "$SYSTEM/terminal-worker.sh" "$SYSTEM/manager-update.sh"
+    rm -f "$ROOT/control.json" "$ROOT/control-auth.json" "$ROOT/control-sequence" "$ROOT/control-sequence.new" \
+        "$ROOT/control-inflight.json" "$ROOT/control-result.json" "$ROOT/control-result.json.new" \
+        "$ROOT/update-channel.json" "$ROOT/update-public.pem" "$ROOT/manager-update-status.json"
+}
+fail() { echo "ОШИБКА: $*" >&2; exit 1; }
+
+progress() {
+    printf '%s\n' "$*"
+    if [ "${XRAY_LUCI_UPDATE:-0}" = 1 ]; then
+        printf 'Обновление · %s\n' "$*" > /tmp/xray-smart-job-status
+    fi
+}
+
+pkg_setup() (
+    command -v apk >/dev/null 2>&1 || fail 'Для установщика нужен OpenWrt 25.12 с apk.'
+    missing=''
+    command -v xray >/dev/null 2>&1 || missing="$missing xray-core"
+    command -v nft >/dev/null 2>&1 || missing="$missing nftables-json"
+    command -v ip >/dev/null 2>&1 || missing="$missing ip-full"
+    command -v jq >/dev/null 2>&1 || missing="$missing jq"
+    command -v curl >/dev/null 2>&1 || missing="$missing curl"
+    command -v ucode >/dev/null 2>&1 || missing="$missing ucode"
+    apk info -e ucode-mod-fs >/dev/null 2>&1 || missing="$missing ucode-mod-fs"
+    apk info -e rpcd-mod-ucode >/dev/null 2>&1 || missing="$missing rpcd-mod-ucode"
+    command -v fw4 >/dev/null 2>&1 || missing="$missing firewall4"
+    new_web=no
+    if ! apk info -e luci-base >/dev/null 2>&1; then
+        if [ -x /etc/init.d/nginx ] || [ -x /etc/init.d/lighttpd ]; then
+            missing="$missing luci-base luci-mod-admin-full luci-theme-bootstrap"
+        else
+            missing="$missing luci-light"
+            if [ ! -x /etc/init.d/uhttpd ]; then new_web=yes; fi
+        fi
+    fi
+    apk info -e kmod-nft-tproxy >/dev/null 2>&1 || missing="$missing kmod-nft-tproxy"
+    apk info -e kmod-nft-socket >/dev/null 2>&1 || missing="$missing kmod-nft-socket"
+    if ! apk info -e dnsmasq >/dev/null 2>&1 && ! apk info -e dnsmasq-full >/dev/null 2>&1; then
+        missing="$missing dnsmasq-full"
+    fi
+    # All installer jobs hold the manager lock. Remove interrupted package downloads only.
+    for stale in /tmp/xray-smart-apks.??????; do
+        if [ -d "$stale" ] && [ ! -L "$stale" ]; then rm -rf "$stale"; fi
+    done
+    [ -n "$missing" ] || { echo 'Все необходимые пакеты установлены.'; return 0; }
+    echo "Скачиваю недостающие пакеты до изменения настроек:$missing"
+    if [ -f "$SYSTEM/runtime.sh" ]; then . "$SYSTEM/runtime.sh"; fi
+    if ! command -v smart_apk >/dev/null; then smart_apk() { apk "$@"; }; fi
+    echo 'Обновляю индексы apk…'
+    smart_apk update || fail 'Не удалось получить индексы пакетов. Проверь DNS и интернет.'
+    smart_apk add --simulate $missing || fail 'Зависимости не подходят этому роутеру. Проверь репозитории apk.'
+    echo 'Устанавливаю зависимости…'
+    smart_apk add $missing || fail 'Установка зависимостей не завершилась.'
+    if [ "$new_web" = yes ]; then
+        /etc/init.d/uhttpd enable && /etc/init.d/uhttpd start || fail 'Не удалось запустить веб-интерфейс LuCI.'
+    fi
+)
+
+ensure_assets() {
+    mkdir -p "$ROOT/geo"
+    # Generated templates are refreshed on upgrades; user links remain untouched.
+    cat > "$ROOT/base-geo.json" <<'XRAY_BASE_GEO'
+# @include routing/base.json
+XRAY_BASE_GEO
+    cat > "$ROOT/default-routes.json" <<'XRAY_ROUTES_DEFAULT'
+# @include routing/defaults.json
+XRAY_ROUTES_DEFAULT
+    if [ ! -s "$ROOT/routes.json" ]; then
+        if [ -s "$ROOT/categories.json" ]; then
+            ucode "$SYSTEM/routes.uc" normalize "$ROOT/categories.json" "$ROOT/routes.json"
+        else
+            cp "$ROOT/default-routes.json" "$ROOT/routes.json"
+        fi
+    fi
+    for kind in geosite geoip; do
+        [ -f "$ROOT/$kind-catalog.json" ] || printf '[]\n' > "$ROOT/$kind-catalog.json"
+    done
+
+}
+
+ensure_links() {
+    if grep -q '^vless://' "$ROOT/links.txt" 2>/dev/null; then
+        chmod 600 "$ROOT/links.txt"
+        [ -z "$(tail -c 1 "$ROOT/links.txt")" ] || printf '\n' >> "$ROOT/links.txt"
+        return 0
+    fi
+    [ ! -s "$ROOT/links.txt" ] || ! grep -q "[^[:space:]]" "$ROOT/links.txt" || fail "Проверь links.txt"
+    : > "$ROOT/links.txt"
+    chmod 600 "$ROOT/links.txt"
+
+}
+
+param() {
+    rest="&$query"
+    case "$rest" in
+      *"&$1="*) rest=${rest#*"&$1="}; value=${rest%%&*} ;;
+      *) value='' ;;
+    esac
+}
+get_param() { param "$1"; printf '%s' "$value"; }
+
+decode_transport_field() {
+    get_param "$1" | LC_ALL=C awk '
+    BEGIN {hex="0123456789ABCDEF"}
+    { for(i=1;i<=length($0);i++){
+        c=substr($0,i,1)
+        if(c=="%"){
+            if(i+2>length)exit 1
+            a=index(hex,toupper(substr($0,++i,1)))-1
+            b=index(hex,toupper(substr($0,++i,1)))-1
+            n=16*a+b
+            if(a<0||b<0||n<32||n==127)exit 1
+            c=sprintf("%c",n)
+        }
+        if(c~/[[:cntrl:]]/)exit 1
+        printf "%s",c
+    }}'
+}
+
+node_json() {
+    index=$1
+    link=$2
+    case "$link" in vless://*@*'?'*) ;; *) fail "Некорректная VLESS-ссылка №$index";; esac
+    url=${link#vless://}
+    uuid=${url%%@*}
+    url=${url#*@}
+    endpoint=${url%%\?*}
+    query=${url#*\?}
+    query=${query%%\#*}
+    host=${endpoint%:*}
+    port=${endpoint##*:}
+    param sni; sni=$value
+    param pbk; pbk=$value
+    param fp; fp=$value
+    param sid; sid=$value
+    if [ -z "$sid" ];then param shortId;sid=$value;fi
+    param flow; flow=$value
+    param security; security=$value
+    param type; transport=$value
+    param encryption; encryption=$value
+    path='';authority='';stream_mode=''
+    case "$transport" in
+      tcp|raw|'') transport=tcp;;
+      ws|grpc|httpupgrade|xhttp)
+        [ -z "$flow" ] || fail "Узел $index: Vision требует TCP."
+        if [ "$transport" = grpc ];then
+            path=$(decode_transport_field serviceName) || fail "Узел $index: проверь serviceName."
+            authority=$(decode_transport_field authority) || fail "Узел $index: проверь authority."
+        else
+            path=$(decode_transport_field path) || fail "Узел $index: проверь path."
+            authority=$(decode_transport_field host) || fail "Узел $index: проверь host."
+        fi
+        param mode; stream_mode=$value
+        case "$stream_mode" in ''|auto|multi|gun|stream-one|stream-up|packet-up) ;; *) fail "Узел $index: неизвестный mode.";;esac
+        ;;
+      *) fail "Узел $index: неподдерживаемый транспорт.";; esac
+    case "$security" in tls|reality) ;; *) fail "Узел $index: требуется TLS или Reality.";; esac
+    case "$flow" in xtls-rprx-vision|'') ;; *) fail "Узел $index: неизвестный flow.";; esac
+    [ "${encryption:-none}" = none ] || fail "Узел $index: неизвестное шифрование."
+    if [ "$security" = tls ];then
+        sni=${sni:-$host}
+        pbk='';sid=''
+    fi
+    fp=${fp:-chrome}
+    [ "${#uuid}" = 36 ] || fail "Узел $index: неверный UUID"
+    case "$uuid" in *[!a-fA-F0-9-]*) fail "Узел $index: неверный UUID";;esac
+    case "$host" in ''|-*|*[!a-zA-Z0-9.-]*) fail "Узел $index: неверное имя сервера";;esac
+    case "$port" in ''|*[!0-9]*|??????*) fail "Узел $index: неверный порт";;esac
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || fail "Узел $index: неверный порт"
+    case "$sni" in ''|*[!a-zA-Z0-9.-]*) fail "Узел $index: неверный SNI";;esac
+    if [ "$security" != tls ];then
+        case "$pbk" in ''|*[!a-zA-Z0-9_-]*) fail "Узел $index: неверный publicKey";;esac
+    fi
+    case "$fp" in ''|*[!a-zA-Z0-9_-]*) fail "Узел $index: неверный fingerprint";;esac
+    case "$sid" in *[!a-fA-F0-9]*) fail "Узел $index: неверный shortId";;esac
+    jq -cn --arg net "$transport" --arg path "$path" --arg authority "$authority" --arg mode "$stream_mode" \
+       --arg security "$security" --arg index "$index" --arg host "$host" --arg port "$port" \
+       --arg uuid "$uuid" --arg flow "$flow" --arg sni "$sni" \
+       --arg pbk "$pbk" --arg fp "$fp" --arg sid "$sid" '
+      {tag:("proxy-ru" + (("0"+$index)[-2:])),protocol:"vless",
+       settings:{address:$host,port:($port|tonumber),id:$uuid,encryption:"none",flow:$flow},
+       streamSettings:({network:$net,security:$security,sockopt:{mark:2,domainStrategy:"ForceIPv4"}} +
+          (if $net=="grpc" then {grpcSettings:{serviceName:$path,authority:$authority,multiMode:($mode=="multi")}}
+           elif $net=="ws" then {wsSettings:{path:$path,host:$authority}}
+           elif $net=="httpupgrade" then {httpupgradeSettings:{path:$path,host:$authority}}
+           elif $net=="xhttp" then {xhttpSettings:{path:$path,host:$authority,mode:(if $mode=="" then "auto" else $mode end)}}
+           else {} end) +
+          (if $security=="tls" then {tlsSettings:{serverName:$sni,fingerprint:$fp}}
+           else {realitySettings:{serverName:$sni,fingerprint:$fp,publicKey:$pbk,shortId:$sid}} end))}'
+}
+
+validate_links() {
+    linkfile=$1
+    [ -s "$linkfile" ] || fail 'Нет VLESS-ссылок в бэкапе.'
+    node_count=$(awk 'END {print NR+0}' "$linkfile")
+    [ "$node_count" -ge 1 ] && [ "$node_count" -le 64 ] ||
+        fail 'Бэкап должен содержать от 1 до 64 VLESS-ссылок.'
+    i=1
+    while IFS= read -r link || [ -n "$link" ]; do
+        [ -n "$link" ] || fail "Пустая ссылка №$i"
+        node_json "$i" "$link" >/dev/null
+        i=$((i+1))
+    done < "$linkfile"
+}
+
+candidate() (
+    . "$SYSTEM/runtime.sh"
+    linkfile=$1
+    routefile=$2
+    assets=$3
+    output=$4
+    fallback=${5:-no}
+    [ -s "$linkfile" ] || fail 'Нет ключей.'
+    work=$(mktemp -d /tmp/xray-smart-render.XXXXXX)
+    trap 'rm -rf "$work"' EXIT
+    trap 'exit 1' INT TERM HUP
+    profile=${XRAY_PROFILE_FILE:-$ROOT/profile.json}
+    if [ -n "${XRAY_PROFILE_FILE:-}" ];then source_mode=$(smart_source "$profile") || return 1
+    else source_mode=$(smart_source) || return 1;fi
+    case "$source_mode" in
+        subscription) echo '{"providerOnly":true}' > "$work/routes.json" ;;
+        keys|json)
+            ucode "$SYSTEM/routes.uc" normalize "$routefile" "$work/routes.json" || return 1
+            if [ "$source_mode" = json ]; then
+                jq '.manualJSON=true' "$work/routes.json" > "$work/mixed" && mv "$work/mixed" "$work/routes.json" || return 1
+            fi ;;
+        *) return 1 ;;
+    esac
+    nodes="$work/nodes.jsonl"
+    : > "$nodes"
+    i=1
+    while IFS= read -r link || [ -n "$link" ]; do
+        [ "$i" -le 64 ] || fail "Более 64 узлов"
+        node_json "$i" "$link" >> "$nodes" || { rm -rf "$work"; return 1; }
+        i=$((i+1))
+    done < "$linkfile"
+    has_geo=true
+    [ "$fallback" != yes ] || has_geo=false
+    if ! jq -c --slurpfile nodes "$nodes" --slurpfile routes "$work/routes.json" \
+        --argjson node_count "$((i-1))" --argjson has_geo "$has_geo" --arg assets "$assets" \
+        -f "$SYSTEM/routing.jq" "$ROOT/base-geo.json" > "$output"; then
+        rm -rf "$work"; return 1
+    fi
+    # Legacy subscriptions without rules used an empty array, also found in manual backups.
+    if [ -z "${XRAY_PROFILE_FILE:-}" ] && [ -f "$ROOT/subscription.json" ] &&
+        { [ ! -s "$profile" ] || jq -e '.==[]' "$profile" >/dev/null; }; then
+        echo '[{"defaultSlot":1,"strategy":"AsIs"}]' > "$work/legacy"
+        profile=$work/legacy
+    fi
+    dnsfile=${XRAY_DNS_FILE:-$ROOT/dns.json}
+    XS_DNS='{}'
+    if [ -s "$dnsfile" ]; then
+        XS_DNS=$(cat "$dnsfile")
+        if [ ! -s "$profile" ];then echo '[]' > "$work/none";profile=$work/none;fi
+    fi
+    if [ -s "$profile" ]; then
+        XS_DNS="$XS_DNS" jq -ce --argjson count "$((i-1))" --slurpfile profile "$profile" -f "$SYSTEM/profile.jq" "$output" > "$work/profiled" &&
+            mv "$work/profiled" "$output" || { rm -rf "$work";return 1; }
+    fi
+    chmod 600 "$output"
+)
+
+render() (
+    . "$SYSTEM/runtime.sh"
+    smart_storage_ready || return 1
+    ensure_assets
+    selected_file=${2:-$ROOT/routes.json}
+    fallback=no
+    if [ ! -f "$ROOT/geo/geosite.dat" ] && [ ! -f "$ROOT/geo/geoip.dat" ]; then
+        fallback=yes
+        echo 'DAT ещё не загружены: временно действуют только собственные домены и IP.'
+    fi
+    if [ -f "$ROOT/pending-routes.json" ] && [ "$selected_file" = "$ROOT/routes.json" ] && cmp -s "$selected_file" "$ROOT/pending-routes.json"; then fallback=yes; fi
+    stage=$(mktemp -d /tmp/xray-smart-config.XXXXXX)
+    trap 'rm -rf "$stage"' EXIT
+    trap 'exit 1' HUP INT TERM
+    CANDIDATE=$stage/next.json
+    candidate "$1" "$selected_file" "$ROOT/geo/" "$CANDIDATE" "$fallback" || fail 'Сборка конфигурации не удалась.'
+    if [ -f "$CONF" ] && cmp -s "$CONF" "$CANDIDATE" && smart_running && [ "${XRAY_SMART_UPDATER:-0}" != 1 ];then exit 0;fi
+    GOMAXPROCS=1 XRAY_LOCATION_ASSET="$ROOT/geo" /usr/bin/xray run -test -c "$CANDIDATE" || {
+        rc=$?
+        echo "XRAY_TEST_RC=$rc" >&2
+        fail 'Новый конфиг не прошёл проверку; прежний сохранён.'
+    }
+    if [ -f "$CONF" ] && cmp -s "$CONF" "$CANDIDATE";then exit 0;fi
+    [ ! -f "$CONF" ] || cp -p "$CONF" "$stage/current.json"
+    mv "$CANDIDATE" "$CONF"
+    # A manager update applies service and config changes in one reload.
+    if [ "${3:-}" != staged ] && [ -f "$stage/current.json" ] && smart_running; then
+        if ! XS_RELOAD=1 /etc/init.d/xray-smart restart || ! smart_wait; then
+            cp -p "$stage/current.json" "$CONF"
+            XS_RELOAD=1 /etc/init.d/xray-smart restart || true
+            fail 'Xray не запустился; рабочий конфиг возвращён.'
+        fi
+    fi
+)
+
+install_service() {
+    cat > /etc/init.d/xray-smart <<'XRAY_SERVICE'
+# @include service/init.sh
+XRAY_SERVICE
+    chmod 755 /etc/init.d/xray-smart
+}
+
+migrate_service() {
+    /etc/init.d/xray-smart stop >/dev/null 2>&1 || true
+    if [ -x /etc/init.d/xray ]; then
+        /etc/init.d/xray stop >/dev/null 2>&1 || true
+        /etc/init.d/xray disable >/dev/null 2>&1 || true
+    fi
+    # Adopt only manual processes using this manager's exact configuration path.
+    for process in $(pidof xray 2>/dev/null || true); do
+        cmd=$(tr '\000' ' ' < "/proc/$process/cmdline" 2>/dev/null || true)
+        case " $cmd " in
+            *' -c /etc/xray-smart/config.json '*|*' -config /etc/xray-smart/config.json '*) kill "$process" 2>/dev/null || true ;;
+        esac
+    done
+    sleep 1
+    install_service
+}
+
+install_fw() {
+    cat > "$ROOT/firewall.sh" <<'XRAY_FIREWALL'
+# @include network/firewall.sh
+XRAY_FIREWALL
+    chmod 700 "$ROOT/firewall.sh"
+    uci -q delete firewall.xray_smart || true
+    uci set firewall.xray_smart=include
+    uci set firewall.xray_smart.type=script
+    uci set firewall.xray_smart.path="$ROOT/firewall.sh"
+    uci set firewall.xray_smart.fw4_compatible=1
+    uci commit firewall
+}
+
+install_components() {
+    mkdir -p "$SYSTEM" "$ROOT"
+    chmod 700 "$ROOT" "$SYSTEM"
+    # Logs belong in RAM, not in the limited overlay. Keep a small legacy tail.
+    if [ -f "$ROOT/manager.log" ] && [ ! -L "$ROOT/manager.log" ]; then
+        saved_log=$(tail -c 65536 "$ROOT/manager.log" 2>/dev/null || true)
+        printf '%s\n' "$saved_log" > /tmp/xray-smart-manager.log
+        rm -f "$ROOT/manager.log"
+    fi
+    [ -f /tmp/xray-smart-manager.log ] || : > /tmp/xray-smart-manager.log
+    ln -sf /tmp/xray-smart-manager.log "$ROOT/manager.log"
+    cat > "$SYSTEM/runtime.sh" <<'XRAY_RUNTIME'
+# @include service/runtime.sh
+XRAY_RUNTIME
+    cat > "$SYSTEM/log-watch.sh.new" <<'XRAY_LOG_WATCH'
+# @include service/watch.sh
+XRAY_LOG_WATCH
+    chmod 700 "$SYSTEM/log-watch.sh.new"
+    mv -f "$SYSTEM/log-watch.sh.new" "$SYSTEM/log-watch.sh"
+    cat > "$SYSTEM/diagnostics.sh" <<'XRAY_DIAGNOSTICS'
+# @include service/diagnostics.sh
+XRAY_DIAGNOSTICS
+    chmod 700 "$SYSTEM/diagnostics.sh"
+    cat > "$SYSTEM/devices.uc" <<'XRAY_DEVICES'
+# @include network/devices.uc
+XRAY_DEVICES
+    [ -f "$ROOT/exclusions.json" ] || echo '[]' > "$ROOT/exclusions.json"
+    # Migration: one management journal, preserving bounded old panel tail.
+    if [ -f /tmp/xray-smart-web-action.log ] && [ ! -L /tmp/xray-smart-web-action.log ]; then
+        tail -c 65536 /tmp/xray-smart-web-action.log >> /tmp/xray-smart-manager.log
+    fi
+    ln -sf /tmp/xray-smart-manager.log /tmp/xray-smart-web-action.log
+    cat > "$SYSTEM/routes.uc" <<'XRAY_ROUTES_UC'
+# @include routing/routes.uc
+XRAY_ROUTES_UC
+    cat > "$SYSTEM/profile.jq" <<'XRAY_PROFILE'
+# @include routing/profile.jq
+XRAY_PROFILE
+    cat > "$SYSTEM/subscription.jq" <<'XRAY_SUB_PARSER'
+# @include connections/subscription.jq
+XRAY_SUB_PARSER
+    rm -f "$SYSTEM/inspect.jq" /tmp/xray-smart-sub-report
+    cat > "$SYSTEM/subscription.sh" <<'XRAY_SUB'
+# @include connections/subscription.sh
+XRAY_SUB
+    chmod 700 "$SYSTEM/subscription.sh"
+    cat > "$SYSTEM/routing.jq" <<'XRAY_ROUTING_JQ'
+# @include routing/routing.jq
+XRAY_ROUTING_JQ
+    mkdir -p /usr/share/rpcd/ucode
+    cat > "$SYSTEM/geo-compact.uc" <<'XRAY_GEO_COMPACT'
+# @include updates/compact.uc
+XRAY_GEO_COMPACT
+    ucode -c -o /tmp/xray-smart-geo-check.uc "$SYSTEM/geo-compact.uc" ||
+        fail 'Парсер баз geosite/geoip не компилируется.'
+    rm -f /tmp/xray-smart-geo-check.uc
+    cat > "$SYSTEM/geo-update.sh" <<'XRAY_GEO_UPDATE'
+# @include updates/geo.sh
+XRAY_GEO_UPDATE
+    cat > "$SYSTEM/github-update.sh" <<'XRAY_GITHUB'
+# @include updates/manager.sh
+XRAY_GITHUB
+    chmod 700 "$SYSTEM/github-update.sh"
+    cat > "$SYSTEM/midnight.sh" <<'XRAY_MIDNIGHT'
+# @include updates/midnight.sh
+XRAY_MIDNIGHT
+    chmod 700 "$SYSTEM/midnight.sh"
+    cat > "$SYSTEM/core.sh" <<'XRAY_CORE_UPDATE'
+# @include updates/core.sh
+XRAY_CORE_UPDATE
+    cat > "$SYSTEM/status.sh" <<'XRAY_STATUS'
+# @include web/status.sh
+XRAY_STATUS
+    cat > "$SYSTEM/web-job.sh.new" <<'XRAY_WEB_JOB'
+# @include web/job.sh
+XRAY_WEB_JOB
+    sh -n "$SYSTEM/web-job.sh.new"
+    chmod 700 "$SYSTEM/web-job.sh.new"
+    mv -f "$SYSTEM/web-job.sh.new" "$SYSTEM/web-job.sh"
+    chmod 700 "$SYSTEM/core.sh" "$SYSTEM/status.sh" "$SYSTEM/web-job.sh"
+    cat > "$SYSTEM/backup.sh" <<'XRAY_BACKUP'
+# @include service/backup.sh
+XRAY_BACKUP
+    cat > "$SYSTEM/endpoints.sh" <<'XRAY_ENDPOINTS'
+# @include network/endpoints.sh
+XRAY_ENDPOINTS
+    chmod 700 "$SYSTEM/endpoints.sh"
+    cat > "$SYSTEM/health-settings.uc" <<'XRAY_HEALTH_SETTINGS'
+# @include connections/settings.uc
+XRAY_HEALTH_SETTINGS
+    [ -f "$ROOT/health-settings.json" ] || ucode "$SYSTEM/health-settings.uc" defaults > "$ROOT/health-settings.json"
+    ucode "$SYSTEM/health-settings.uc" validate "$ROOT/health-settings.json" "$ROOT/health-settings.json.new"
+    if cmp -s "$ROOT/health-settings.json.new" "$ROOT/health-settings.json"; then rm -f "$ROOT/health-settings.json.new";else mv "$ROOT/health-settings.json.new" "$ROOT/health-settings.json";fi
+    cat > "$SYSTEM/health.sh.new" <<'XRAY_HEALTH'
+# @include connections/health.sh
+XRAY_HEALTH
+    chmod 700 "$SYSTEM/health.sh.new"
+    mv -f "$SYSTEM/health.sh.new" "$SYSTEM/health.sh"
+    chmod 700 "$SYSTEM/geo-update.sh" "$SYSTEM/backup.sh"
+
+}
+
+install_web() {
+    rpc_changed=no
+    cat > /usr/share/rpcd/ucode/xray-smart.new <<'XRAY_WEB'
+# @include web/rpc.uc
+XRAY_WEB
+    chmod 755 /usr/share/rpcd/ucode/xray-smart.new
+    if ! cmp -s /usr/share/rpcd/ucode/xray-smart.new /usr/share/rpcd/ucode/xray-smart;then rpc_changed=yes;fi
+    mv -f /usr/share/rpcd/ucode/xray-smart.new /usr/share/rpcd/ucode/xray-smart
+    mkdir -p /www/luci-static/resources/view/xray-smart /usr/share/luci/menu.d /usr/share/rpcd/acl.d
+    cat > /www/luci-static/resources/view/xray-smart/status.js <<'XRAY_LUCI'
+# @include web/status.js
+XRAY_LUCI
+    chmod 644 /www/luci-static/resources/view/xray-smart/status.js
+    ui_hash=$(sha256sum /www/luci-static/resources/view/xray-smart/status.js | cut -c1-16)
+    rm -f /www/luci-static/resources/view/xray-smart/status-*.js
+    mv /www/luci-static/resources/view/xray-smart/status.js "/www/luci-static/resources/view/xray-smart/status-$ui_hash.js"
+    chmod 755 /www/luci-static/resources/view/xray-smart
+    chmod 644 "/www/luci-static/resources/view/xray-smart/status-$ui_hash.js"
+    cat > /usr/share/luci/menu.d/xray-smart.json <<XRAY_LUCI_MENU
+# @include web/menu.json
+XRAY_LUCI_MENU
+    cat > /usr/share/rpcd/acl.d/xray-smart.json.new <<'XRAY_LUCI_ACL'
+# @include web/acl.json
+XRAY_LUCI_ACL
+    if ! cmp -s /usr/share/rpcd/acl.d/xray-smart.json.new /usr/share/rpcd/acl.d/xray-smart.json;then rpc_changed=yes;fi
+    mv -f /usr/share/rpcd/acl.d/xray-smart.json.new /usr/share/rpcd/acl.d/xray-smart.json
+    rm -f /tmp/luci-indexcache*
+    rm -rf /tmp/luci-modulecache
+    if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
+    printf '%s\n' '20261223-v59' > "$ROOT/version"
+    echo 2026122359 > "$ROOT/release-sequence"
+    if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
+    rm -f /tmp/xray-smart-github.json
+}
+
+check_nodes() {
+    # Shared controller checks all configured nodes concurrently and applies API selection.
+    XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh"
+}
+
+install_cron() (
+    touch /etc/crontabs/root
+    cron_tmp=$(mktemp /tmp/xray-smart-cron.XXXXXX)
+    trap 'rm -f "$cron_tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    awk '!/#[[:space:]]*xray-smart[[:space:]]*$/ && !/\/usr\/libexec\/xray-smart\/(health|subscription|geo-update|github-update)[.]sh/' /etc/crontabs/root > "$cron_tmp"
+    cat >> "$cron_tmp" <<'XRAY_CRON'
+# @include service/cron
+XRAY_CRON
+    cat "$cron_tmp" > /etc/crontabs/root
+    /etc/init.d/cron restart >/dev/null 2>&1 || true
+)
+
+install_manager() {
+    cat > /usr/libexec/xray-smart/actions.sh <<'XRAY_MENU'
+# @include service/actions.sh
+XRAY_MENU
+    chmod 700 /usr/libexec/xray-smart/actions.sh
+}
+
+# Restore a stock configuration only if the legacy service demonstrably owned
+# the old file. A fresh installation leaves stock Xray configuration untouched.
+finish_migration() {
+    rm -f /usr/bin/xray-manager /etc/profile.d/xray-manager.sh
+    stock=/etc/xray/config.json
+    if [ -f "$ROOT/installed" ] && [ ! -e "$ROOT/separate-config" ] &&
+       [ -f "$stock" ] && [ ! -L "$stock" ] &&
+       jq -e '.api.tag=="smart-api" and .env.XRAY_LOCATION_ASSET=="/etc/xray-smart/geo/" and any(.inbounds[]?;.tag=="probe-ru1")' "$stock" >/dev/null 2>&1; then
+        if [ -s "$ROOT/backup/config.json" ]; then
+            cp -p "$ROOT/backup/config.json" "$stock"
+        elif [ -s "$stock.before-xray-only" ]; then
+            cp -p "$stock.before-xray-only" "$stock"
+        else
+            rm -f "$stock"
+        fi
+    fi
+    touch "$ROOT/separate-config"
+
+}
+
+install() {
+    for other in passwall2 podkop; do
+        if [ -x "/etc/init.d/$other" ] && /etc/init.d/"$other" running >/dev/null 2>&1; then
+            fail "Активен $other. Отключи его перехват в LuCI перед установкой."
+        fi
+    done
+    [ "$(id -u)" = 0 ] || fail 'Запусти от root на роутере.'
+    for lock in /tmp/xray-smart-update.lock /tmp/xray-smart-restore.lock /tmp/xray-smart-core.lock; do
+        [ ! -d "$lock" ] || fail 'Дождись текущего обновления или восстановления.'
+    done
+    progress '[5/6] Проверяю пакеты OpenWrt'
+    pkg_setup
+    mkdir -p "$ROOT" "$SYSTEM" /etc/profile.d
+    if [ ! -e "$ROOT/installed" ]; then
+
+        if [ -x /etc/init.d/xray ] && [ -f /etc/xray/config.json.before-xray-only ] &&
+           grep -Fq 'procd_set_param command /usr/bin/xray run -c /etc/xray/config.json' /etc/init.d/xray &&
+           grep -Fq 'procd_set_param respawn 3600 5 5' /etc/init.d/xray; then
+            touch "$ROOT/created-xray-service"
+        fi
+        if [ -L /etc/rc.d/S98xray ] || [ -L /etc/rc.d/S99xray ]; then
+            touch "$ROOT/previous-xray-enabled"
+        fi
+    fi
+    if [ -d /tmp/xray-smart-manager-update.lock ] && [ "${XRAY_SMART_UPDATER:-0}" != 1 ]; then fail 'Дождись завершения обновления.'; fi
+    remove_old_agent
+    if [ -f "$SYSTEM/runtime.sh" ]; then . "$SYSTEM/runtime.sh"; if command -v smart_storage_ready >/dev/null; then smart_storage_ready || fail 'Освободи место перед обновлением.'; fi; fi
+    progress '[6/6] Настраиваю компоненты Xray Smart и LuCI'
+    install_components
+    install_manager
+    ensure_assets
+    if [ "$0" != "$SYSTEM/installer.sh" ];then cp "$0" "$SYSTEM/installer.sh";chmod 700 "$SYSTEM/installer.sh";fi
+    ensure_links
+    migrate_service
+    # Remove only the prior experimental Xray-only rules from older installations.
+    uci -q delete firewall.xray_only || true
+    nft delete table ip xray_only 2>/dev/null || true
+    nft delete table ip6 xray_only 2>/dev/null || true
+    ip rule del pref 166 2>/dev/null || true
+    ip -6 rule del pref 166 2>/dev/null || true
+    [ ! -s "$ROOT/links.txt" ] || render "$ROOT/links.txt" "$ROOT/routes.json"
+    install_web
+    install_fw
+    install_cron
+    if [ ! -s "$ROOT/links.txt" ]; then
+        rm -f "$ROOT/enabled"
+        finish_migration
+        touch "$ROOT/installed"
+        echo 'Готово. Открой LuCI → Службы → Xray Smart → Подключения. Добавь подписку или ключ и включи службу.'
+        return 0
+    fi
+    touch "$ROOT/enabled"
+    /etc/init.d/xray-smart enable
+    XS_RELOAD=1 /etc/init.d/xray-smart restart
+    . "$SYSTEM/runtime.sh"
+    if ! smart_wait; then
+        smart_detach
+        fail 'Служба Xray Smart не запустилась. Проверь журналы в LuCI.'
+    fi
+    check_nodes || echo 'Проверка не завершена, повтор в фоне.'
+    # Updates run after installation: if the network/proxy is unavailable, keep old dat.
+    (sh "$SYSTEM/geo-update.sh" >/dev/null 2>&1) &
+    finish_migration
+    touch "$ROOT/installed"
+    echo 'Готово. Управление через Services → Xray Smart.'
+}
+
+# Keep one private snapshot independently of the installed updater version.
+snapshot_settings() (
+    set -eu
+    umask 077
+    dir=$ROOT/backup
+    [ ! -L "$dir" ] || exit 1
+    mkdir -p "$dir"
+    chmod 700 "$dir"
+    dest=$dir/before-manager-update.json
+    [ ! -d "$dest" ] && [ ! -L "$dest" ] || exit 1
+    [ -f "$ROOT/links.txt" ] || exit 1
+    if [ ! -s "$ROOT/links.txt" ] && [ ! -f "$ROOT/enabled" ]; then exit 0; fi
+    tmp=$(mktemp -d /tmp/xray-smart-snapshot.XXXXXX)
+    trap 'rm -rf "$tmp"; rm -f "$dest.new"' EXIT
+    trap 'exit 1' HUP INT TERM
+    rm -f "$dest.new"
+    sh "$SYSTEM/backup.sh" export - internal > "$tmp/settings"
+    jq -ce --arg version "$(cat "$ROOT/version")" '
+      select(.format=="xray-smart-backup" and (.version==1 or .version==2)
+        and (.links|type=="array" and length>0 and length<=64)
+        and ((.routes // .categories)|type=="object")
+        and (.settings.enabled|type=="boolean")) |
+      .source_version=$version' "$tmp/settings" > "$dest.new"
+    [ "$(wc -c < "$dest.new")" -le 524288 ] || exit 1
+    jq -e '.format=="xray-smart-backup"' "$dest.new" >/dev/null
+    chmod 600 "$dest.new"
+    mv -f "$dest.new" "$dest"
+)
+
+clear_previous_agent_default() (
+    # v39 wrote its built-in default to metadata, even on untouched forms.
+    [ "$(cat "$ROOT/version" 2>/dev/null)" = '20261222-v39' ] || exit 0
+    [ -s "$SYSTEM/subscription.sh" ] || exit 0
+    old_agent=$(awk -F '"' '/if length==0 then "/ {print $2;exit}' "$SYSTEM/subscription.sh")
+    [ -n "$old_agent" ] || exit 0
+    umask 077
+    for file in "$ROOT/subscription.json" "$ROOT/saved-subscription.json"; do
+        [ -s "$file" ] || continue
+        if jq -e --arg old "$old_agent" '.userAgent==$old or .meta.userAgent==$old' "$file" >/dev/null; then
+            tmp=$(mktemp "$ROOT/.agent.XXXXXX") || exit 1
+            if ! jq -c --arg old "$old_agent" '
+                if .userAgent==$old then del(.userAgent) else . end |
+                if .meta.userAgent==$old then del(.meta.userAgent) else . end
+            ' "$file" > "$tmp" || ! mv -f "$tmp" "$file"; then
+                rm -f "$tmp"
+                exit 1
+            fi
+        fi
+    done
+)
+
+# Script-only updates must not stop Xray or touch the current interception state.
+service_signature() {
+    sha256sum /etc/init.d/xray-smart "$SYSTEM/log-watch.sh" "$CONF" 2>/dev/null || true
+}
+resume_service() {
+    [ -f "$ROOT/enabled" ] || return 0
+    . "$SYSTEM/runtime.sh"
+    /etc/init.d/xray-smart enable
+    if smart_running;then
+        if [ "$old_service" = "$(service_signature)" ];then
+            echo 'Конфигурация и служба не изменились. Xray продолжает работать.'
+            return 0
+        fi
+        XS_RELOAD=1 /etc/init.d/xray-smart restart
+    else
+        /etc/init.d/xray-smart start
+    fi
+    smart_wait || fail 'Xray не запустился после обновления.'
+    if check_nodes;then
+        echo 'Проверка после обновления завершена.'
+    elif [ "$?" = 75 ];then
+        echo 'Проверка занята. Перехват не менялся, повтор в фоне.'
+    else
+        echo 'Проверка не завершена. Проверь состояние LAN в LuCI.'
+    fi
+}
+repair_components() {
+    [ "$(id -u)" = 0 ] || fail 'Запусти от root.'
+    [ -f "$ROOT/installed" ] || fail 'Для первого запуска используй install.'
+    [ ! -d /tmp/xray-smart-update.lock ] && [ ! -d /tmp/xray-smart-restore.lock ] && [ ! -d /tmp/xray-smart-core.lock ] || fail 'Дождись окончания текущего обновления или восстановления.'
+    if [ -d /tmp/xray-smart-manager-update.lock ] && [ "${XRAY_SMART_UPDATER:-0}" != 1 ]; then fail 'Дождись завершения обновления.'; fi
+    if [ "${XRAY_SMART_ROLLBACK:-0}" != 1 ] && [ "${XRAY_SNAPSHOT_DONE:-0}" != 1 ]; then
+        sh "$0" snapshot 2>/dev/null || fail 'Не удалось сохранить автобэкап. Обновление остановлено.'
+    fi
+    remove_old_agent
+    progress '[5/6] Проверяю пакеты OpenWrt'
+    pkg_setup
+    if [ -f "$SYSTEM/runtime.sh" ]; then . "$SYSTEM/runtime.sh"; if command -v smart_storage_ready >/dev/null; then smart_storage_ready || fail 'Освободи место перед обновлением.'; fi; fi
+    progress '[6/6] Настраиваю компоненты Xray Smart и LuCI'
+    old_service=$(service_signature)
+    clear_previous_agent_default || fail 'Не удалось обновить настройки User-Agent.'
+    install_components
+    install_manager
+    ensure_assets
+    [ ! -f "$ROOT/enabled" ] || [ -s "$ROOT/links.txt" ] || fail "Нет ключей для включённой службы."
+    ensure_links
+    if [ "$0" != "$SYSTEM/installer.sh" ]; then cp "$0" "$SYSTEM/installer.sh"; fi
+    chmod 700 "$SYSTEM/installer.sh"
+    [ ! -s "$ROOT/links.txt" ] || render "$ROOT/links.txt" "$ROOT/routes.json" staged
+    install_web
+    if [ -f "$ROOT/separate-config" ];then install_service;else migrate_service;fi
+    install_fw
+    install_cron
+    rm -f /tmp/xray-smart-exclusions-active /tmp/xray-smart-sub-fw /tmp/xray-smart-fw-time
+    resume_service
+    finish_migration
+    echo 'Маршруты и служба Xray Smart обновлены.'
+}
+
+uninstall() {
+    rm -f "$ROOT/enabled"
+    nft delete table ip xray_smart 2>/dev/null || true
+    nft delete table ip6 xray_smart 2>/dev/null || true
+    nft delete table ip xray_only 2>/dev/null || true
+    nft delete table ip6 xray_only 2>/dev/null || true
+    ip rule del pref 167 fwmark 0x67 lookup 167 2>/dev/null || true
+    ip -6 rule del pref 167 fwmark 0x67 lookup 167 2>/dev/null || true
+    ip rule del pref 166 2>/dev/null || true
+    ip -6 rule del pref 166 2>/dev/null || true
+    uci -q delete firewall.xray_smart || true
+    uci -q delete firewall.xray_only || true
+    uci commit firewall
+    /etc/init.d/xray-smart stop 2>/dev/null || true
+    /etc/init.d/xray-smart disable 2>/dev/null || true
+    if [ -f /etc/crontabs/root ]; then
+        sed -i '/# xray-smart$/d' /etc/crontabs/root
+        /etc/init.d/cron restart >/dev/null 2>&1 || true
+    fi
+    rm -f /usr/share/rpcd/ucode/xray-smart \
+        /usr/share/rpcd/acl.d/xray-smart.json /usr/share/luci/menu.d/xray-smart.json \
+        /www/luci-static/resources/view/xray-smart/status.js /tmp/luci-indexcache
+    /etc/init.d/rpcd restart >/dev/null 2>&1 || true
+    rm -f /www/luci-static/resources/view/xray-smart/status-*.js
+    remove_old_agent
+    rm -f /etc/init.d/xray-smart /etc/profile.d/xray-manager.sh /usr/bin/xray-manager
+    /etc/init.d/xray stop 2>/dev/null || true
+    /etc/init.d/xray disable 2>/dev/null || true
+
+    if [ -f "$ROOT/created-xray-service" ]; then
+        rm -f /etc/init.d/xray
+    elif [ -f "$ROOT/previous-xray-enabled" ]; then
+        /etc/init.d/xray enable
+        /etc/init.d/xray restart || true
+    fi
+    # Keep a working DNS instead of restoring potentially broken old Podkop settings.
+    /etc/init.d/firewall reload >/dev/null 2>&1 || true
+    /etc/init.d/dnsmasq restart || true
+    rm -f /tmp/xray-smart-copy-in /tmp/xray-smart-copy-out /tmp/xray-smart-watch /tmp/xray-smart-scan /tmp/xray-smart-core-version /tmp/xray-smart-fw-time
+    rm -f /tmp/xray-smart-diagnostic.txt /tmp/xray-smart-sub-preview /tmp/xray-smart-sub-report /tmp/xray-smart-sub-cooldown /tmp/xray-smart-sub-trace /tmp/xray-smart-dat-comparison /tmp/xray-smart-dat-phase /tmp/xray-smart-dat-memory /tmp/xray-smart-geo-message /tmp/xray-smart-github.json /tmp/xray-smart-pauses /tmp/xray-smart-sub-status /tmp/xray-smart-sub-list
+    rm -rf "$ROOT" "$SYSTEM"
+    echo 'Менеджер удалён; его конфигурация и правила откатаны. DNS проверка:'
+    nslookup -type=A google.com 127.0.0.1 || true
+}
+
+install_or_update() (
+    [ "$(id -u)" = 0 ] && [ -f "$0" ] || fail 'Нужен сохранённый файл установщика и права root.'
+    lock=/tmp/xray-smart-manager-update.lock
+    mkdir "$lock" 2>/dev/null || fail 'Установка уже выполняется.'
+    work=''
+    trap 'rm -rf "$work"; rmdir "$lock" 2>/dev/null || true' EXIT
+    trap 'exit 1' INT TERM HUP
+    for other in web-job update core restore; do
+        [ ! -d "/tmp/xray-smart-$other.lock" ] || fail 'Дождись завершения текущей операции.'
+    done
+    export XRAY_SMART_UPDATER=1
+    if [ ! -f "$ROOT/installed" ]; then
+        [ ! -s "$ROOT/links.txt" ] || fail 'Обнаружены настройки незавершённой установки. Проверь состояние панели.'
+        progress '[4/6] Первая установка Xray Smart'
+        sh "$0" first-install
+        return
+    fi
+    current=$(cat "$ROOT/release-sequence" 2>/dev/null || echo 0)
+    case "$current" in ''|*[!0-9]*) fail 'Не удалось прочитать номер версии.';; esac
+    target=$(awk '/^    echo [0-9]+ > "[$]ROOT\/release-sequence"/ {print $2; exit}' "$0")
+    [ -n "$target" ] || fail 'Не найден номер сборки.'
+    if [ "$current" -ge "$target" ]; then
+        if [ "$current" = "$target" ]; then
+            progress '[4/6] Уже установлена актуальная версия'
+            progress '[5/6] Проверяю зависимости OpenWrt'
+            pkg_setup
+            progress '[6/6] Проверка завершена'
+        fi
+        echo 'Установлена эта или более новая версия. Открой LuCI → Службы → Xray Smart.'
+        return 0
+    fi
+    progress '[4/6] Готовлю обновление и сохраняю настройки'
+    work=$(mktemp -d /tmp/xray-smart-upgrade.XXXXXX)
+    cp "$SYSTEM/installer.sh" "$work/previous.sh"
+    sh "$0" snapshot 2>/dev/null || fail 'Не удалось сохранить автобэкап. Обновление остановлено.'
+    if XRAY_SNAPSHOT_DONE=1 sh "$0" repair-components; then
+        echo 'Обновление завершено.'
+    else
+        XRAY_SMART_ROLLBACK=1 sh "$work/previous.sh" repair-components || true
+        fail 'Обновление не завершилось. Выполнена попытка отката.'
+    fi
+)
+
+case "${1:-}" in
+    install|update|'') install_or_update ;;
+    first-install) [ ! -f "$ROOT/installed" ] && [ "${XRAY_SMART_UPDATER:-0}" = 1 ] || exit 1; install ;;
+    snapshot) snapshot_settings ;;
+    repair-components) repair_components ;;
+    check-nodes) check_nodes "${2:-$ROOT/links.txt}" ;;
+    validate-links) [ "$#" -eq 2 ] || fail 'Нужен файл VLESS-ссылок.'; validate_links "$2" ;;
+    candidate) [ "$#" -ge 5 ] || exit 2; candidate "$2" "$3" "$4" "$5" "${6:-no}" ;;
+    render) [ "$#" -ge 2 ] && [ "$#" -le 3 ] || fail 'Нужен файл ссылок.'; render "$2" "${3:-$ROOT/routes.json}" ;;
+    uninstall) uninstall ;;
+    *) exit 2 ;;
+esac

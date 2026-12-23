@@ -1,0 +1,4 @@
+0 0 * * * /bin/sh /usr/libexec/xray-smart/midnight.sh >> /tmp/xray-smart-manager.log 2>&1 # xray-smart
+* * * * * /bin/sh /usr/libexec/xray-smart/health.sh watchdog >/dev/null 2>&1 # xray-smart
+43 */12 * * * /bin/sh /usr/libexec/xray-smart/subscription.sh daily >/dev/null 2>&1 # xray-smart
+

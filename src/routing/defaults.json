@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "fallback": "direct",
+  "skipFallback": true,
+  "direct": {
+    "geosite": [],
+    "geoip": [],
+    "domains": [],
+    "ips": []
+  },
+  "block": {
+    "geosite": [],
+    "geoip": [],
+    "domains": [],
+    "ips": []
+  },
+  "proxy": {
+    "geosite": [
+      "ru-blocked",
+      "youtube",
+      "tiktok",
+      "telegram",
+      "google",
+      "google-gemini",
+      "google-deepmind",
+      "openai",
+      "discord",
+      "meta",
+      "twitter"
+    ],
+    "geoip": [
+      "ru-blocked",
+      "ru-blocked-community",
+      "telegram",
+      "google",
+      "twitter",
+      "facebook"
+    ],
+    "domains": [
+      "domain:youtube.com",
+      "domain:googlevideo.com",
+      "domain:ytimg.com",
+      "domain:tiktok.com",
+      "domain:tiktokcdn.com",
+      "domain:telegram.org",
+      "domain:t.me",
+      "domain:google.com",
+      "domain:gemini.google.com",
+      "domain:openai.com",
+      "domain:chatgpt.com",
+      "domain:discord.com",
+      "domain:facebook.com",
+      "domain:instagram.com",
+      "domain:x.com",
+      "domain:twitter.com"
+    ],
+    "ips": []
+  }
+}

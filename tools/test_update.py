@@ -8,6 +8,49 @@ SOURCE = (Path(__file__).resolve().parents[1] / "install.sh").read_text()
 
 
 class UpdateTest(unittest.TestCase):
+    def test_manager_rollback(self):
+        import hashlib
+        import json
+        module = Path(__file__).resolve().parents[1] / "src/updates/manager.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            code = module.read_text()
+            for prefix in ["/tmp/", "/etc/xray-smart/", "/usr/libexec/xray-smart/"]:
+                code = code.replace(prefix, tmp + "/")
+            code = code.replace("ROOT=/etc/xray-smart", "ROOT=" + tmp)
+            code = code.replace("SYSTEM=/usr/libexec/xray-smart", "SYSTEM=" + tmp)
+            (root / "runner").write_text(code)
+            (root / "runtime.sh").write_text("""
+smart_storage_ready() { :; }
+smart_ports() { echo 0; }
+smart_get() {
+    case "$*" in *update.json*) src=manifest;; *) src=candidate;; esac
+    while [ "$1" != -o ]; do shift; done
+    cp "$src" "$2"
+}
+""")
+            def run(*args):
+                return subprocess.run(["sh", "runner", *args], cwd=tmp,
+                                      capture_output=True, text=True, timeout=5)
+
+            (root / "release-sequence").write_text("2")
+            payload = 'echo 3 > release-sequence\necho invalid > installer.sh\nexit 1\n'
+            (root / "candidate").write_text(payload)
+            sha = hashlib.sha256(payload.encode()).hexdigest()
+            for sequence in [1, 3]:
+                (root / "manifest").write_text(json.dumps(dict(
+                    schema=1, version="test", sequence=sequence, sha256=sha)))
+                check = run("manual")
+                self.assertEqual(check.returncode, int(sequence == 1), check.stderr)
+                self.assertEqual((root / "github-offer.json").exists(), sequence == 3)
+            (root / "xray-smart-web-job.lock").mkdir()
+            (root / "installer.sh").write_text('cp "$0" installer.sh\n')
+            result = run("install", sha)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Возвращён прежний", result.stdout)
+            self.assertEqual((root / "release-sequence").read_text().strip(), "2")
+            self.assertFalse((root / "xray-smart-manager-update.lock").exists())
+
     def simulate(self, changed=False, enabled=True):
         code = SOURCE[SOURCE.index("service_signature() {"):SOURCE.index("\nuninstall() {")]
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,0 +1,174 @@
+#!/bin/sh
+set -eu
+umask 077
+ROOT=/etc/xray-smart
+SYSTEM=/usr/libexec/xray-smart
+. "$SYSTEM/runtime.sh"
+CONF=/etc/xray-smart/config.json
+say() { printf '%s\n' "$*"; printf '%s backup: %s\n' "$(date '+%F %T')" "$*" >> "$ROOT/manager.log"; }
+export_backup() {
+    output=${1:--}
+    [ -s "$ROOT/links.txt" ] || return 1
+    [ ! -d /tmp/xray-smart-restore.lock ] && [ ! -d /tmp/xray-smart-update.lock ] || { say 'Дождись завершения операции.' >&2; return 1; }
+    [ "$output" = - ] || { echo 'Экспорт доступен только в стандартный вывод. Сохрани файл на ПК.' >&2; return 2; }
+    enabled=false
+    [ ! -f "$ROOT/enabled" ] || enabled=true
+    backup_routes=$ROOT/routes.json
+    [ ! -f "$ROOT/pending-routes.json" ] || backup_routes=$ROOT/pending-routes.json
+    [ -f "$ROOT/exclusions.json" ] || echo '[]' > "$ROOT/exclusions.json"
+    [ -f "$ROOT/health-settings.json" ] || ucode "$SYSTEM/health-settings.uc" defaults > "$ROOT/health-settings.json"
+    profilefile="$ROOT/profile.json"
+    [ -s "$profilefile" ] || profilefile=/dev/null
+    metafile=/dev/null
+    savedfile=/dev/null
+    jsonfile=/dev/null
+    [ ! -s "$ROOT/manual-json.json" ] || jsonfile=$ROOT/manual-json.json
+    manualfile=/dev/null
+    [ ! -s "$ROOT/subscription.json" ] || metafile=$ROOT/subscription.json
+    [ ! -s "$ROOT/saved-subscription.json" ] || savedfile=$ROOT/saved-subscription.json
+    [ ! -s "$ROOT/manual-links.txt" ] || manualfile=$ROOT/manual-links.txt
+    dnsfile=$ROOT/dns.json
+    [ -s "$dnsfile" ] || dnsfile=/dev/null
+    jq -cn --slurpfile net "$dnsfile" --slurpfile profile "$profilefile" --slurpfile health "$ROOT/health-settings.json" --slurpfile exclusions "$ROOT/exclusions.json" --rawfile links "$ROOT/links.txt" --slurpfile routes "$backup_routes" \
+        --slurpfile library "$jsonfile" --slurpfile sub "$metafile" --slurpfile saved "$savedfile" --rawfile manual "$manualfile" \
+        --arg date "$(date -Iseconds)" --argjson enabled "$enabled" --arg scope "${2:-public}" '
+        def links: split("\n")|map(select(length>0));
+        {format:"xray-smart-backup",version:2,profile:($profile[0] // []),created_at:$date,settings:{enabled:$enabled},links:($links|links),routes:$routes[0],exclusions:$exclusions[0],health_settings:$health[0],dns:($net[0] // {}),
+         subscription:($sub[0] // null),saved_subscription:($saved[0] // null),manual_links:($manual|links),manual_json:[($library[0] // [])[]|select(.profile!=$profile[0] or .links!=($links|links))]}
+        | if $scope=="internal" then . else del(.subscription.choices?,.saved_subscription.meta.choices?,.subscription.lanEntry?,.saved_subscription.meta.lanEntry?,.subscription.url?,.subscription.device?,.subscription.userAgent?,.saved_subscription.meta.url?,.saved_subscription.meta.device?,.saved_subscription.meta.userAgent?) end'
+}
+restore_backup() {
+    smart_storage_ready || return 1
+    source=$1
+    limit=524288
+    [ -s "$source" ] && [ "$(wc -c < "$source")" -le "$limit" ] || { say 'Бэкап пустой или превышает допустимый размер.'; return 1; }
+    jq -e 'type=="object" and .format=="xray-smart-backup" and (.version==1 or .version==2) and
+        (.settings.enabled|type=="boolean") and (.links|type=="array" and length>=1 and length<=64 and all(.[];
+        type=="string" and length<=2048 and startswith("vless://") and (contains("\n")|not) and (contains("\r")|not)))' "$source" >/dev/null || return 1
+    [ ! -d /tmp/xray-smart-update.lock ] && [ ! -d /tmp/xray-smart-core.lock ] || { say 'Дождись текущего обновления.'; return 1; }
+    mkdir /tmp/xray-smart-restore.lock 2>/dev/null || { say 'Восстановление уже идёт.'; return 1; }
+    work=$(mktemp -d /tmp/xray-smart-restore.XXXXXX) || { rmdir /tmp/xray-smart-restore.lock; exit 1; }
+    changed=no; success=no
+    finish() {
+        result=$?
+        trap - EXIT HUP INT TERM
+        if [ "$changed" = yes ] && [ "$success" != yes ]; then
+            smart_detach
+            for name in profile.json subscription.json saved-subscription.json manual-links.txt manual-json.json dns.json health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
+                if [ -f "$work/old/$name" ]; then cp -p "$work/old/$name" "$ROOT/$name"; else rm -f "$ROOT/$name"; fi
+            done
+            if [ -f "$work/config.json" ]; then cp -p "$work/config.json" "$CONF"; else rm -f "$CONF"; fi
+            XS_RELOAD=1 /etc/init.d/xray-smart restart >/dev/null 2>&1 || true
+            if [ -f "$ROOT/enabled" ] && smart_wait && sh "$SYSTEM/installer.sh" check-nodes; then
+                rm -f "$ROOT/degraded"; sh "$ROOT/firewall.sh" || true
+            fi
+            echo 'Восстановление не завершилось. Прежние настройки возвращены.' > "$ROOT/restore-status"
+        fi
+        rm -rf "$work"; rmdir /tmp/xray-smart-restore.lock 2>/dev/null || true
+        exit "$result"
+    }
+    trap finish EXIT
+    trap 'exit 1' HUP INT TERM
+    jq -ce '.dns // {} | select(type=="object" and (tostring|length)<=6144)' "$source" > "$work/dns.json"
+    export XRAY_DNS_FILE="$work/dns.json"
+    jq -r '.links[]' "$source" > "$work/links.txt"
+    jq '.routes // .categories' "$source" > "$work/selection.json"
+    ucode "$SYSTEM/routes.uc" normalize "$work/selection.json" "$work/routes.json"
+    jq '.exclusions // []' "$source" > "$work/exclusions-input.json"
+    ucode "$SYSTEM/devices.uc" validate "$work/exclusions-input.json" "$work/exclusions.json"
+    jq '.health_settings // {}' "$source" > "$work/health-input.json"
+    ucode "$SYSTEM/health-settings.uc" validate "$work/health-input.json" "$work/health-settings.json"
+    enabled=$(jq -r '.settings.enabled' "$source")
+    mkdir -p "$work/old" "$ROOT/geo"
+    for name in profile.json subscription.json saved-subscription.json manual-links.txt manual-json.json dns.json health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
+        [ ! -f "$ROOT/$name" ] || cp -p "$ROOT/$name" "$work/old/$name"
+    done
+    [ ! -f "$CONF" ] || cp -p "$CONF" "$work/config.json"
+    # Local validation only. Missing DAT must not prevent importing settings.
+    pending=no
+    mixed=''
+    if jq -e '.profile[0].manualJSON==true' "$source" >/dev/null;then mixed=mixed;fi
+    ucode "$SYSTEM/routes.uc" categories "$work/routes.json" "$work/categories.json" "$mixed"
+    for kind in geosite geoip; do
+        jq -c --arg k "$kind" '[.[$k][] | ascii_upcase]' "$work/categories.json" > "$work/wanted.json"
+        if [ "$(jq 'length' "$work/wanted.json")" -gt 0 ]; then
+            if [ ! -f "$ROOT/geo/$kind.dat" ] || ! ucode "$SYSTEM/geo-compact.uc" "$ROOT/geo/$kind.dat" /dev/null "$work/wanted.json" "$work/catalog.json" >/dev/null 2>&1; then
+                pending=yes
+            fi
+        fi
+    done
+    jq -c 'if .subscription!=null and ((.profile // [])==[]) then [{defaultSlot:1,strategy:"AsIs"}] else .profile // [] end' "$source" > "$work/profile.json"
+    XRAY_PROFILE_FILE=$work/profile.json sh "$SYSTEM/installer.sh" candidate "$work/links.txt" "$work/routes.json" "$ROOT/geo/" "$work/bootstrap.json" "$pending"
+    XRAY_LOCATION_ASSET="$ROOT/geo" /usr/bin/xray run -test -c "$work/bootstrap.json"
+    scope=public
+    [ "$source" != "$ROOT/backup/before-manager-update.json" ] || scope=internal
+    jq -ce --arg scope "$scope" '
+        def meta:
+            if type!="object" then error("subscription metadata")
+            else {name:(.name // "Из бэкапа"),hwid:($scope=="internal" and .hwid==true)} +
+                (if $scope=="internal" and (.url|type=="string" and startswith("https://")) then ({url,userAgent:(.userAgent // ""),choices:(.choices // [])} + (if .lanEntry then {lanEntry} else {} end) + (if .device then {device} else {} end)) else {} end)
+            end;
+        (.saved_subscription // null) as $saved |
+        {active:(if .subscription!=null then (.subscription|meta) else null end),
+         saved:(if $saved==null then null else {links:$saved.links,profile:$saved.profile,meta:($saved.meta|meta)} end),
+         manual:(.manual_links // [])} |
+        def list: type=="array" and length<=64 and all(.[];type=="string" and length<=2048 and startswith("vless://") and (contains("\n")|not) and (contains("\r")|not));
+        select((.manual|list) and (.saved==null or ((.saved.links|list and length>0) and (.saved.profile|type=="array"))) and
+               (.active==null or .saved==null))' "$source" > "$work/sources"
+    jq -r '.manual[]' "$work/sources" > "$work/manual-links.txt"
+    if [ -s "$work/manual-links.txt" ];then sh "$SYSTEM/installer.sh" validate-links "$work/manual-links.txt"; fi
+    if jq -e '.active!=null' "$work/sources" >/dev/null;then
+        jq -c '.active' "$work/sources" > "$work/subscription.json"
+    fi
+    if jq -e '.saved!=null' "$work/sources" >/dev/null;then
+        jq -c '.saved' "$work/sources" > "$work/saved-subscription.json"
+        jq -r '.saved.links[]' "$work/sources" > "$work/saved-links"
+        jq -c '.saved.profile' "$work/sources" > "$work/saved-rules"
+        XRAY_PROFILE_FILE=$work/saved-rules sh "$SYSTEM/installer.sh" candidate "$work/saved-links" "$work/routes.json" "$ROOT/geo/" "$work/saved-config" "$pending"
+    fi
+    jq -ce '. as $backup | (.manual_json // []) |
+        if $backup.profile[0].manualJSON==true then
+            . + [{name:$backup.profile[0].name,profile:$backup.profile,links:$backup.links}]
+        else . end |
+        select(type=="array" and (map(.name)|length==(unique|length)) and all(.[];
+        (.name|type=="string" and length>0 and length<=96) and
+        (.links|type=="array" and length>0 and length<=64 and all(.[];type=="string" and length<=2048 and startswith("vless://") and (contains("\n")|not) and (contains("\r")|not))) and
+        (.name==.profile[0].name and (.profile|type=="array" and .[0].manualJSON==true))))' "$source" > "$work/manual-json.json"
+    [ "$(wc -c < "$work/manual-json.json")" -le 98304 ] || return 1
+    changed=yes
+    smart_detach
+    cp "$work/dns.json" "$ROOT/dns.json"
+    cp "$work/health-settings.json" "$ROOT/health-settings.json"
+    cp "$work/exclusions.json" "$ROOT/exclusions.json"
+    cp "$work/profile.json" "$ROOT/profile.json"
+    for file in subscription.json saved-subscription.json manual-links.txt manual-json.json; do
+        rm -f "$ROOT/$file"
+        [ ! -s "$work/$file" ] || cp "$work/$file" "$ROOT/$file"
+    done
+    rm -f /tmp/xray-smart-sub-list /tmp/xray-smart-sub-status /tmp/xray-smart-sub-preview /tmp/xray-smart-sub-report
+    cp "$work/links.txt" "$ROOT/links.txt"
+    cp "$work/routes.json" "$ROOT/routes.json"
+    cp "$work/categories.json" "$ROOT/categories.json"
+    rm -f "$ROOT/pending-routes.json" "/tmp/xray-smart-healthy" /tmp/xray-smart-node-probe-*
+    if [ "$pending" = yes ]; then cp "$work/routes.json" "$ROOT/pending-routes.json"; fi
+    cp "$work/bootstrap.json" "$CONF"
+    if [ "$enabled" = true ]; then
+        touch "$ROOT/enabled" "$ROOT/degraded"
+        /etc/init.d/xray-smart enable
+        XS_RELOAD=1 /etc/init.d/xray-smart restart
+        # Health checks run independently; offline nodes do not roll back an import.
+    else
+        rm -f "$ROOT/enabled" "$ROOT/degraded"
+        /etc/init.d/xray-smart stop
+        /etc/init.d/xray-smart disable
+    fi
+    success=yes
+    echo 'Бэкап восстановлен: ключи, три группы маршрутов и состояние сервиса.' > "$ROOT/restore-status"
+    say 'Бэкап восстановлен без проверки подключения и скачивания DAT.'
+    if [ "$pending" = yes ]; then say 'Категории сохранены и ожидают DAT. Сейчас применены явные домены/IP; обнови DAT отдельно.'; fi
+}
+case "${1:-}" in
+    export) export_backup "${2:--}" "${3:-public}" ;;
+    restore) [ "$#" -eq 2 ] || exit 2; restore_backup "$2" ;;
+    *) exit 2 ;;
+esac
