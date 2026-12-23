@@ -7,7 +7,7 @@ import unittest
 
 
 class ProfileTest(unittest.TestCase):
-    def render(self, domains):
+    def render(self, domains, manual=False):
         script = (Path(__file__).resolve().parents[1] / "install.sh").read_text()
         renderer = script.split("<<'XRAY_PROFILE'\n", 1)[1].split("\nXRAY_PROFILE\n", 1)[0]
         profile = [
@@ -17,6 +17,14 @@ class ProfileTest(unittest.TestCase):
             {"slot": -1, "network": "tcp,udp"},
         ]
         config = {"outbounds": [{"tag": "proxy-ru01"}], "routing": {"rules": []}}
+        if manual:
+            profile[0]["manualJSON"] = True
+            profile[0]["groups"] = [{"kind": "random", "members": [1]}]
+            profile.pop()  # No provider catch-all
+        config["routing"]["rules"] = [
+            {"type": "field", "domain": ["domain:local.invalid"], "balancerTag": "auto-proxy"},
+            {"type": "field", "network": "tcp,udp", "outboundTag": "block"},
+        ]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "profile.json"
             path.write_text(json.dumps(profile))
@@ -24,6 +32,17 @@ class ProfileTest(unittest.TestCase):
                 ["jq", "-e", "--argjson", "count", "1", "--slurpfile", "profile", str(path), renderer],
                 input=json.dumps(config), text=True, capture_output=True,
             )
+
+    def test_manual_profile_order(self):
+        result = self.render(["domain:example.invalid"], manual=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        routing = json.loads(result.stdout)["routing"]
+        local, port, domain, fallback = routing["rules"]
+        self.assertEqual(local["balancerTag"], routing["balancers"][0]["tag"])
+        self.assertEqual(local["domain"], ["domain:local.invalid"])
+        self.assertEqual(port["port"], "25")
+        self.assertEqual(domain["outboundTag"], "proxy-ru01")
+        self.assertEqual(fallback["outboundTag"], "block")
 
     def test_long_list(self):
         for size in (1024, 1025, 1300):

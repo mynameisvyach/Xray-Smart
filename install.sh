@@ -402,12 +402,15 @@ candidate() (
     done < "$linkfile"
     has_geo=true
     [ "$fallback" != yes ] || has_geo=false
+    profile=${XRAY_PROFILE_FILE:-$ROOT/profile.json}
+    if [ -s "$profile" ] && jq -e '.[0].manualJSON==true' "$profile" >/dev/null;then
+        jq '.manualJSON=true' "$work/routes.json" > "$work/mixed" && mv "$work/mixed" "$work/routes.json" || return 1
+    fi
     if ! jq --slurpfile nodes "$nodes" --slurpfile routes "$work/routes.json" \
         --argjson node_count "$((i-1))" --argjson has_geo "$has_geo" --arg assets "$assets" \
         -f "$SYSTEM/routing.jq" "$ROOT/base-geo.json" > "$output"; then
         rm -rf "$work"; return 1
     fi
-    profile=${XRAY_PROFILE_FILE:-$ROOT/profile.json}
     # Legacy subscriptions without rules used an empty array, also found in manual backups.
     if [ -z "${XRAY_PROFILE_FILE:-}" ] && [ -f "$ROOT/subscription.json" ] &&
         { [ ! -s "$profile" ] || jq -e '.==[]' "$profile" >/dev/null; }; then
@@ -959,7 +962,7 @@ for (let action in ['block','direct','proxy']) {
 if (length(requested.geosite)>100 || length(requested.geoip)>100)
     die('Можно выбрать не больше 100 разных категорий каждого вида');
 // Do not modify the saved selection or backups.
-if (ARGV[0] == 'categories' && (fallback == 'proxy' || result.skipFallback)) {
+if (ARGV[0] == 'categories' && ARGV[3] != 'mixed' && (fallback == 'proxy' || result.skipFallback)) {
     for (let kind in ['geosite','geoip'])
     {
         requested[kind] = [];
@@ -1032,6 +1035,7 @@ else
      ($meta.defaultSlot|type!="number" or .!=floor or .< -1 or .>$count) or
      (["AsIs","IPIfNonMatch","IPOnDemand"]|index($meta.strategy))==null then error("profile")
   else
+    [.routing.rules[]|select(.inboundTag==null)] as $local |
     ($meta.defaultSlot|tag) as $first |
     .outbounds |= (map(select(.tag==$first))+map(select(.tag!=$first))) |
     del(.routing.balancers) |
@@ -1057,10 +1061,17 @@ else
       {tag:("profile-loop-"+($n|tostring)),target:("profile-"+($to|tostring))}] as $hops |
     .outbounds+=[$hops[]|{tag,protocol:"loopback",settings:{inboundTag:.tag}}] |
     .routing.domainStrategy=$meta.strategy |
+    (first(range(0;($groups|length)) as $i | select(($groups[$i].members|length)>0) | $i) // null) as $pool |
+    def localTarget:
+      if .balancerTag=="auto-proxy" then del(.balancerTag) +
+        (if $pool!=null then {balancerTag:("profile-"+($pool|tostring))} else {outboundTag:"proxy-ru01"} end)
+      else . end;
     .routing.rules = ([.routing.rules[]|select(.inboundTag!=null)] +
       [$hops[]|{type:"field",inboundTag:[.tag],balancerTag:.target}] +
+      (if $meta.manualJSON==true then [$local[:-1][]|localTarget] else [] end) +
       [$rules[]|.slot as $i|.dnsTarget as $dns|del(.slot,.dnsTarget)|with_entries(select(.value!=null))|
-       .+{type:"field"}+(if $dns then {outboundTag:"profile-dns"} elif $i < -1 then {balancerTag:("profile-"+((-2-$i)|tostring))} else {outboundTag:($i|tag)} end)])
+       .+{type:"field"}+(if $dns then {outboundTag:"profile-dns"} elif $i < -1 then {balancerTag:("profile-"+((-2-$i)|tostring))} else {outboundTag:($i|tag)} end)] +
+      (if $meta.manualJSON==true then [$local[-1]|objects|localTarget] else [] end))
   end
 end
 XRAY_PROFILE
@@ -1314,7 +1325,6 @@ def unavailable($reason):
         unavailable($reason)
     )) |
     select(.name|nameok) |
-    if env.XRAY_PREVIEW=="1" and ($entry|type)=="object" then .sourceProfile=$entry else . end |
     if all(.links[];type=="string" and length<=2048 and (explode|all(.[];.>=32 and .!=127)))
     then . else .links=[] | .issue="Недопустимая ссылка" end] |
 select(length>0 and length<=256) |
@@ -1322,79 +1332,7 @@ if length>1 and length<=64 and all(.[];.encoded and .issue==null) then
   [{name:"Все узлы VLESS",links:[.[].links[]],rules:[],complex:false,encoded:false,group:true}] + .
 else . end
 XRAY_SUB_PARSER
-    cat > "$SYSTEM/inspect.jq" <<'XRAY_INSPECT'
-# Input is the transient parser output. Only known enums, counts and local tag aliases leave the router.
-def list: if type=="array" then . elif .==null then [] else [.] end;
-def obj: if type=="object" then . else {} end;
-def enum($values): . as $v | if $v==null then null elif ($values|index($v))!=null and ($v|type)=="string" then $v else "other" end;
-def shape($keys):
-  obj | to_entries | map(. as $f | select(($keys|index($f.key))!=null) |
-    .value |= (if type=="array" then {array:length} elif type=="object" then {object:length} else type end)) | from_entries;
-def schema($keys):
-  obj | {fields:shape($keys),otherFields:((keys-$keys)|length)};
-def proto: enum(["vless","vmess","shadowsocks","trojan","wireguard","socks","http","mixed","tun","dns","dokodemo-door","tunnel","loopback","blackhole","freedom","hysteria"]);
-def clean: with_entries(select(.value!=null));
-def net: enum(["raw","tcp","udp","tcp,udp","udp,tcp","grpc","ws","httpupgrade","xhttp","splithttp","quic","kcp","h2","http"]);
-def secure: enum(["none","tls","reality"]);
-def kind: enum(["random","leastLoad","leastPing","roundRobin"]);
-def linkmeta:
-  def param($k): (split("#")[0]|split("?")[1] // ""|split("&")|map(select(startswith($k+"="))|split("=")[1])|first);
-  {transport:(param("type")|net),security:(param("security")|secure),vision:(param("flow")=="xtls-rprx-vision")}|clean;
-def tagclass:
-  ascii_downcase as $t |
-  if (["api","metrics","dns","dns-in","dns-out","dns-internal","dns-local","dns-remote","dns-direct","dns-proxy","dns-query","dns-inbound","dns-server","dns-tag","dnsin","dnsout","http","socks","tun","mixed","socks-in","http-in","tun-in"]|index($t))!=null then $t
-  elif ($t|contains("dns")) then "dns-like"
-  elif ($t|contains("tun")) then "tun-like"
-  elif ($t|contains("socks")) then "socks-like"
-  elif ($t|contains("http")) then "http-like" else "custom" end;
-def report:
-. as $p |
-(.sourceProfile|obj) as $cfg |
-($cfg.routing|obj) as $routing |
-($cfg.dns|obj) as $dns |
-($cfg.inbounds|list|map(obj)) as $ins |
-($cfg.outbounds|list|map(obj)) as $outs |
-($routing.balancers|list|map(obj)) as $groups |
-($routing.rules|list|map(obj)) as $rules |
-([$dns.tag,($dns.servers|list[]|obj|.tag)]|map(strings)) as $dnsTags |
-([$ins[].tag,$outs[].tag,($outs[]|.settings|obj|.inboundTag),$groups[].tag,$dnsTags[],($cfg.api|obj|.tag),($cfg.metrics|obj|.tag),
-  ($rules[]|(.inboundTag|list[]),.outboundTag,.balancerTag),($groups[]|.fallbackTag),$p.entries[]?]
-  | map(strings) | unique) as $all |
-(reduce range(0;($all|length)) as $n ({}; .[$all[$n]]=("T"+(($n+1)|tostring)))) as $map |
-def id: if type=="string" then $map[.] else null end;
-def ids: list|map(strings|id);
-def refs: list|map(strings|. as $t|{tag:id,kind:tagclass,declared:any($ins[];.tag==$t),dns:(($dnsTags|index($t))!=null)});
-def outbound:
-  . as $o | (.streamSettings|obj) as $s |
-  {tag:(.tag|id),protocol:(.protocol|proto),transport:(($s.network // $s.method)|net),security:($s.security|secure),
-   settings:(.settings|schema(["address","port","id","flow","encryption","vnext","servers","users","redirect","response","network","rules","domainStrategy","userLevel","inboundTag"])),
-   loopback:(.settings|obj|.inboundTag|id),
-   stream:($s|schema(["network","method","security","realitySettings","tlsSettings","wsSettings","tcpSettings","rawSettings","xhttpSettings","grpcSettings","httpupgradeSettings","sockopt","finalmask"])),
-   chained:(.proxySettings!=null or ($s.sockopt|obj|.dialerProxy)!=null),mux:(.mux|obj|.enabled==true)}|clean;
-def rule:
-  .key as $n | .value |
-  {number:($n+1),inboundTag:(.inboundTag|refs),outboundTag:(.outboundTag|id),balancerTag:(.balancerTag|id),
-   network:(.network|net),disabled:(.disabled==true or .enabled==false),
-   matches:([.domain,.domains,.ip,.source,.sourceIP,.localIP]|map(list[])|map(strings|ascii_downcase|split(":")[0]|
-       enum(["geosite","geoip","regexp","ext","ext-ip","ext-domain","full","domain","keyword"]))|group_by(.)|map({kind:.[0],count:length}))}+
-   schema(["type","inboundTag","outboundTag","balancerTag","ruleTag","domainMatcher","domain","domains","ip","port","network","protocol","source","sourcePort","sourceIP","localIP","localPort","attrs","user","process","processName","app","packageName","vlessRoute","action","outbound","ruleSet","enabled","disabled","remarks","comment","name","tag","id"]);
-{
- source:(if $p.group then "list" elif $p.encoded then "VLESS" else "Xray JSON" end),
- result:{directReserve:($p.directReserve==true),guarded:($p.guarded==true),compatible:($p.complex!=true and $p.issue==null and $p.group!=true),reason:($p.reason // $p.issue),usable:($p.links|length),skipped:($p.skipped // 0),mappedRules:($p.rules|length),lanChoices:($p.entries|refs)},
- structure:($cfg|schema(["inbounds","outbounds","dns","routing","fakedns","fakeDns","api","metrics","log","stats","observatory","burstObservatory","policy","reverse","transport","remarks","name","version"])),
- inbounds:[$ins[]|{tag:(.tag|id),protocol:(.protocol|proto),
-   settings:(.settings|schema(["network","address","port","followRedirect","udp","auth","accounts","clients","userLevel","mtu","name"])),
-   sniffing:(.sniffing|obj|.enabled==true),transport:(.streamSettings|obj|.network|net)}],
- outbounds:[$outs[]|outbound],links:[$p.links[]|linkmeta],
- dns:{tags:($dnsTags|ids),servers:($dns.servers|list|length)},api:($cfg.api|obj|.tag|id),metrics:($cfg.metrics|obj|.tag|id),
- routing:{strategy:($routing.domainStrategy|enum(["AsIs","IPIfNonMatch","IPOnDemand"])),script:($routing.script!=null),
- balancers:[$groups[]|. as $g|{tag:(.tag|id),strategy:((if (.strategy|type)=="string" then .strategy else (.strategy|obj|.type) end)|kind),
- settings:(.strategy|obj|.settings|schema(["expected","maxRTT","tolerance","baselines","costs"])),
- emptyFallback:(.fallbackTag==""),fallback:(.fallbackTag|id),members:[$outs[]|.tag|strings|. as $tag|select(any(($g.selector|list[]|strings);. as $prefix|$tag|startswith($prefix)))|id]}],
- rules:[$rules|to_entries[]|rule]}};
-{format:"xray-smart-subscription-v1",version:"20261223-v52",
- profiles:[map(select(.group!=true))|to_entries[]|.key as $idx|.value|report+{index:($idx+1)}]}
-XRAY_INSPECT
+    rm -f "$SYSTEM/inspect.jq" /tmp/xray-smart-sub-report
     cat > "$SYSTEM/subscription.sh" <<'XRAY_SUB'
 #!/bin/sh
 set -eu
@@ -1407,10 +1345,10 @@ input=${2:-/tmp/xray-smart-web-payload}
 meta=$ROOT/subscription.json
 saved=$ROOT/saved-subscription.json
 manual=$ROOT/manual-links.txt
-source_files='links.txt subscription.json profile.json config.json saved-subscription.json manual-links.txt'
+catalog=$ROOT/manual-json.json
+source_files='manual-json.json links.txt subscription.json profile.json config.json saved-subscription.json manual-links.txt'
 list=/tmp/xray-smart-sub-list
 preview=/tmp/xray-smart-sub-preview
-report=/tmp/xray-smart-sub-report
 cooldown=/tmp/xray-smart-sub-cooldown
 state=/tmp/xray-smart-sub-status
 if [ "$mode" = daily ]; then
@@ -1494,6 +1432,11 @@ prepare_source(){
 }
 prepare_profile_data(){
     smart_profile_categories "$work/rules" > "$work/geo-needed" || stop 'Ошибка в названии категории профиля.'
+    if jq -e '.[0].manualJSON==true' "$work/rules" >/dev/null && [ -f "$ROOT/routes.json" ];then
+        jq -c --slurpfile routes "$ROOT/routes.json" 'reduce ["geosite","geoip"][] as $k (.;
+           .[$k]=([.[$k][],($routes[0]|.block,.direct,.proxy|.[$k][]?)]|unique))' "$work/geo-needed" > "$work/all-needed"
+        mv "$work/all-needed" "$work/geo-needed"
+    fi
     for kind in geosite geoip;do
         jq -c --arg k "$kind" '[.[$k][]|ascii_upcase]' "$work/geo-needed" > "$work/geo-wanted"
         [ "$(jq length "$work/geo-wanted")" -gt 0 ] || continue
@@ -1504,6 +1447,34 @@ prepare_profile_data(){
             stop "Для профиля нужны DAT. $(head -c 380 /tmp/xray-smart-geo-message 2>/dev/null || echo 'Проверь базы и наличие категорий.')"
         break
     done
+}
+is_json(){
+    [ -s "$ROOT/profile.json" ] && jq -e '.[0].manualJSON==true' "$ROOT/profile.json" >/dev/null
+}
+save_subscription(){
+    jq -cn --rawfile links "$ROOT/links.txt" \
+        --slurpfile profile "$(test -s "$ROOT/profile.json" && echo "$ROOT/profile.json" || echo /dev/null)" \
+        --slurpfile meta "$(test -s "$meta" && echo "$meta" || echo /dev/null)" '
+        {links:($links|split("\n")|map(select(length>0))),profile:($profile[0] // []),meta:($meta[0] // {})}' > "$work/saved"
+}
+json_activate(){
+    jq -ce 'select(.[0].manualJSON==true)' "$work/rules" >/dev/null || stop 'Неверный профиль JSON.'
+    prepare_profile_data
+    smart_storage_ready || stop 'Не хватает места.'
+    begin_change
+    if ! has_profile; then
+        if [ -s "$ROOT/links.txt" ];then cp "$ROOT/links.txt" "$manual";fi
+    elif ! is_json; then save_subscription; mv "$work/saved" "$saved"; fi
+    prepare_source
+    mv "$work/rules" "$ROOT/profile.json"
+    rm -f "$meta"
+    if [ -s "$work/library" ];then mv "$work/library" "$catalog";fi
+    complete_change 'Ручной JSON включён. Сначала действуют ваши правила, затем правила профиля.'
+    exit 0
+}
+public_options(){
+    jq -c '[.[]|{name,complex,group,issue,reason,skipped,guarded,directReserve,entries:(.entries|select(type=="array" and length>0) // null),count:(.links|length),rules:(.rules|length)} | with_entries(select(.value!=null and .value!=false))]' "$work/options" > "$work/public"
+    [ "$(wc -c < "$work/public")" -le 48000 ] || stop 'Слишком большой список профилей.'
 }
 activate_subscription(){
     prepare_profile_data
@@ -1550,8 +1521,22 @@ case "$mode" in
         elif jq -e '.useSavedDevice==true' "$input" >/dev/null; then
             stop 'Сохранённые данные устройства доступны только для прежней подписки.'
         fi ;;
+    sub-json-use|sub-json-delete)
+        [ -s "$catalog" ] || stop 'Нет сохранённых JSON.'
+        jq -ce --slurpfile req "$input" '[.[]|select(.name==$req[0].name)]|select(length==1)|.[0]' "$catalog" > "$work/item" || stop 'Профиль не найден.'
+        if [ "$mode" = sub-json-delete ];then
+            if is_json && jq -e --slurpfile req "$input" '.[0].name==$req[0].name' "$ROOT/profile.json" >/dev/null;then stop 'Сначала включи другой ключ.';fi
+            jq -c --slurpfile req "$input" 'map(select(.name!=$req[0].name))' "$catalog" > "$work/library"
+            mv "$work/library" "$catalog"
+            note 'JSON удалён.'
+            exit 0
+        fi
+        jq -r '.links[]' "$work/item" > "$work/links"
+        jq -ce '.profile|select(.[0].manualJSON==true)' "$work/item" > "$work/rules" || stop 'Неверный профиль.'
+        json_activate ;;
+    sub-json) : ;;
     sub-use)
-        [ -s "$saved" ] && ! has_profile || stop 'Нет сохранённого профиля подписки.'
+        [ -s "$saved" ] && { ! has_profile || is_json; } || stop 'Нет сохранённого профиля подписки.'
         jq -r '.links[]' "$saved" > "$work/links"
         jq -c '.profile' "$saved" > "$work/rules"
         jq -c '.meta' "$saved" > "$work/meta"
@@ -1559,7 +1544,7 @@ case "$mode" in
         complete_change 'Используется сохранённый профиль подписки.'
         exit 0 ;;
     sub-manual|sub-forget)
-        if ! has_profile; then
+        if ! has_profile || { is_json && [ "$mode" = sub-forget ]; }; then
             [ "$mode" = sub-forget ] || stop 'Ручной список уже используется.'
             rm -f "$saved" "$list" "$preview"
             note 'Сохранённая подписка удалена.'
@@ -1567,18 +1552,13 @@ case "$mode" in
         fi
         smart_storage_ready || stop 'Не хватает места.'
         begin_change
-        if [ "$mode" = sub-manual ];then
-            jq -cn --rawfile links "$ROOT/links.txt" \
-                --slurpfile profile "$(test -s "$ROOT/profile.json" && echo "$ROOT/profile.json" || echo /dev/null)" \
-                --slurpfile meta "$(test -s "$meta" && echo "$meta" || echo /dev/null)" '
-                {links:($links|split("\n")|map(select(length>0))),profile:($profile[0] // []),meta:($meta[0] // {})}' > "$work/saved"
-        fi
+        if [ "$mode" = sub-manual ] && ! is_json;then save_subscription;fi
         if [ -s "$manual" ];then cp "$manual" "$work/links"; else cp "$ROOT/links.txt" "$work/links"; fi
         echo '[]' > "$work/rules"
         prepare_source
         rm -f "$manual" "$meta" "$ROOT/profile.json"
         if [ "$mode" = sub-manual ];then
-            mv "$work/saved" "$saved"
+            if [ -s "$work/saved" ];then mv "$work/saved" "$saved";fi
             complete_change 'Используется ручной список VLESS.'
         else
             rm -f "$saved"
@@ -1587,11 +1567,12 @@ case "$mode" in
         exit 0 ;;
     *) exit 2 ;;
 esac
-inspect=0
-if [ "$mode" = sub-list ]; then
-    rm -f "$list" "$preview" "$report"
-    if ! jq -e '.extract==true' "$input" >/dev/null; then inspect=1; fi
-fi
+if [ "$mode" = sub-json ]; then
+    jq -ce '.profile|select(type=="object" and (.outbounds|type=="array"))' "$input" > "$work/body" || stop 'Нужен JSON Xray с outbounds.'
+    jq -Rsec -f "$SYSTEM/subscription.jq" "$work/body" > "$work/options" 2>/dev/null || stop 'Не удалось прочитать JSON Xray.'
+    jq -ce --slurpfile req "$input" 'select(length==1)|.[0]|.name=$req[0].name|select(.name|type=="string" and length>0 and length<=96 and (explode|all(.[];.>=32 and .!=127)))' "$work/options" > "$work/selected" || stop 'Проверь имя и структуру профиля.'
+else
+if [ "$mode" = sub-list ]; then rm -f "$list" "$preview"; fi
 # No URL in process arguments, log output or preview responses.
 jq -er '.url | select(type=="string" and startswith("https://") and length<=4096 and
     (explode|all(.[];.>=33 and .<=126 and .!=34 and .!=92 and .!=35)) and
@@ -1712,7 +1693,7 @@ fetch_subscription(){
         fi
         if [ ! -s "$work/body" ]; then record_failure 3 'Сервер вернул пустой ответ.'; continue; fi
         [ "$(wc -c < "$work/body")" -le 524288 ] || stop 'Размер подписки превышает 512 КиБ.'
-        if XRAY_PREVIEW="$inspect" jq -Rsec -f "$SYSTEM/subscription.jq" "$work/body" > "$work/options" 2>/dev/null; then
+        if jq -Rsec -f "$SYSTEM/subscription.jq" "$work/body" > "$work/options" 2>/dev/null; then
             printf '%s · профили получены\n' "$path_name" >> "$trace"
             return 0
         fi
@@ -1738,21 +1719,14 @@ case "$mode" in
 esac
 if [ "$mode" = sub-list ]; then
     expires=$(( $(date +%s) + 180 ))
-    expiry=0
-    if [ "$inspect" = 1 ] && { echo "$expires"; jq -ace -f "$SYSTEM/inspect.jq" "$work/options"; } > "$work/report" 2>/dev/null; then
-        expiry=$expires
-    fi
-    jq -c --argjson expiry "$expiry" '[.[]|{name,complex,group,issue,reason,skipped,guarded,directReserve,entries:(.entries|select(type=="array" and length>0) // null),count:(.links|length),rules:(.rules|length)} | with_entries(select(.value!=null and .value!=false))] | if $expiry>0 then .[0].reportExpiry=$expiry else . end' "$work/options" > "$work/public"
-    [ "$(wc -c < "$work/public")" -le 48000 ] || stop 'Слишком большой список профилей.'
+    public_options
     jq -c --arg request "$request_id" --argjson expires "$expires" '
-        {request:$request,expires:$expires,options:map(del(.sourceProfile))}
+        {request:$request,expires:$expires,options:.}
     ' "$work/options" > "$work/preview"
     mv "$work/preview" "$preview"
-    if [ "$expiry" -gt 0 ]; then mv "$work/report" "$report"; fi
     mv "$work/public" "$list"
     (trap - EXIT HUP INT TERM
      sleep 181
-     if [ "$(head -n1 "$report" 2>/dev/null || true)" = "$expires" ]; then rm -f "$report"; fi
      if [ -s "$preview" ] && jq -e --argjson end "$expires" '.expires==$end' "$preview" >/dev/null 2>&1; then
          rm -f "$preview"
      fi) </dev/null >/dev/null 2>&1 &
@@ -1760,6 +1734,7 @@ if [ "$mode" = sub-list ]; then
     exit 0
 fi
 jq -ec --slurpfile pick "$input" '[.[]|select(.name==$pick[0].name)]|select(length==1)|.[0]' "$work/options" > "$work/selected" || stop 'Имя отсутствует или повторяется. Обнови список подключений.'
+fi
 if jq -e '.issue!=null' "$work/selected" >/dev/null; then
     stop "$(jq -r '.issue' "$work/selected")"
 fi
@@ -1788,11 +1763,23 @@ else
     mv "$work/mapped" "$work/selected"
     jq -ce 'select(.complex==false and .group!=true) |
         [{defaultSlot:(.defaultSlot // 1),strategy:(.strategy // "AsIs"),groups:(.groups // [])}] + .rules' "$work/selected" > "$work/rules" ||
-        stop 'Правила этого профиля не поддерживаются. Для импорта узлов открой «VLESS-ключи».'
+        stop 'Правила этого профиля не поддерживаются. Для импорта узлов открой «Ручные ключи».'
+fi
+if [ "$mode" = sub-json ]; then
+    jq -c --slurpfile item "$work/selected" '.[0]+={manualJSON:true,name:$item[0].name}' "$work/rules" > "$work/json-rules"
+    mv "$work/json-rules" "$work/rules"
 fi
 [ "$(wc -c < "$work/rules")" -le 49152 ] || stop 'Правила профиля больше 48 КБ.'
 jq -r '.links[]' "$work/selected" > "$work/links"
 sh "$SYSTEM/installer.sh" validate-links "$work/links" > "$work/check" 2>&1 || stop 'Поддерживаются только ключи VLESS с Reality или TLS.'
+if [ "$mode" = sub-json ];then
+    old=/dev/null
+    if [ -s "$catalog" ]; then old=$catalog;fi
+    jq -cne --slurpfile old "$old" --slurpfile item "$work/selected" --slurpfile p "$work/rules" '
+       ($old[0] // []) | select(all(.[];.name!=$item[0].name)) | . + [{name:$item[0].name,links:$item[0].links,profile:$p[0]}]' > "$work/library" || stop 'Такое имя уже занято.'
+    [ "$(wc -c < "$work/library")" -le 98304 ] || stop 'Не хватает места в списке JSON (96 КиБ).'
+    json_activate
+fi
 if [ "$mode" = sub-import ]; then
     if has_profile; then stop 'Сначала включи ручной режим.'; fi
     smart_storage_ready || stop 'Не хватает места.'
@@ -1803,8 +1790,9 @@ if [ "$mode" = sub-import ]; then
 fi
 device_file=/dev/null
 [ ! -s "$work/device" ] || device_file=$work/device
-jq -c --slurpfile selected "$work/selected" --slurpfile device "$device_file" '
-    {url,name,userAgent:(.userAgent // ""),hwid:(($device[0].id // "")!="")}
+public_options
+jq -c --slurpfile choices "$work/public" --slurpfile selected "$work/selected" --slurpfile device "$device_file" '
+    {url,name,choices:$choices[0],userAgent:(.userAgent // ""),hwid:(($device[0].id // "")!="")}
     + (if ($selected[0].lanEntry // "")!="" then {lanEntry:$selected[0].lanEntry} else {} end)
     + (if ($device|length)>0 then {device:$device[0]} else {} end)
     + (if ($selected[0].skipped // 0)>0 then {skipped:$selected[0].skipped} else {} end)
@@ -1826,7 +1814,7 @@ def target($action):
   else {outboundTag:$action} end;
 def rules_for($action):
   $routes[0][$action] as $g |
-  if $action == $routes[0].fallback and ($action=="proxy" or $routes[0].skipFallback==true) then []
+  if $routes[0].manualJSON!=true and $action == $routes[0].fallback and ($action=="proxy" or $routes[0].skipFallback==true) then []
   else
   ($g.domains + (if $has_geo then [$g.geosite[] | "geosite:" + .] else [] end)) as $domains |
   ($g.ips + (if $has_geo then [$g.geoip[] | "geoip:" + .] else [] end)) as $ips |
@@ -2020,7 +2008,11 @@ mkdir -p "$stage"
 rm -f "$stage/geosite.dat" "$stage/geoip.dat"
 rm -f "$ASSET/geosite.dat.new" "$ASSET/geoip.dat.new"
 ucode "$SYSTEM/routes.uc" normalize "$selected" "$TEMP/routes.json"
-ucode "$SYSTEM/routes.uc" categories "$TEMP/routes.json" "$TEMP/categories.json"
+mixed=''
+for prof in "$ROOT/profile.json" "${XRAY_DAT_PROFILE:-/dev/null}/rules"; do
+    if [ -s "$prof" ] && jq -e '.[0].manualJSON==true' "$prof" >/dev/null;then mixed=mixed;fi
+done
+ucode "$SYSTEM/routes.uc" categories "$TEMP/routes.json" "$TEMP/categories.json" "$mixed"
 # Retain categories used by the running and parked profiles across nightly updates.
 (
     set -- /dev/null
@@ -2452,7 +2444,9 @@ if [ -s "$ROOT/github-offer.json" ]; then
 fi
 submode=false
 if [ -f "$ROOT/subscription.json" ] || { [ -s "$ROOT/profile.json" ] && jq -e 'length>0' "$ROOT/profile.json" >/dev/null; }; then submode=true;fi
-jq -n --argjson subscription "$submode" --argjson github "$github" --slurpfile pauses "$work/pauses" --argjson active "$active" --slurpfile stats "$work/stats.json" --rawfile probes "$work/probes.txt" \
+jsonmode=false
+if [ ! -f "$ROOT/subscription.json" ] && [ -s "$ROOT/profile.json" ] && jq -e '.[0].manualJSON==true' "$ROOT/profile.json" >/dev/null;then jsonmode=true;submode=false;fi
+jq -n --argjson manualJSON "$jsonmode" --argjson subscription "$submode" --argjson github "$github" --slurpfile pauses "$work/pauses" --argjson active "$active" --slurpfile stats "$work/stats.json" --rawfile probes "$work/probes.txt" \
     --argjson count "$count" --argjson running "$running" --argjson enabled "$enabled" \
     --argjson intercept "$intercept" --argjson degraded "$degraded" --argjson busy "$busy" \
     --arg pending "$(test ! -f "$ROOT/pending-routes.json" || echo yes)" \
@@ -2467,7 +2461,7 @@ jq -n --argjson subscription "$submode" --argjson github "$github" --slurpfile p
     --arg job "$(head -c 1024 /tmp/xray-smart-job-status 2>/dev/null || true)" \
     --arg restore "$(cat "$ROOT/restore-status" 2>/dev/null || true)" '
     def bytes($i;$direction): ([($stats[0].stat // [])[] | select(.name == ("outbound>>>proxy-ru"+(("0"+($i|tostring))[-2:])+">>>traffic>>>"+$direction)) | ((.value|tonumber?) // 0)]|add // 0);
-    {subscription:$subscription,core_checked:$core_checked,core_offer:$core_offer,dat_phase:$dat_phase,dat_check:$dat_check,github:$github,active_node:$active,running:$running,enabled:$enabled,intercept:$intercept,degraded:$degraded,busy:$busy,
+    {subscription:$subscription,manualJSON:$manualJSON,core_checked:$core_checked,core_offer:$core_offer,dat_phase:$dat_phase,dat_check:$dat_check,github:$github,active_node:$active,running:$running,enabled:$enabled,intercept:$intercept,degraded:$degraded,busy:$busy,
      core_update_message:$core_message,routes_pending:($subscription==false and $pending=="yes"),manager_version:$manager,core:$core,last_update:$last,job:$job,restore_status:$restore,
      nodes:[range(1;$count+1) as $i | {index:$i,pause:($pauses[$i-1] // 0),delay:($probes|split("\n")|.[$i-1]),upload:bytes($i;"uplink"),download:bytes($i;"downlink")}]} '
 XRAY_STATUS
@@ -2478,7 +2472,7 @@ action=${1:-}
 path=${2:-}
 case "$action" in
     diagnose|manager-check|dat-check|enable|disable|restart|update-geo|uninstall|core-check|core-update|reset-settings|manager-update|switch-link|select-link) ;;
-    sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use|set-health-settings|set-exclusions|set-routes|import-backup|add-link|set-link|delete-link) ;;
+    sub-json|sub-json-use|sub-json-delete|sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use|set-health-settings|set-exclusions|set-routes|import-backup|add-link|set-link|delete-link) ;;
     *) rmdir /tmp/xray-smart-web-job.lock 2>/dev/null; exit 2 ;;
 esac
 trap 'rm -f /tmp/xray-smart-web-payload; rmdir /tmp/xray-smart-web-job.lock 2>/dev/null || true' EXIT
@@ -2493,7 +2487,7 @@ case "$action" in
             printf 'Готово: %s\n' "$message" > /tmp/xray-smart-job-status
         else echo 'Ошибка: не удалось завершить диагностику.' > /tmp/xray-smart-job-status; fi
         exit "$result" ;;
-    sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use)
+    sub-json|sub-json-use|sub-json-delete|sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use)
         sh /usr/libexec/xray-smart/subscription.sh "$action" >/dev/null 2>&1; result=$?
         if [ "$result" = 0 ]; then prefix=Готово; else prefix=Ошибка; fi
         printf '%s: %s\n' "$prefix" "$(cat /tmp/xray-smart-sub-status 2>/dev/null || echo 'Проверь подписку.')" > /tmp/xray-smart-job-status
@@ -2562,17 +2556,19 @@ export_backup() {
     [ -s "$profilefile" ] || profilefile=/dev/null
     metafile=/dev/null
     savedfile=/dev/null
+    jsonfile=/dev/null
+    [ ! -s "$ROOT/manual-json.json" ] || jsonfile=$ROOT/manual-json.json
     manualfile=/dev/null
     [ ! -s "$ROOT/subscription.json" ] || metafile=$ROOT/subscription.json
     [ ! -s "$ROOT/saved-subscription.json" ] || savedfile=$ROOT/saved-subscription.json
     [ ! -s "$ROOT/manual-links.txt" ] || manualfile=$ROOT/manual-links.txt
     jq -cn --slurpfile profile "$profilefile" --slurpfile health "$ROOT/health-settings.json" --slurpfile exclusions "$ROOT/exclusions.json" --rawfile links "$ROOT/links.txt" --slurpfile routes "$backup_routes" \
-        --slurpfile sub "$metafile" --slurpfile saved "$savedfile" --rawfile manual "$manualfile" \
+        --slurpfile library "$jsonfile" --slurpfile sub "$metafile" --slurpfile saved "$savedfile" --rawfile manual "$manualfile" \
         --arg date "$(date -Iseconds)" --argjson enabled "$enabled" --arg scope "${2:-public}" '
         def links: split("\n")|map(select(length>0));
         {format:"xray-smart-backup",version:2,profile:($profile[0] // []),created_at:$date,settings:{enabled:$enabled},links:($links|links),routes:$routes[0],exclusions:$exclusions[0],health_settings:$health[0],
-         subscription:($sub[0] // null),saved_subscription:($saved[0] // null),manual_links:($manual|links)}
-        | if $scope=="internal" then . else del(.subscription.lanEntry?,.saved_subscription.meta.lanEntry?,.subscription.url?,.subscription.device?,.subscription.userAgent?,.saved_subscription.meta.url?,.saved_subscription.meta.device?,.saved_subscription.meta.userAgent?) end'
+         subscription:($sub[0] // null),saved_subscription:($saved[0] // null),manual_links:($manual|links),manual_json:[($library[0] // [])[]|select(.profile!=$profile[0] or .links!=($links|links))]}
+        | if $scope=="internal" then . else del(.subscription.choices?,.saved_subscription.meta.choices?,.subscription.lanEntry?,.saved_subscription.meta.lanEntry?,.subscription.url?,.subscription.device?,.subscription.userAgent?,.saved_subscription.meta.url?,.saved_subscription.meta.device?,.saved_subscription.meta.userAgent?) end'
 }
 restore_backup() {
     smart_storage_ready || return 1
@@ -2592,7 +2588,7 @@ restore_backup() {
         trap - EXIT HUP INT TERM
         if [ "$changed" = yes ] && [ "$success" != yes ]; then
             smart_detach
-            for name in profile.json subscription.json saved-subscription.json manual-links.txt health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
+            for name in profile.json subscription.json saved-subscription.json manual-links.txt manual-json.json health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
                 if [ -f "$work/old/$name" ]; then cp -p "$work/old/$name" "$ROOT/$name"; else rm -f "$ROOT/$name"; fi
             done
             if [ -f "$work/config.json" ]; then cp -p "$work/config.json" "$CONF"; else rm -f "$CONF"; fi
@@ -2617,13 +2613,15 @@ restore_backup() {
     ucode "$SYSTEM/health-settings.uc" validate "$work/health-input.json" "$work/health-settings.json"
     enabled=$(jq -r '.settings.enabled' "$source")
     mkdir -p "$work/old" "$ROOT/geo"
-    for name in profile.json subscription.json saved-subscription.json manual-links.txt health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
+    for name in profile.json subscription.json saved-subscription.json manual-links.txt manual-json.json health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
         [ ! -f "$ROOT/$name" ] || cp -p "$ROOT/$name" "$work/old/$name"
     done
     [ ! -f "$CONF" ] || cp -p "$CONF" "$work/config.json"
     # Local validation only. Missing DAT must not prevent importing settings.
     pending=no
-    ucode "$SYSTEM/routes.uc" categories "$work/routes.json" "$work/categories.json"
+    mixed=''
+    if jq -e '.profile[0].manualJSON==true' "$source" >/dev/null;then mixed=mixed;fi
+    ucode "$SYSTEM/routes.uc" categories "$work/routes.json" "$work/categories.json" "$mixed"
     for kind in geosite geoip; do
         jq -c --arg k "$kind" '[.[$k][] | ascii_upcase]' "$work/categories.json" > "$work/wanted.json"
         if [ "$(jq 'length' "$work/wanted.json")" -gt 0 ]; then
@@ -2641,7 +2639,7 @@ restore_backup() {
         def meta:
             if type!="object" then error("subscription metadata")
             else {name:(.name // "Из бэкапа"),hwid:($scope=="internal" and .hwid==true)} +
-                (if $scope=="internal" and (.url|type=="string" and startswith("https://")) then ({url,userAgent:(.userAgent // "")} + (if .lanEntry then {lanEntry} else {} end) + (if .device then {device} else {} end)) else {} end)
+                (if $scope=="internal" and (.url|type=="string" and startswith("https://")) then ({url,userAgent:(.userAgent // ""),choices:(.choices // [])} + (if .lanEntry then {lanEntry} else {} end) + (if .device then {device} else {} end)) else {} end)
             end;
         (.saved_subscription // null) as $saved |
         {active:(if .subscription!=null then (.subscription|meta) else null end),
@@ -2661,12 +2659,21 @@ restore_backup() {
         jq -c '.saved.profile' "$work/sources" > "$work/saved-rules"
         XRAY_PROFILE_FILE=$work/saved-rules sh "$SYSTEM/installer.sh" candidate "$work/saved-links" "$work/routes.json" "$ROOT/geo/" "$work/saved-config" "$pending"
     fi
+    jq -ce '. as $backup | (.manual_json // []) |
+        if $backup.profile[0].manualJSON==true then
+            . + [{name:$backup.profile[0].name,profile:$backup.profile,links:$backup.links}]
+        else . end |
+        select(type=="array" and (map(.name)|length==(unique|length)) and all(.[];
+        (.name|type=="string" and length>0 and length<=96) and
+        (.links|type=="array" and length>0 and length<=64 and all(.[];type=="string" and length<=2048 and startswith("vless://") and (contains("\n")|not) and (contains("\r")|not))) and
+        (.name==.profile[0].name and (.profile|type=="array" and .[0].manualJSON==true))))' "$source" > "$work/manual-json.json"
+    [ "$(wc -c < "$work/manual-json.json")" -le 98304 ] || return 1
     changed=yes
     smart_detach
     cp "$work/health-settings.json" "$ROOT/health-settings.json"
     cp "$work/exclusions.json" "$ROOT/exclusions.json"
     cp "$work/profile.json" "$ROOT/profile.json"
-    for file in subscription.json saved-subscription.json manual-links.txt; do
+    for file in subscription.json saved-subscription.json manual-links.txt manual-json.json; do
         rm -f "$ROOT/$file"
         [ ! -s "$work/$file" ] || cp "$work/$file" "$ROOT/$file"
     done
@@ -3118,26 +3125,16 @@ return {
         let saved=parse(readfile(root+'saved-subscription.json')||'{}',{});
         let meta=activeMeta ? parse(activeMeta,{}) : (saved.meta||{});
         let profile=parse(readfile(root+'profile.json')||'[]',[]);
-        return {lanEntry:meta.lanEntry||'',deviceID:meta.device?.id||'',deviceOS:meta.device?.os||'',deviceModel:meta.device?.model||'',deviceVersion:meta.device?.version||'',active:!!activeMeta||length(profile)>0,saved:!!saved.links,manual:!!trim(readfile(root+'manual-links.txt')||''),linked:!!meta.url,name:meta.name||'Из бэкапа',hwid:!!meta.hwid,customDevice:!!meta.device,userAgent:meta.userAgent||'',message:trim(readfile('/tmp/xray-smart-sub-status')||''),options:parse(readfile('/tmp/xray-smart-sub-list')||'[]',[])};
-    }},
-    subscriptionReport:{args:{expiry:0,cursor:0},call:function(req){
-        let expiry=req.args.expiry, cursor=req.args.cursor;
-        if(type(expiry)!='int'||type(cursor)!='int'||cursor<0||expiry<=time())return {ok:false};
-        let path='/tmp/xray-smart-sub-report', header=sprintf('%d\n',expiry);
-        let st=stat(path);
-        if(!st||cursor+length(header)>=st.size)return {ok:false};
-        let f=open(path,'r');
-        if(!f)return {ok:false};
-        if(f.read(length(header))!=header||!f.seek(length(header)+cursor)){f.close();return {ok:false};}
-        let part=f.read(16384), more=f.tell()<st.size;
-        f.close();
-        return {ok:!!part,part:part,more:more};
+        let manualJSON=length(profile)>0 && profile[0].manualJSON==true;
+        let library=[];
+        for(let item in parse(readfile(root+'manual-json.json')||'[]',[]))push(library,{name:item.name,count:length(item.links)});
+        return {manualJSON:manualJSON,jsonName:manualJSON?profile[0].name:'',library:library,choices:meta.choices||[],lanEntry:meta.lanEntry||'',deviceID:meta.device?.id||'',deviceOS:meta.device?.os||'',deviceModel:meta.device?.model||'',deviceVersion:meta.device?.version||'',active:!!activeMeta||(!manualJSON&&length(profile)>0),saved:!!saved.links,manual:!!trim(readfile(root+'manual-links.txt')||''),linked:!!meta.url,name:meta.name||'Из бэкапа',hwid:!!meta.hwid,customDevice:!!meta.device,userAgent:meta.userAgent||'',message:trim(readfile('/tmp/xray-smart-sub-status')||''),options:parse(readfile('/tmp/xray-smart-sub-list')||'[]',[])};
     }},
     subscriptionAction:{args:{data:''},call:function(req){
         let s=req.args.data;
-        if(type(s)!='string'||length(s)>8192)return {ok:false,message:'Неверные данные подписки'};
+        if(type(s)!='string'||length(s)>60000)return {ok:false,message:'Слишком большой профиль (до 60 000 байт)'};
         let b=parse(s,null);
-        if(type(b)!='object'||type(b.action)!='string'||index(['sub-list','sub-apply','sub-import','sub-refresh','sub-forget','sub-manual','sub-use'],b.action)<0)return {ok:false,message:'Неверное действие'};
+        if(type(b)!='object'||type(b.action)!='string'||index(['sub-json','sub-json-use','sub-json-delete','sub-list','sub-apply','sub-import','sub-refresh','sub-forget','sub-manual','sub-use'],b.action)<0)return {ok:false,message:'Неверное действие'};
         return queued(b.action,s,null);
     }},
     exportBackup:{call:function() {
@@ -3163,7 +3160,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261223-v52';
+var UI_VERSION='20261223-v53';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status'), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -3255,12 +3252,17 @@ return view.extend({
     function button(label,action,confirmation){return E('button',{class:'btn cbi-button',click:function(){if(latest.busy)return;if(!confirmation||window.confirm(confirmation)){afterAction=action;result(controlCall(action),action==='reset-settings');}}},label);}
     function setStatus(s){
         latest=s;
-        switcher.hidden=!!s.subscription;
+        switcher.hidden=!!s.subscription||!!s.manualJSON;
+        if(routeHelp){
+            routeHelp.textContent=s.manualJSON?'Сначала все явные правила BLOCK → DIRECT → PROXY, затем правила JSON. Если ничего не совпало, действует общий выбор.':'Правила общего блока сохраняются, но после применения работают только два других блока. Порядок проверки оставшихся правил — BLOCK → DIRECT → PROXY. Нажми ×, чтобы освободить пункт.';
+            routeFooter.textContent=s.manualJSON?'PROXY использует первую непустую группу JSON или первый VLESS.':'При отказе всех узлов LAN переходит на прямой доступ, включая заблокированные адреса.';
+            if(updateCounts&&routeHelp.mixed!==!!s.manualJSON){routeHelp.mixed=!!s.manualJSON;updateCounts();}
+        }
         if(tabs&&tabs[2]){
             tabs[2].btn.hidden=!!s.subscription;
             if(s.subscription&&!tabs[2].panel.hidden)activate(0);
         }
-        if(healthBtn&&s.subscription)healthBtn.hidden=true;
+        if(healthBtn&&(s.subscription||s.manualJSON))healthBtn.hidden=true;
         var gh=s.github||{};
         githubText.textContent=(gh.message||'Проверка GitHub ежедневно в 00:00')+(gh.checked?' · '+new Date(gh.checked).toLocaleString('ru-RU'):'');
         installUpdate.disabled=!!s.busy||gh.available!==true||!/^[0-9a-f]{64}$/.test(gh.digest||'');
@@ -3278,7 +3280,7 @@ return view.extend({
         var mode=!s.enabled?'Выключен':!s.running?'Остановлен':s.degraded?'Нет узлов':'Работает';
         state.replaceChildren(tile('Служба',mode,!s.enabled?'':s.running&&!s.degraded?'ok':'warn'),
           tile('Трафик LAN',s.intercept?'Перехват':'Напрямую',s.intercept?'ok':s.enabled?'warn':''),
-          s.subscription?tile('Источник','Подписка'):tile('Активный ключ',s.active_node?'№ '+s.active_node:'—'),tile('Обновление DAT',dt));
+          s.subscription?tile('Источник','Подписка'):s.manualJSON?tile('Источник','Ручной JSON'):tile('Активный ключ',s.active_node?'№ '+s.active_node:'—'),tile('Обновление DAT',dt));
 
         Object.keys(selectButtons).forEach(function(k){
             var b=selectButtons[k],active=Number(k)===s.active_node&&s.running;
@@ -3301,7 +3303,7 @@ return view.extend({
             if(done&&done.indexOf('sub-')===0){
                 subLoad(done==='sub-list').then(function(){
                     if(done!=='sub-list'){
-                        if((s.job||'').startsWith('Готово:')){subChoice.hidden=true;subURL.value='';sourceURL='';}
+                        if((s.job||'').startsWith('Готово:')){subURL.value='';sourceURL='';}
                         loadManualLinks().then(function(v){renderLinks(v.links||[]);setStatus(latest);});
                     }
                 });
@@ -3364,7 +3366,7 @@ return view.extend({
         ])]);
     }
     function loadManualLinks(){
-        return subActive ? Promise.resolve({links:[]}) : linksCall();
+        return (subActive||jsonActive) ? Promise.resolve({links:[]}) : linksCall();
     }
     function renderLinks(values){
         keysLoaded=true;
@@ -3392,7 +3394,7 @@ return view.extend({
         });
         var input=E('input',{type:'password',placeholder:'vless://…',autocomplete:'off',style:'width:min(100%,650px);margin:8px 0'});
         var add=E('button',{class:'btn cbi-button-action',click:function(){result(addLink(input.value),'links');}},'+ Добавить');
-        if(subActive)return;add.disabled=values.length>=64;
+        if(subActive||jsonActive)return;add.disabled=values.length>=64;
         links.appendChild(E('div',{},[input,add]));
     }
     var manualContainer=E('div',{},[links]);
@@ -3453,16 +3455,63 @@ return view.extend({
 
             }
         }
-        if(action==='sub-manual'&&!hasManual&&!window.confirm('Ручной список пуст. Скопировать в него текущие узлы подписки без правил профиля?'))return;
+        if(action==='sub-manual'&&!hasManual&&!window.confirm('Ручной список пуст. Скопировать в него текущие узлы без правил профиля?'))return;
         if(action==='sub-forget'&&!window.confirm('Удалить сохранённую подписку?'))return;
         afterAction=action;subMessage.textContent='Выполняется…';result(subSend(JSON.stringify(payload)));
     }
     function subBtn(text,action){return E('button',{class:'btn',click:function(){subRun(action);}},text);}
     var refreshSub=subBtn('Обновить сейчас','sub-refresh'),manualSub=subBtn('Включить ручной список','sub-manual'),
         useSub=subBtn('Включить подписку','sub-use'),forgetSub=subBtn('Удалить подписку','sub-forget');
-    var sourceMode='',extracting=false,hasSaved=false;
+    var sourceMode='',extracting=false,hasSaved=false,jsonActive=false,savedChoices=[],savedName='',savedEntry='';
+    var jsonBox=E('div',{hidden:true}),jsonList=E('div'),jsonText=E('textarea',{rows:6,placeholder:'Вставь JSON Xray с outbounds и routing',autocomplete:'off',spellcheck:false,style:'width:100%;font-family:monospace'});
+    var jsonName=E('input',{type:'text',placeholder:'Имя ключа',maxlength:96,autocomplete:'off'}),jsonEntry=E('select',{hidden:true});
+    function sendJSON(data){
+        if(latest.busy)return;
+        var body=JSON.stringify(data);
+        if(new Blob([body]).size>60000){notify({ok:false,message:'Профиль больше 60 000 байт. Вставь один профиль.'});return;}
+        afterAction=data.action;subMessage.textContent='Выполняется…';result(subSend(body));
+    }
+    function parseJSONKey(){
+        var obj=JSON.parse(jsonText.value.trim());
+        if(Array.isArray(obj)&&obj.length===1)obj=obj[0];
+        if(!obj||!Array.isArray(obj.outbounds))throw Error();
+        return obj;
+    }
+    jsonText.addEventListener('input',function(){
+        jsonEntry.hidden=true;jsonEntry.value='';
+        try{
+            var obj=parseJSONKey(), tags=[];
+            (obj.routing&&obj.routing.rules||[]).forEach(function(rule){
+                [].concat(rule.inboundTag||[]).forEach(function(tag){if(typeof tag==='string'&&tags.indexOf(tag)<0)tags.push(tag);});
+            });
+            jsonEntry.replaceChildren(E('option',{value:''},'Вход LAN · автоматически'));
+            tags.forEach(function(tag){jsonEntry.appendChild(E('option',{value:tag},document.createTextNode(tag)));});
+            jsonEntry.hidden=tags.length<2;
+        }catch(e){}
+    });
+    function renderLibrary(v){
+        jsonList.replaceChildren();
+        (v.library||[]).forEach(function(item){
+            var active=v.manualJSON&&item.name===v.jsonName;
+            jsonList.appendChild(E('div',{class:'xs-row'},[
+                E('strong',{},document.createTextNode(item.name+' · '+item.count+' VLESS')),
+                E('button',{class:'btn',disabled:active,click:function(){sendJSON({action:'sub-json-use',name:item.name});}},active?'Активен':'Включить этот ключ'),
+                E('button',{class:'btn',disabled:active,click:function(){if(window.confirm('Удалить JSON «'+item.name+'»?'))sendJSON({action:'sub-json-delete',name:item.name});}},'Удалить')
+            ]));
+        });
+    }
+    jsonBox.append(jsonList,E('details',{class:'xs-key'},[
+        E('summary',{},'Добавить JSON-профиль'),jsonText,
+        E('div',{class:'xs-row'},[jsonName,jsonEntry,E('button',{class:'btn cbi-button-action',click:function(){
+            var obj;
+            try{obj=parseJSONKey();}catch(e){notify({ok:false,message:'Вставь один JSON-профиль Xray с массивом outbounds.'});return;}
+            var name=jsonName.value.trim()||String(obj.remarks||obj.name||'JSON').slice(0,96);
+            sendJSON({action:'sub-json',name:name,profile:obj,lanEntry:jsonEntry.value||''});
+        }},'Сохранить и включить')]),
+        E('small',{},'Сначала ваши правила, затем маршруты JSON. Для остальных соединений действует выбор из раздела «Маршрутизация».')
+    ]));
     var sourceContainer=E('div'),sourceTabs=E('div',{class:'xs-row'}),sourceForm=E('div',{class:'xs-key',role:'group'});
-    var manualTab=E('button',{class:'btn',click:function(){if(!latest.busy)showSource('manual');}},'VLESS-ключи');
+    var manualTab=E('button',{class:'btn',click:function(){if(!latest.busy)showSource('manual');}},'Ручные ключи');
     var subscriptionTab=E('button',{class:'btn',click:function(){if(!latest.busy)showSource('subscription');}},'Подписка');
     var extract=E('button',{class:'btn',click:function(){showSource('manual',true);}},'Извлечь из подписки');
     var applySub=subBtn('Применить профиль','sub-apply'),importSub=subBtn('Импортировать ключи','sub-import');
@@ -3518,17 +3567,19 @@ return view.extend({
         var manual=mode==='manual';
         manualTab.setAttribute('aria-pressed',String(manual));
         subscriptionTab.setAttribute('aria-pressed',String(!manual));
-        links.hidden=!manual||subActive||extracting;
+        links.hidden=!manual||subActive||jsonActive||extracting;
+        jsonBox.hidden=!manual||extracting;
+        if(!manual&&!keep&&linked&&savedChoices.length)fillChoices(savedChoices,true);
 
-        extract.hidden=!manual||subActive||extracting;
-        manualSub.hidden=!manual||!subActive;
+        extract.hidden=!manual||subActive||jsonActive||extracting;
+        manualSub.hidden=!manual||(!subActive&&!jsonActive);
         sourceForm.hidden=manual&&!extracting;
         mountInputs();
         refreshSub.hidden=manual||!subActive||!linked;
         useSub.hidden=manual||subActive||!hasSaved;
         forgetSub.hidden=manual||(!subActive&&!hasSaved);
         deviceFields.hidden=extracting;
-        healthBtn.hidden=subActive||!manual||extracting;
+        healthBtn.hidden=subActive||jsonActive||!manual||extracting;
         subURL.placeholder=extracting||!linked?'https://…':'Оставь пустым для текущей подписки';
         applySub.hidden=extracting;
         importSub.hidden=!extracting;
@@ -3566,29 +3617,36 @@ return view.extend({
     lanEntry.addEventListener('change',function(){applySub.disabled=!lanEntry.value;});
     subChoice.append(subSelect,entryRow,applySub,importSub,choiceNote);
     sourceForm.append(deviceFields,agentRow,E('div',{class:'xs-row'},[subURL,subBtn('Загрузить подключения','sub-list')]),subChoice);
-    subPane.append(subTitle,sourceTabs,subActions,sourceContainer,subMessage);
-    var readReport=call('subscriptionReport',['expiry','cursor']);
-    function downloadSubscriptionReport(expiry){
-        var raw='';
-        function read(){
-            if(!expiry)return Promise.reject();
-            return readReport(expiry,raw.length).then(function(r){
-                if(!r.ok||typeof r.part!=='string'||!r.part.length)throw Error();
-                raw+=r.part;
-                if(r.more)return read();
-                var report=JSON.parse(raw);
-                if(report.format!=='xray-smart-subscription-v1'||!Array.isArray(report.profiles))throw Error();
-                download('xray-smart-subscription.json',JSON.stringify(report,null,2));
-            });
-        }
-        read().catch(function(){notify({ok:false,message:'Не удалось скачать отчёт подписки. Список подключений доступен.'});});
+    subPane.append(subTitle,sourceTabs,subActions,sourceContainer,jsonBox,subMessage);
+    function fillChoices(choices,reuse){
+        subSelect.replaceChildren(E('option',{value:''},'Выбери подключение'));
+        choices.forEach(function(x,i){
+            if(x.group&&!extracting)return;
+            var name=connectionName(x.name,'Подключение №'+(i+1));
+            var detail=x.issue||x.count+' VLESS'+(extracting?'':x.complex?' · '+(x.reason||'доступно только извлечение'):' · правил '+x.rules);
+            if(x.directReserve&&!extracting)detail+=' · резерв напрямую по правилам подписки';
+            if(x.guarded&&!extracting)detail+=' · нет резервного выхода, при отказе блокировка';
+            if(x.skipped&&!x.issue)detail+=' · пропущено '+x.skipped;
+            var opt=E('option',{value:x.name},document.createTextNode(name+' · '+detail));
+            opt.entries=Array.isArray(x.entries)?x.entries:[];
+            opt.savedEntry=reuse&&savedName===x.name?savedEntry:'';
+            opt.skipped=x.skipped||0;
+            opt.problem=x.issue||(!extracting&&x.complex?(x.reason||'Неподдерживаемые правила')+'. Можно извлечь совместимые узлы в разделе Ручные ключи.':'');
+            subSelect.appendChild(opt);
+        });
+        if(reuse)subSelect.value=savedName;
+        describeChoice();
+        subChoice.hidden=!choices.length;
     }
     function subLoad(showList){
         return subRead().then(function(v){
+            jsonActive=!!v.manualJSON;savedChoices=v.choices||[];savedName=v.name||'';savedEntry=v.lanEntry||'';
+            renderLibrary(v);
+            if(!showList&&(latest.job||'').startsWith('Готово:')){jsonText.value='';jsonName.value='';jsonEntry.hidden=true;jsonEntry.value='';}
             subActive=!!v.active;linked=!!v.linked;hasManual=!!v.manual;
             subURL.placeholder=linked?'Оставь пустым для текущей подписки':'https://…';
             var currentName=connectionName(v.name,'Сохранённый профиль');
-            subTitle.textContent='Источник подключений · '+(subActive?'Подписка '+currentName:'Ручные VLESS');
+            subTitle.textContent='Источник подключений · '+(subActive?'Подписка '+currentName:jsonActive?'Ручной JSON · '+v.jsonName:'Ручные ключи');
             subMessage.textContent=v.message||'';
             hasSaved=!!v.saved;
             savedAgent=v.userAgent||'';
@@ -3597,28 +3655,12 @@ return view.extend({
             var resetView=!sourceMode||(!showList&&(latest.job||'').startsWith('Готово:'));
             showSource(resetView?(subActive?'subscription':'manual'):sourceMode,!resetView&&extracting,!resetView);
             if(showList&&!(latest.job||'').startsWith('Ошибка:')){
-                if(!extracting&&v.options&&v.options.length)downloadSubscriptionReport(v.options[0].reportExpiry);
-                subSelect.replaceChildren(E('option',{value:''},'Выбери подключение'));
-                (v.options||[]).forEach(function(x,i){
-                    if(x.group&&!extracting)return;
-                    var name=connectionName(x.name,'Подключение №'+(i+1));
-                    var detail=x.issue||x.count+' VLESS'+(extracting?'':x.complex?' · '+(x.reason||'доступно только извлечение'):' · правил '+x.rules);
-                    if(x.directReserve&&!extracting)detail+=' · резерв напрямую по правилам подписки';
-                    if(x.guarded&&!extracting)detail+=' · нет резервного выхода, при отказе блокировка';
-                    if(x.skipped&&!x.issue)detail+=' · пропущено '+x.skipped;
-                    var opt=E('option',{value:x.name},document.createTextNode(name+' · '+detail));
-                    opt.entries=Array.isArray(x.entries)?x.entries:[];
-                    opt.savedEntry=!subURL.value.trim()&&v.name===x.name?v.lanEntry:'';
-                    opt.skipped=x.skipped||0;
-                    opt.problem=x.issue||(!extracting&&x.complex?(x.reason||'Неподдерживаемые правила')+'. Можно извлечь совместимые узлы в разделе VLESS-ключи.':'');
-                    subSelect.appendChild(opt);
-                });
-                describeChoice();
-                subChoice.hidden=!(v.options||[]).length;
+                fillChoices(v.options||[],!extracting&&!subURL.value.trim());
             }
         });
     }
     var fallbackSelect=E('select',{},[E('option',{value:'direct'},'Direct — напрямую'),E('option',{value:'proxy'},'Proxy — через VPN'),E('option',{value:'block'},'Block — блокировать')]);
+    var routeHelp=E('p'),routeFooter=E('small'),updateCounts;
     var collect;
     function renderRoutes(info){
         var saved=info.routes||{}, kinds={geosite:'GeoSite',geoip:'GeoIP',domains:'Домены',ips:'IPv4 / CIDR'};
@@ -3688,7 +3730,7 @@ return view.extend({
             });
             Object.keys(cards).forEach(function(a){
                 var c=cards[a],k=active,arr=values(a,k);
-                c.items.replaceChildren();c.count.textContent=kinds[k]+' · '+arr.length+' / '+limit(k)+(a===fallbackSelect.value?' · по умолчанию, правила пропускаются':'');
+                c.items.replaceChildren();c.count.textContent=kinds[k]+' · '+arr.length+' / '+limit(k)+(a===fallbackSelect.value&&!latest.manualJSON?' · по умолчанию, правила пропускаются':'');
                 if(!arr.length)c.items.appendChild(E('small',{},'Пока пусто'));
                 arr.forEach(function(v){
                     var tag=E('button',{type:'button',class:'xs-tag',title:'Освободить '+v,click:function(){
@@ -3707,6 +3749,7 @@ return view.extend({
         if(!saved.skipFallback && saved.fallback && saved.fallback!=='proxy' && Object.keys(kinds).some(function(k){return values(saved.fallback,k).length;})){
             warning.textContent+=' До сохранения действуют прежние приоритеты. После сохранения совпадения в других блоках получат приоритет над общим действием.';
         }
+        updateCounts=refreshBoard;
         refreshBoard();routeGrid.replaceChildren(bar,board,warning);
     }
     var save=E('button',{class:'btn cbi-button-action',style:'margin:12px 0',click:function(){
@@ -3757,7 +3800,7 @@ return view.extend({
     renderDevices();
 
 
-    var backupDownload=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){if(!window.confirm('Бэкап содержит открытые VLESS-ключи. Сохранить его на это устройство?'))return;exportBackup().then(function(r){if(r.ok)download('xray-smart-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json',r.backup);else notify(r);});}},'Экспорт копии');
+    var backupDownload=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){if(!window.confirm('Бэкап содержит открытые Ручные ключи. Сохранить его на это устройство?'))return;exportBackup().then(function(r){if(r.ok)download('xray-smart-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json',r.backup);else notify(r);});}},'Экспорт копии');
     var backupUpload=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){upload.click();}},'Импорт копии');
     renderRoutes(data[1]);setCore(data[3]);setStatus(data[0]);poll.add(refresh,10);
     var css=E('style',{},`
@@ -3862,9 +3905,7 @@ return view.extend({
     tab('Подключения',[subPane,healthBtn,manualContainer]);
     tab('Маршрутизация',[
         E('div',{class:'xs-line'},[E('h3',{},'Маршрутизация'),E('label',{},['Если нет совпадений ',fallbackSelect])]),
-        E('p',{},'Правила общего блока сохраняются, но после применения работают только два других блока. Порядок проверки оставшихся правил — BLOCK → DIRECT → PROXY. Нажми ×, чтобы освободить пункт.'),
-        routeGrid,save,button('Обновить DAT','update-geo'),
-        E('small',{},'При отказе всех узлов LAN переходит на прямой доступ, включая заблокированные адреса.')
+        routeHelp,routeGrid,save,button('Обновить DAT','update-geo'),routeFooter
     ]);
     tab('Исключения',[
         E('h3',{},'Исключённые устройства и подсети'),E('p',{},'Можно указать MAC, IPv4 или подсеть IPv4/CIDR. Исключение по MAC действует и для IPv6; по IPv4/CIDR — только для IPv4. Срок сохраняется после перезагрузки.'),devicesContainer,
@@ -3888,13 +3929,13 @@ XRAY_LUCI
 {"admin/services/xray-smart":{"title":"Xray Smart","order":95,"action":{"type":"view","path":"xray-smart/status-$ui_hash"},"depends":{"acl":["xray-smart"]}}}
 XRAY_LUCI_MENU
     cat > /usr/share/rpcd/acl.d/xray-smart.json <<'XRAY_LUCI_ACL'
-{"xray-smart":{"description":"Xray Smart status and controls","read":{"ubus":{"xray-smart":["status","logs","logRead","categories","core","configuration","diagnosticReport","devices","healthSettings"]}},"write":{"ubus":{"xray-smart":["subscription","subscriptionAction","subscriptionReport","links","exportBackup","upgrade","control","clearLog","setLink","selectLink","addLink","deleteLink","setCategories","importBackup","setExclusions","setHealthSettings"]}}}}
+{"xray-smart":{"description":"Xray Smart status and controls","read":{"ubus":{"xray-smart":["status","logs","logRead","categories","core","configuration","diagnosticReport","devices","healthSettings"]}},"write":{"ubus":{"xray-smart":["subscription","subscriptionAction","links","exportBackup","upgrade","control","clearLog","setLink","selectLink","addLink","deleteLink","setCategories","importBackup","setExclusions","setHealthSettings"]}}}}
 XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261223-v52' > "$ROOT/version"
-    echo 2026122352 > "$ROOT/release-sequence"
+    printf '%s\n' '20261223-v53' > "$ROOT/version"
+    echo 2026122353 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -4081,7 +4122,7 @@ repair_dns() (
 
 apply_links() {
     if [ -f "$ROOT/subscription.json" ] || { [ -s "$ROOT/profile.json" ] && jq -e 'length>0' "$ROOT/profile.json" >/dev/null; }; then
-        rm -f "$1"; echo 'Сначала переключись на «Ручные VLESS».';return 1
+        rm -f "$1"; echo 'Сначала переключись на «Ручные ключи».';return 1
     fi
     smart_storage_ready || return 1
     candidate=$1
@@ -4193,7 +4234,9 @@ set_categories() {
     trap 'exit 1' HUP INT TERM
     if ! ucode "$SYSTEM/routes.uc" normalize "$source" "$candidate"; then rm -f "$candidate"; return 1; fi
     local_check=$(mktemp -d /tmp/xray-smart-local-routes.XXXXXX)
-    ucode "$SYSTEM/routes.uc" categories "$candidate" "$local_check/categories.json"
+    mixed=''
+    if [ -s "$ROOT/profile.json" ] && jq -e '.[0].manualJSON==true' "$ROOT/profile.json" >/dev/null;then mixed=mixed;fi
+    ucode "$SYSTEM/routes.uc" categories "$candidate" "$local_check/categories.json" "$mixed"
     missing=no
     for kind in geosite geoip; do
         jq -c --arg k "$kind" '[.[$k][] | ascii_upcase]' "$local_check/categories.json" > "$local_check/wanted.json"
@@ -4216,7 +4259,7 @@ set_categories() {
         return 1
     fi
     mv -f "$candidate" "$ROOT/routes.json"
-    ucode "$SYSTEM/routes.uc" categories "$ROOT/routes.json" "$ROOT/categories.json"
+    ucode "$SYSTEM/routes.uc" categories "$ROOT/routes.json" "$ROOT/categories.json" "$mixed"
     rm -f "$ROOT/pending-routes.json"
     if [ -f "$ROOT/enabled" ]; then sh "$SYSTEM/health.sh" >/dev/null 2>&1 || true; fi
     echo 'Маршруты сохранены и применены без загрузки DAT.'
@@ -4235,7 +4278,7 @@ reset_settings() {
     echo '[]' > "$ROOT/exclusions.json"
     rm -rf /tmp/xray-smart-endpoints
     rm -f /tmp/xray-smart-dat-comparison /tmp/xray-smart-dat-phase /tmp/xray-smart-dat-memory /tmp/xray-smart-dat-check /tmp/xray-smart-dat-offer /tmp/xray-smart-active-node
-    rm -f "$ROOT"/import-seed "$ROOT"/subscription.json "$ROOT"/saved-subscription.json "$ROOT"/manual-links.txt "$ROOT"/profile.json "$ROOT"/pending-routes.json "$ROOT"/categories.json "$CONF" /tmp/xray-smart-pauses /tmp/xray-smart-sub-* /tmp/xray-smart-node-probe-* /tmp/xray-smart-miss
+    rm -f "$ROOT"/import-seed "$ROOT"/subscription.json "$ROOT"/saved-subscription.json "$ROOT"/manual-links.txt "$ROOT"/manual-json.json "$ROOT"/profile.json "$ROOT"/pending-routes.json "$ROOT"/categories.json "$CONF" /tmp/xray-smart-pauses /tmp/xray-smart-sub-* /tmp/xray-smart-node-probe-* /tmp/xray-smart-miss
     smart_detach
     echo 'Настройки сброшены.'
 }
