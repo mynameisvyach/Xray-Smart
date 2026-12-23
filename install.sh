@@ -462,7 +462,8 @@ render() (
     if [ -f "$CONF" ] && cmp -s "$CONF" "$CANDIDATE";then exit 0;fi
     [ ! -f "$CONF" ] || cp -p "$CONF" "$stage/current.json"
     mv "$CANDIDATE" "$CONF"
-    if [ -f "$stage/current.json" ] && smart_running; then
+    # A manager update applies service and config changes in one reload.
+    if [ "${3:-}" != staged ] && [ -f "$stage/current.json" ] && smart_running; then
         if ! XS_RELOAD=1 /etc/init.d/xray-smart restart || ! smart_wait; then
             cp -p "$stage/current.json" "$CONF"
             XS_RELOAD=1 /etc/init.d/xray-smart restart || true
@@ -750,7 +751,7 @@ smart_profile_categories() {
         else {geosite:([.[]|select(.k=="geosite")|.v]|unique),geoip:([.[]|select(.k=="geoip")|.v]|unique)} end' "$@"
 }
 XRAY_RUNTIME
-    cat > "$SYSTEM/log-watch.sh" <<'XRAY_LOG_WATCH'
+    cat > "$SYSTEM/log-watch.sh.new" <<'XRAY_LOG_WATCH'
 #!/bin/sh
 . /usr/libexec/xray-smart/runtime.sh
 tick=0
@@ -773,7 +774,8 @@ while :; do
     sleep 5
 done
 XRAY_LOG_WATCH
-    chmod 700 "$SYSTEM/log-watch.sh"
+    chmod 700 "$SYSTEM/log-watch.sh.new"
+    mv -f "$SYSTEM/log-watch.sh.new" "$SYSTEM/log-watch.sh"
     cat > "$SYSTEM/diagnostics.sh" <<'XRAY_DIAGNOSTICS'
 #!/bin/sh
 set -u
@@ -2374,7 +2376,7 @@ rm -f /tmp/xray-smart-dat-offer
 echo current > /tmp/xray-smart-dat-check
 date -Iseconds > "$ROOT/last-geo-update"
 if [ "$live" = yes ] && [ ! -d /tmp/xray-smart-restore.lock ]; then
-    if XRAY_GEO_COMMITTED=1 sh "$SYSTEM/installer.sh" check-nodes; then rm -f "$ROOT/degraded"; sh "$ROOT/firewall.sh"; else touch "$ROOT/degraded"; smart_detach; fi
+    XRAY_GEO_COMMITTED=1 sh "$SYSTEM/installer.sh" check-nodes || log 'Проверка после DAT отложена или не завершена. Повтор в фоне.'
 fi
 log 'DAT обновлены. Правила block → direct → proxy применены.'
 XRAY_GEO_UPDATE
@@ -3014,7 +3016,7 @@ XRAY_HEALTH_SETTINGS
     [ -f "$ROOT/health-settings.json" ] || ucode "$SYSTEM/health-settings.uc" defaults > "$ROOT/health-settings.json"
     ucode "$SYSTEM/health-settings.uc" validate "$ROOT/health-settings.json" "$ROOT/health-settings.json.new"
     if cmp -s "$ROOT/health-settings.json.new" "$ROOT/health-settings.json"; then rm -f "$ROOT/health-settings.json.new";else mv "$ROOT/health-settings.json.new" "$ROOT/health-settings.json";fi
-    cat > "$SYSTEM/health.sh" <<'XRAY_HEALTH'
+    cat > "$SYSTEM/health.sh.new" <<'XRAY_HEALTH'
 #!/bin/sh
 set -eu
 ROOT=/etc/xray-smart
@@ -3040,13 +3042,16 @@ abort_check(){ echo "$1"; exit 1; }
 for lock in manager-update restore update core; do
  [ "$lock" != manager-update ] || [ "${XRAY_SMART_UPDATER:-0}" != 1 ] || continue
  [ "$lock" != update ] || [ "${XRAY_GEO_COMMITTED:-0}" != 1 ] || continue
- [ ! -d "/tmp/xray-smart-$lock.lock" ] || abort_check 'Идёт обновление или восстановление.'
+ if [ -d "/tmp/xray-smart-$lock.lock" ];then echo 'Идёт обновление или восстановление.';exit 75;fi
 done
 [ -f "$ROOT/enabled" ] || abort_check 'Сначала включи Xray.'
 tries=0
 while ! mkdir /tmp/xray-smart-health.lock 2>/dev/null; do
  [ "$manual$forced" != 00 ] || exit 0
- [ "$tries" -lt 15 ] || abort_check 'Проверка занята. Повтори позже.'
+ if [ "$tries" -ge 15 ];then
+  echo 'Проверка занята. Действующие правила сохранены.'
+  exit 75
+ fi
  tries=$((tries+1)); sleep 1
 done
 work=''
@@ -3258,12 +3263,15 @@ touch "$ROOT/degraded"
 logger -t xray-smart 'No usable node or API selection failed; interception released, DNS retained.'
 exit 1
 XRAY_HEALTH
-    chmod 700 "$SYSTEM/geo-update.sh" "$SYSTEM/backup.sh" "$SYSTEM/health.sh"
+    chmod 700 "$SYSTEM/health.sh.new"
+    mv -f "$SYSTEM/health.sh.new" "$SYSTEM/health.sh"
+    chmod 700 "$SYSTEM/geo-update.sh" "$SYSTEM/backup.sh"
 
 }
 
 install_web() {
-    cat > /usr/share/rpcd/ucode/xray-smart <<'XRAY_WEB'
+    rpc_changed=no
+    cat > /usr/share/rpcd/ucode/xray-smart.new <<'XRAY_WEB'
 'use strict';
 import { readfile, unlink, access, open, popen, mkdir, rmdir, stat, writefile } from 'fs';
 const root = '/etc/xray-smart/';
@@ -3461,7 +3469,9 @@ return {
  }
 };
 XRAY_WEB
-    chmod 755 /usr/share/rpcd/ucode/xray-smart
+    chmod 755 /usr/share/rpcd/ucode/xray-smart.new
+    if ! cmp -s /usr/share/rpcd/ucode/xray-smart.new /usr/share/rpcd/ucode/xray-smart;then rpc_changed=yes;fi
+    mv -f /usr/share/rpcd/ucode/xray-smart.new /usr/share/rpcd/ucode/xray-smart
     mkdir -p /www/luci-static/resources/view/xray-smart /usr/share/luci/menu.d /usr/share/rpcd/acl.d
     cat > /www/luci-static/resources/view/xray-smart/status.js <<'XRAY_LUCI'
 'use strict';
@@ -3469,7 +3479,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261223-v56';
+var UI_VERSION='20261223-v57';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links'), coreCall=call('core');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
@@ -4315,14 +4325,16 @@ XRAY_LUCI
     cat > /usr/share/luci/menu.d/xray-smart.json <<XRAY_LUCI_MENU
 {"admin/services/xray-smart":{"title":"Xray Smart","order":95,"action":{"type":"view","path":"xray-smart/status-$ui_hash"},"depends":{"acl":["xray-smart"]}}}
 XRAY_LUCI_MENU
-    cat > /usr/share/rpcd/acl.d/xray-smart.json <<'XRAY_LUCI_ACL'
+    cat > /usr/share/rpcd/acl.d/xray-smart.json.new <<'XRAY_LUCI_ACL'
 {"xray-smart":{"description":"Xray Smart status and controls","read":{"ubus":{"xray-smart":["status","logs","logRead","categories","core","configuration","diagnosticReport","devices","healthSettings"]}},"write":{"ubus":{"xray-smart":["subscription","subscriptionAction","links","exportBackup","upgrade","control","clearLog","setLink","selectLink","addLink","deleteLink","setCategories","importBackup","setExclusions","setHealthSettings","setDNS","dnsSettings"]}}}}
 XRAY_LUCI_ACL
+    if ! cmp -s /usr/share/rpcd/acl.d/xray-smart.json.new /usr/share/rpcd/acl.d/xray-smart.json;then rpc_changed=yes;fi
+    mv -f /usr/share/rpcd/acl.d/xray-smart.json.new /usr/share/rpcd/acl.d/xray-smart.json
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
-    /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-    printf '%s\n' '20261223-v56' > "$ROOT/version"
-    echo 2026122356 > "$ROOT/release-sequence"
+    if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
+    printf '%s\n' '20261223-v57' > "$ROOT/version"
+    echo 2026122357 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -4381,48 +4393,39 @@ disable() {
     echo "Перехват и Xray отключены."
 }
 
+# Only health.sh may release interception after a confirmed failure of the nodes.
 ready_nodes() {
-    XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh"
+    if XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh";then
+        nft list table ip xray_smart >/dev/null 2>&1 || { echo 'Проверь перехват LAN.';return 1; }
+        echo 'Xray и перехват LAN включены.'
+    elif [ "$?" = 75 ];then
+        echo 'Проверка продолжится в фоне.'
+    elif [ -f "$ROOT/degraded" ];then
+        echo 'Нет доступных узлов. Фоновые проверки продолжатся.'
+    else
+        echo 'Проверка не завершена. Проверь журнал управления.'
+        return 1
+    fi
 }
-
 enable() {
     [ -s "$LINKS" ] || return 1
-    smart_detach
     touch "$ROOT/enabled"
     /etc/init.d/xray-smart enable
-    XS_RELOAD=1 /etc/init.d/xray-smart restart
-    if ! smart_wait; then echo 'Xray не запустился. Проверь логи.'; return 1; fi
-    if ! ready_nodes; then
-        touch "$ROOT/degraded"
-        echo 'Первая проверка не прошла. Xray запущен, фоновые проверки продолжатся; пока LAN работает напрямую.'
-        return 0
+    if ! smart_running;then
+        /etc/init.d/xray-smart start
+        smart_wait || { echo 'Xray не запустился. Проверь логи.'; return 1; }
     fi
-    rm -f "$ROOT/degraded"
-    sh "$FW"
-    if ! nft list table ip xray_smart >/dev/null 2>&1; then echo 'Перехват не включился.'; return 1; fi
-    echo 'Xray и перехват LAN включены.'
+    ready_nodes
 }
-
 restart() {
     [ -f "$ROOT/enabled" ] || { echo 'Сначала включи сервис.'; return 1; }
     XS_RELOAD=1 /etc/init.d/xray-smart restart
     if ! smart_wait; then
-        nft delete table ip xray_smart 2>/dev/null || true
-        nft delete table ip6 xray_smart 2>/dev/null || true
-        echo 'Xray не запустился; перехват снят.'
+        smart_detach
+        echo 'Xray не запустился, перехват снят.'
         return 1
     fi
-    if ! ready_nodes; then
-        nft delete table ip xray_smart 2>/dev/null || true
-        nft delete table ip6 xray_smart 2>/dev/null || true
-        ip rule del pref 167 2>/dev/null || true
-        touch "$ROOT/degraded"
-        echo 'Узлы пока не прошли проверку; перехват выключен, фоновые проверки продолжатся.'
-        return 0
-    fi
-    rm -f "$ROOT/degraded"
-    sh "$FW"
-    echo 'Xray перезапущен.'
+    ready_nodes
 }
 
 apply_links() {
@@ -4460,13 +4463,12 @@ apply_links() {
     if [ -f "$ROOT/enabled" ]; then
         ready=no
         for attempt in 1 2 3; do
-            if smart_running && sh "$INSTALLER" check-nodes "$LINKS"; then ready=yes; break; fi
+            if smart_running && sh "$INSTALLER" check-nodes "$LINKS"; then ready=yes; break
+            elif [ "$?" = 75 ];then echo 'Ключи сохранены. Проверка продолжится в фоне.';return 0;fi
             sleep 2
         done
         if [ "$ready" != yes ]; then
-            touch "$ROOT/degraded"
-            smart_detach
-            echo 'Ключи сохранены. Пока нет ответа от узлов: перехват снят, проверка будет повторяться автоматически.'
+            echo 'Ключи сохранены. Проверка не завершена, повтор в фоне.'
             return 0
         fi
         rm -f "$ROOT/degraded"
@@ -4752,16 +4754,7 @@ install() {
         smart_detach
         fail 'Служба Xray Smart не запустилась. Проверь журналы в LuCI.'
     fi
-    if check_nodes; then
-        rm -f "$ROOT/degraded"
-        sh "$ROOT/firewall.sh" || fail 'Не удалось включить перехват; роутер остаётся доступен напрямую.'
-    else
-        touch "$ROOT/degraded"
-        nft delete table ip xray_smart 2>/dev/null || true
-        nft delete table ip6 xray_smart 2>/dev/null || true
-        ip rule del pref 167 2>/dev/null || true
-        echo 'VLESS узлы сейчас недоступны. Перехват выключен; DNS и прямой доступ сохранены.'
-    fi
+    check_nodes || echo 'Проверка не завершена, повтор в фоне.'
     # Updates run after installation: if the network/proxy is unavailable, keep old dat.
     (sh "$SYSTEM/geo-update.sh" >/dev/null 2>&1) &
     finish_migration
@@ -4820,6 +4813,32 @@ clear_previous_agent_default() (
     done
 )
 
+# Script-only updates must not stop Xray or touch the current interception state.
+service_signature() {
+    sha256sum /etc/init.d/xray-smart "$SYSTEM/log-watch.sh" "$CONF" 2>/dev/null || true
+}
+resume_service() {
+    [ -f "$ROOT/enabled" ] || return 0
+    . "$SYSTEM/runtime.sh"
+    /etc/init.d/xray-smart enable
+    if smart_running;then
+        if [ "$old_service" = "$(service_signature)" ];then
+            echo 'Конфигурация и служба не изменились. Xray продолжает работать.'
+            return 0
+        fi
+        XS_RELOAD=1 /etc/init.d/xray-smart restart
+    else
+        /etc/init.d/xray-smart start
+    fi
+    smart_wait || fail 'Xray не запустился после обновления.'
+    if check_nodes;then
+        echo 'Проверка после обновления завершена.'
+    elif [ "$?" = 75 ];then
+        echo 'Проверка занята. Перехват не менялся, повтор в фоне.'
+    else
+        echo 'Проверка не завершена. Проверь состояние LAN в LuCI.'
+    fi
+}
 repair_components() {
     [ "$(id -u)" = 0 ] || fail 'Запусти от root.'
     [ -f "$ROOT/installed" ] || fail 'Для первого запуска используй install.'
@@ -4833,6 +4852,7 @@ repair_components() {
     pkg_setup
     if [ -f "$SYSTEM/runtime.sh" ]; then . "$SYSTEM/runtime.sh"; if command -v smart_storage_ready >/dev/null; then smart_storage_ready || fail 'Освободи место перед обновлением.'; fi; fi
     progress '[6/6] Настраиваю компоненты Xray Smart и LuCI'
+    old_service=$(service_signature)
     clear_previous_agent_default || fail 'Не удалось обновить настройки User-Agent.'
     install_components
     install_manager
@@ -4841,14 +4861,13 @@ repair_components() {
     ensure_links
     if [ "$0" != "$SYSTEM/installer.sh" ]; then cp "$0" "$SYSTEM/installer.sh"; fi
     chmod 700 "$SYSTEM/installer.sh"
-    [ ! -s "$ROOT/links.txt" ] || render "$ROOT/links.txt" "$ROOT/routes.json"
+    [ ! -s "$ROOT/links.txt" ] || render "$ROOT/links.txt" "$ROOT/routes.json" staged
     install_web
-    migrate_service
+    if [ -f "$ROOT/separate-config" ];then install_service;else migrate_service;fi
     install_fw
     install_cron
-    if [ -f "$ROOT/enabled" ]; then
-        /usr/libexec/xray-smart/actions.sh enable
-    fi
+    rm -f /tmp/xray-smart-exclusions-active /tmp/xray-smart-sub-fw /tmp/xray-smart-fw-time
+    resume_service
     finish_migration
     echo 'Маршруты и служба Xray Smart обновлены.'
 }
