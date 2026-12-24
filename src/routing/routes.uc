@@ -1,6 +1,8 @@
 // Normalize routing settings. Regex belongs to ucode, not optional jq Oniguruma.
 import { readfile, writefile } from 'fs';
-if (length(ARGV) != 3) die('Usage: routes.uc normalize|categories input output');
+if (length(ARGV) != 3 && !(length(ARGV) == 4 && ARGV[0] == 'categories' &&
+    (ARGV[3] == '' || ARGV[3] == 'mixed')))
+    die('Usage: routes.uc normalize|categories input output [mixed]');
 let raw = readfile(ARGV[1]);
 if (!raw || length(raw) > 32768) die('Маршруты пустые или больше 32 КБ');
 let input = json(raw);

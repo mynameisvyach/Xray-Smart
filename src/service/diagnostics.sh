@@ -38,8 +38,8 @@ if [ "$fw" = yes ]; then
  ip rule show | grep -Eq 'fwmark 0x67.*lookup 167' || warn 'Нет правила маркировки 0x67.'
  ip route show table 167 | grep -q 'local.*dev lo' || warn 'Нет локального маршрута 167.'
 fi
-if [ "$running" = yes ];then
- smart_timeout 5 /usr/bin/xray api statsquery --server=127.0.0.1:10085 -pattern outbound >/dev/null 2>&1 || warn 'Локальный API статистики недоступен.'
+if [ -f /tmp/xray-smart-watchdog-last ];then
+ echo "Автовосстановление Xray: $(cat /tmp/xray-smart-watchdog-last)"
 fi
 for flag in flow_offloading flow_offloading_hw;do
  [ "$(uci -q get "firewall.@defaults[0].$flag")" != 1 ] || warn "$flag включён. Проверь ускорение потоков."

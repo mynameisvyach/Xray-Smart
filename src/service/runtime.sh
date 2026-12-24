@@ -171,6 +171,84 @@ smart_timeout() {
     wait "$smart_guard" 2>/dev/null || true
     return "$smart_result"
 }
+# The directory is published only after the pre-update files are durable.
+# It survives /tmp loss and can be replayed if power fails during rollback.
+smart_geo_recover() (
+    base=/etc/xray-smart
+    stage=$base/geo/.incoming
+    old=$stage/recovery
+    [ -d "$old" ] || return 0
+    [ ! -L "$stage" ] && [ ! -L "$old" ] || return 1
+    for kind in geosite geoip;do
+        if [ -f "$stage/$kind.old" ];then
+            mv -f "$stage/$kind.old" "$base/geo/$kind.dat" || return 1
+        elif [ -f "$old/$kind.absent" ];then
+            rm -f "$base/geo/$kind.dat" || return 1
+        fi
+    done
+    for item in config.json routes.json categories.json geosite-catalog.json geoip-catalog.json pending-routes.json;do
+        if [ -f "$old/$item" ];then
+            cp -p "$old/$item" "$old/restore" && mv -f "$old/restore" "$base/$item" || return 1
+        else
+            rm -f "$base/$item" || return 1
+        fi
+    done
+    sync
+    mv "$old" "$stage/discard" || return 1
+    rm -rf "$stage/discard"
+    echo 'После прерванного обновления возвращены прежние DAT и настройки.' >> "$base/manager.log"
+)
+
+# Use uptime, not wall time (NTP may change abruptly during boot).
+smart_watchdog() (
+    [ -f /etc/xray-smart/enabled ] && [ -s /etc/xray-smart/config.json ] || return 0
+    prefix=/tmp/xray-smart-watchdog
+    idle(){
+        for operation in web-job manager-update update restore core; do
+            [ ! -d "/tmp/xray-smart-$operation.lock" ] || return 1
+        done
+        [ -f /etc/xray-smart/enabled ]
+    }
+    idle || return 0
+    read -r up rest < /proc/uptime || return 0
+    now=${up%%.*}
+    [ "$now" -gt 90 ] || return 0
+    service=$(ubus call service list '{"name":"xray-smart"}' 2>/dev/null) || return 0
+    pid=$(printf '%s' "$service" | jq -er 'select(type=="object")|.["xray-smart"].instances.main|if .running then (.pid // -1) else 0 end') || return 0
+    case "$pid" in ''|*[!0-9]*) return 0;; esac
+    if [ "$pid" -gt 0 ];then
+        # The local gRPC listener may return a protocol error. Only a refused
+        # connection or a timeout without any response counts as a failure.
+        rc=0
+        received=$(curl -q --proxy '' --noproxy '*' -s --connect-timeout 2 --max-time 3 -o /dev/null -w '%{size_download}' http://127.0.0.1:10085/) || rc=$?
+        case "$rc:$received" in 7:0|28:0) ;; *) rm -f "$prefix-misses";return 0;; esac
+    fi
+    count=0;previous=-1
+    if [ -s "$prefix-misses" ];then read -r previous count < "$prefix-misses" || count=0;fi
+    [ "$previous" = "$pid" ] || count=0
+    count=$((count+1))
+    printf '%s %s\n' "$pid" "$count" > "$prefix-misses"
+    [ "$count" -ge 3 ] || return 0
+    if [ -s "$prefix-time" ];then
+        read -r last < "$prefix-time" || last=0
+        [ $((now-last)) -ge 900 ] || return 0
+    fi
+    smart_health_lock || return 0
+    trap 'smart_health_unlock' EXIT
+    idle || return 0
+    if [ "$pid" -gt 0 ];then
+        [ -d "/proc/$pid" ] && smart_running || return 0
+    else
+        smart_running && return 0
+    fi
+    echo "$now" > "$prefix-time"
+    rm -f "$prefix-misses"
+    outcome='перезапуск не выполнен'
+    if XS_RELOAD=1 /etc/init.d/xray-smart restart && smart_wait;then outcome='служба запущена';fi
+    echo "$(date -Iseconds) · три сбоя локальной проверки · $outcome" > "$prefix-last"
+    cat "$prefix-last" >> /etc/xray-smart/manager.log
+)
+
 smart_profile_categories() {
     jq -cs '
         [.[] | if type=="array" then .[] else .profile[]? end |

@@ -52,17 +52,10 @@ cleanup() {
     trap - EXIT HUP INT TERM
     set +e
     if [ "$installed" = yes ] && [ "$committed" != yes ]; then
-        rollback_ok=yes
-        for kind in geosite geoip; do
-            if [ -f "$stage/$kind.old" ]; then
-                mv -f "$stage/$kind.old" "$ASSET/$kind.dat" || rollback_ok=no
-            elif [ -f "$TEMP/$kind.absent" ]; then rm -f "$ASSET/$kind.dat"; fi
-        done
-        for item in config.json routes.json categories.json geosite-catalog.json geoip-catalog.json; do
-            if [ -f "$TEMP/$item.old" ]; then cp -p "$TEMP/$item.old" "$ROOT/$item" || rollback_ok=no; else rm -f "$ROOT/$item"; fi
-        done
-        [ "$live" != yes ] || XS_RELOAD=1 /etc/init.d/xray-smart restart >/dev/null 2>&1 || true
-        if [ "$rollback_ok" = yes ]; then log 'Предыдущие DAT и конфиг возвращены.'; else log 'Откат не завершён. Проверь место и запусти диагностику.'; fi
+        if smart_geo_recover;then
+            [ "$live" != yes ] || XS_RELOAD=1 /etc/init.d/xray-smart restart >/dev/null 2>&1 || true
+            log 'Предыдущие DAT и конфиг возвращены.'
+        else log 'Откат не завершён. Проверь место и запусти диагностику.';fi
     fi
     if [ "$result" != 0 ]; then
         progress "Ошибка · $phase — ${detail:-проверь журнал управления.}"
@@ -72,6 +65,7 @@ cleanup() {
     if [ -d "$stage" ] && [ ! -L "$stage" ]; then
         rm -f "$stage/geosite.dat" "$stage/geoip.dat"
         if [ "$committed" = yes ]; then rm -f "$stage/geosite.old" "$stage/geoip.old"; fi
+        rm -rf "$stage/preparing" "$stage/discard"
         rmdir "$stage" 2>/dev/null || true
     fi
     rm -f "$ASSET/geosite.dat.new" "$ASSET/geoip.dat.new" "$ROOT/routes.json.new"
@@ -89,6 +83,9 @@ TEMP=$(mktemp -d /tmp/xray-smart-update.XXXXXX)
 mkdir -p "$ASSET"
 [ ! -L "$stage" ] || problem 'Проверь каталог подготовки DAT.'
 mkdir -p "$stage"
+[ ! -d "$stage/recovery" ] || problem 'Нужно восстановление DAT. Перезапусти службу.'
+if [ -d "$stage/discard" ];then rm -f "$stage/geosite.old" "$stage/geoip.old";fi
+rm -rf "$stage/preparing" "$stage/discard"
 [ ! -e "$stage/geosite.old" ] && [ ! -e "$stage/geoip.old" ] || problem 'Остались данные прерванной замены DAT. Требуется проверка.'
 rm -f "$stage/geosite.dat" "$stage/geoip.dat"
 rm -f "$ASSET/geosite.dat.new" "$ASSET/geoip.dat.new"
@@ -265,19 +262,30 @@ for attempt in 1 2; do
 done
 progress 'Установка проверенных DAT'
 jq -c --arg path "$ASSET/" '.env.XRAY_LOCATION_ASSET=$path' "$TEMP/config.json" > "$TEMP/ready.json"
-for item in config.json routes.json categories.json geosite-catalog.json geoip-catalog.json; do
-    [ ! -f "$ROOT/$item" ] || cp -p "$ROOT/$item" "$TEMP/$item.old"
+mkdir "$stage/preparing"
+for item in config.json routes.json categories.json geosite-catalog.json geoip-catalog.json pending-routes.json; do
+    [ ! -f "$ROOT/$item" ] || cp -p "$ROOT/$item" "$stage/preparing/$item"
 done
+for kind in geosite geoip;do
+    [ -e "$ASSET/$kind.dat" ] || touch "$stage/preparing/$kind.absent"
+done
+mv "$stage/preparing" "$stage/recovery"
+sync
+commit_geo(){
+    sync
+    mv "$stage/recovery" "$stage/discard"
+    committed=yes
+}
 installed=yes
 for kind in geosite geoip; do
     [ ! -L "$stage/$kind.dat" ] || continue
-    if [ -f "$ASSET/$kind.dat" ]; then mv "$ASSET/$kind.dat" "$stage/$kind.old"; else touch "$TEMP/$kind.absent"; fi
+    if [ -f "$ASSET/$kind.dat" ]; then mv "$ASSET/$kind.dat" "$stage/$kind.old"; fi
     mv "$stage/$kind.dat" "$ASSET/$kind.dat"
 done
 if [ -n "${XRAY_DAT_PROFILE:-}" ];then
     # Activation will independently validate and atomically replace the running config.
     for kind in geosite geoip;do cp "$TEMP/$kind-catalog.json" "$ROOT/$kind-catalog.json";done
-    committed=yes
+    commit_geo
     rm -f /tmp/xray-smart-dat-offer
     echo current > /tmp/xray-smart-dat-check
     date -Iseconds > "$ROOT/last-geo-update"
@@ -296,7 +304,7 @@ mv -f "$ROOT/routes.json.new" "$ROOT/routes.json"
 cp "$TEMP/categories.json" "$ROOT/categories.json"
 for kind in geosite geoip; do cp "$TEMP/$kind-catalog.json" "$ROOT/$kind-catalog.json"; done
 rm -f "$ROOT/pending-routes.json"
-committed=yes
+commit_geo
 rm -f /tmp/xray-smart-dat-offer
 echo current > /tmp/xray-smart-dat-check
 date -Iseconds > "$ROOT/last-geo-update"

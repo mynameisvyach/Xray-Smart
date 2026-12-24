@@ -56,7 +56,13 @@ case "$action" in
         printf '%s: %s\n' "$prefix" "${message:-Проверь журнал управления.}" > /tmp/xray-smart-job-status
         exit "$result" ;;
     set-link) /usr/libexec/xray-smart/actions.sh set-link "$2" /tmp/xray-smart-web-payload; result=$? ;;
-    delete-link) /usr/libexec/xray-smart/actions.sh delete-link "$2"; result=$? ;;
+    delete-link)
+        message=$(/usr/libexec/xray-smart/actions.sh delete-link "$2");result=$?
+        printf '%s\n' "${message:-Удаление не завершено. Проверь список ключей.}"
+        if [ "$result" != 0 ];then
+            printf 'Ошибка: %s\n' "${message:-Обнови список ключей и повтори удаление.}" > /tmp/xray-smart-job-status
+            exit "$result"
+        fi ;;
     set-dns)
         message=$(/usr/libexec/xray-smart/actions.sh set-dns /tmp/xray-smart-web-payload);result=$?
         if [ "$result" = 0 ];then prefix=Готово;else prefix=Ошибка;fi

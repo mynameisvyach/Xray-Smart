@@ -13,9 +13,7 @@ def rules_for($action):
   (if ($ips|length)>0 then [{type:"field",ip:$ips} + target($action)] else [] end) end;
 .outbounds = [.outbounds[] | select(.tag=="direct")] + [{tag:"block",protocol:"blackhole",settings:{}}] + $nodes |
 .env.XRAY_LOCATION_ASSET=$assets |
-.stats={} |
-.policy.system={statsOutboundUplink:true,statsOutboundDownlink:true} |
-.api={tag:"smart-api",listen:"127.0.0.1:10085",services:["StatsService","RoutingService"]} |
+.api={tag:"smart-api",listen:"127.0.0.1:10085",services:["RoutingService"]} |
 .inbounds += [range(1;$node_count+1) | {tag:("probe-ru"+tostring),listen:"127.0.0.1",port:(10840+.),protocol:"socks",settings:{auth:"noauth",udp:false}}] |
 .routing.domainStrategy="IPOnDemand" |
 .routing.rules = ([{type:"field",inboundTag:["bootstrap-dns"],outboundTag:"direct"}] + [range(1;$node_count+1) | {type:"field",inboundTag:[("probe-ru"+tostring)],outboundTag:("proxy-ru"+(("0"+tostring)[-2:]))}] +

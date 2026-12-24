@@ -4,9 +4,12 @@ STOP=9
 USE_PROCD=1
 start_service() {
     [ -f /etc/xray-smart/enabled ] || return 0
+    . /usr/libexec/xray-smart/runtime.sh
+    if [ ! -d /tmp/xray-smart-update.lock ];then
+        smart_geo_recover || { logger -t xray-smart 'DAT rollback failed';return 1; }
+    fi
     procd_open_instance main
     procd_set_param command /usr/bin/xray run -c /etc/xray-smart/config.json
-    . /usr/libexec/xray-smart/runtime.sh
     procd_set_param env XRAY_LOCATION_ASSET=/etc/xray-smart/geo GOMAXPROCS="$(smart_workers)"
     procd_set_param respawn 3600 5 5
     procd_set_param stdout 1

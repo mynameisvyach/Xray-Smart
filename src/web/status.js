@@ -3,10 +3,10 @@
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261223-v61';
+var UI_VERSION='20261224-v62';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links');
-var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
+var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index','expected']);
 var saveRoutes=call('setCategories',['data']), getCopy=call('exportBackup',['offset','token']), putCopy=call('importBackup',['data','offset','token','more']), configCall=call('configuration');
 var devicesCall=call('devices'),setExclusions=call('setExclusions',['data']);
 var setDNS=call('setDNS',['data']),dnsSettings=call('dnsSettings');
@@ -38,7 +38,6 @@ function download(name,text) {
     var url=URL.createObjectURL(new Blob([text],{type:name.endsWith('.log')?'text/plain;charset=utf-8':'application/json'}));
     var a=E('a',{href:url,download:name});document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(url);},1000);
 }
-function bytes(value) { value=Number(value)||0;var units=['Б','КиБ','МиБ','ГиБ','ТиБ'],n=0;while(value>=1024&&n<4){value/=1024;n++;}return value.toFixed(n?1:0)+' '+units[n]; }
 return view.extend({
  load:function(){return Promise.all([statusCall(1),routesCall(),dnsSettings().catch(function(){return {}; })]);},
  render:function(data){
@@ -69,15 +68,17 @@ return view.extend({
             ui.showModal('Проверки и переключение узлов',rows);
         });
     }
+    var fullLog;
     function openLog(kind,title){
         var box=E('pre',{tabindex:0,style:'height:55vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #8885;padding:12px;font:13px monospace'});
+        fullLog=box;
         var note=E('p',{},'Подключаю журнал…'),cursor=-1,token='',paused=false,closed=false,epoch=0;
         var decoder=new TextDecoder('utf-8'),chars=0;
-        var pause=E('button',{class:'btn',click:function(){paused=!paused;pause.textContent=paused?'Продолжить':'Пауза';}},'Пауза');
+        var pause=E('button',{class:'btn',click:function(){if(paused&&chars>2000000){box.replaceChildren();chars=0;}paused=!paused;pause.textContent=paused?'Продолжить':'Пауза';}},'Пауза');
         function reset(start){epoch++;cursor=start;token='';decoder=new TextDecoder('utf-8');box.replaceChildren();chars=0;}
         function tick(){
-            if(closed||!box.isConnected)return;
-            if(paused){setTimeout(tick,500);return;}
+            if(closed||!box.isConnected){if(fullLog===box)fullLog=null;return;}
+            if(paused||document.hidden){setTimeout(tick,1000);return;}
             var requestEpoch=epoch;
             logRead({kind:kind,cursor:cursor,token:token}).then(function(r){
                 if(closed||requestEpoch!==epoch)return;
@@ -93,8 +94,8 @@ return view.extend({
                 if(atBottom&&!selecting&&!paused)box.scrollTop=box.scrollHeight;
                 note.textContent='Новые строки добавляются автоматически. Прокрутка вверх и выделение текста сохраняются.';
                 // Keep existing text/selection intact instead of silently dropping old lines.
-                if(chars>4000000){paused=true;pause.textContent='Продолжить';note.textContent='В окне больше 4 МБ текста. Пауза; можно скачать показанный текст или продолжить.';chars=0;}
-            }).catch(function(e){note.textContent='Связь прервана, повторяю: '+e;}).finally(function(){if(!closed)setTimeout(tick,500);});
+                if(chars>2000000){paused=true;pause.textContent='Продолжить';note.textContent='Окно заполнено. Скачай текст перед продолжением. При возобновлении окно очистится.';}
+            }).catch(function(e){note.textContent='Связь прервана, повторяю: '+e;}).finally(function(){if(!closed)setTimeout(tick,1000);});
         }
         ui.showModal(title,[note,box,E('div',{style:'display:flex;gap:8px;flex-wrap:wrap'},[
             pause,
@@ -106,7 +107,7 @@ return view.extend({
                 var wasPaused=paused;paused=true;epoch++;
                 clearLog(kind).then(function(r){if(r.ok)reset(0);else notify(r);}).finally(function(){paused=wasPaused;});
             }},'Очистить журнал'),
-            E('button',{class:'btn',click:function(){closed=true;ui.hideModal();}},'Закрыть')
+            E('button',{class:'btn',click:function(){closed=true;fullLog=null;ui.hideModal();readPreview();}},'Закрыть')
         ])]);
         tick();
     }
@@ -152,7 +153,7 @@ return view.extend({
         if(!s.busy&&s.job==='Готово: manager-update')job.textContent='Обновление завершено';
         if(!s.busy&&(s.job||'')==='Готово: core-update')job.textContent=s.core_update_message||s.job;
         if(s.manager_version&&s.manager_version!==UI_VERSION)job.textContent+=' · Версия панели '+UI_VERSION+' отличается от менеджера '+s.manager_version+'. Обнови страницу без кэша.';
-        if(!s.subscription&&!s.manualJSON&&activeTab===0)(s.nodes||[]).forEach(function(n){if(metrics[n.index])metrics[n.index].textContent=(n.index===s.active_node?'Активен · ':'')+(n.pause?'Пауза ещё '+Math.ceil(n.pause/60)+' мин':'HTTPS · '+n.delay)+' · ↑ '+bytes(n.upload)+' · ↓ '+bytes(n.download);});
+        if(!s.subscription&&!s.manualJSON&&activeTab===0)(s.nodes||[]).forEach(function(n){if(metrics[n.index])metrics[n.index].textContent=(n.index===s.active_node?'Активен · ':'')+(n.pause?'Пауза ещё '+Math.ceil(n.pause/60)+' мин':'HTTPS · '+n.delay);});
         if(wasBusy&&!s.busy){
             var done=afterAction;afterAction=null;
             if((done==='add-link'||done==='sub-json')&&(s.job||'').startsWith('Готово:'))clearNewKey();
@@ -160,7 +161,7 @@ return view.extend({
                 subLoad(done==='sub-list',done).then(function(){
                     if(done!=='sub-list'){
                         if((s.job||'').startsWith('Готово:')){subURL.value='';sourceURL='';}
-                        loadManualLinks().then(function(v){renderLinks(v.links||[]);setStatus(latest);});
+                        loadManualLinks().then(function(v){renderLinks(v.links||[],v.revision);setStatus(latest);});
                     }
                 });
             }
@@ -173,7 +174,7 @@ return view.extend({
                 if((s.job||'').indexOf('Ошибка:')!==0){
                     if(what==='dns'){net=pendingDNS;dnsLabel();}
                     if(what==='routes')routesCall().then(renderRoutes);
-                    else if(what==='links')loadManualLinks().then(function(v){renderLinks(v.links||[]);setStatus(latest);});
+                    else if(what==='links')loadManualLinks().then(function(v){renderLinks(v.links||[],v.revision);setStatus(latest);});
                 }
             }
             if(deviceDirty){deviceDirty=false;renderDevices();}
@@ -188,7 +189,7 @@ return view.extend({
             if(request!==statusRequest)return;
             if(typeof s.running!=='boolean')throw Error('Нет данных LuCI');
             setStatus(s);
-        }).catch(function(e){if(request!==statusRequest)return;switcher.disabled=true;installUpdate.disabled=true;power.disabled=true;hero.setAttribute('data-on','false');heading.textContent='Нет связи';clockStart=0;traffic({});job.textContent='Не удалось прочитать состояние: '+e;});}
+        }).catch(function(e){if(request!==statusRequest)return;switcher.disabled=true;installUpdate.disabled=true;power.disabled=true;hero.setAttribute('data-on','false');heading.textContent='Нет связи';clockStart=0;job.textContent='Не удалось прочитать состояние: '+e;});}
     function connectionName(raw,fallback){
         var name=String(raw||'');
         if(/^base64:/i.test(name)){
@@ -233,7 +234,7 @@ return view.extend({
         if(sourceMode!=='manual')return Promise.resolve({links:[]});
         return linksCall().then(function(v){hasManual=!!(v.links||[]).length;return v;});
     }
-    function renderLinks(values){
+    function renderLinks(values,revision){
         if(!subActive&&!jsonActive&&sourceMode==='manual')nodeNames=values.map(function(v,i){return label(v)==='без примечания'?'Ключ № '+(i+1):label(v);});
         links.replaceChildren();metrics={};selectButtons={};
         if(!values.length&&!jsonKeys.length)links.appendChild(E('p',{},'Добавь первый ручной ключ.'));
@@ -258,7 +259,9 @@ return view.extend({
                 selectButtons[i+1].disabled=true;afterAction='select-link';result(selectLink(i+1));
             }},'Включить этот ключ');
             metrics[i+1]=E('div',{},parked?'Сохранён':'Ожидаю статистику…');
-            var remove=E('button',{class:'btn cbi-button-negative',click:function(){if(window.confirm('Удалить ключ '+(i+1)+'?'))result(deleteLink(i+1),'links');}},'Удалить');
+            var remove=E('button',{class:'btn cbi-button-negative',click:function(){if(latest.busy||remove.disabled||!window.confirm('Удалить ключ '+(i+1)+'?'))return;
+                remove.disabled=true;
+                result(deleteLink(i+1,revision),'links').finally(function(){remove.disabled=false;});}},'Удалить');
             remove.disabled=!parked&&values.length<=1;
             remove.title=remove.disabled?'Нужен хотя бы один ключ':'';
             links.appendChild(E('div',{class:'xs-key'},[
@@ -412,7 +415,7 @@ return view.extend({
     var sourceContainer=E('div'),sourceTabs=E('div',{class:'xs-row'}),sourceForm=E('div',{class:'xs-key',role:'group'});
     var manualTab=E('button',{class:'btn',click:function(){if(!latest.busy){
         showSource('manual');
-        loadManualLinks().then(function(v){renderLinks(v.links||[]);setStatus(latest);}).catch(function(){notify({ok:false,message:'Не удалось загрузить ручные ключи.'});});
+        loadManualLinks().then(function(v){renderLinks(v.links||[],v.revision);setStatus(latest);}).catch(function(){notify({ok:false,message:'Не удалось загрузить ручные ключи.'});});
     }}},'Ручные ключи');
     var subscriptionTab=E('button',{class:'btn',click:function(){if(!latest.busy)showSource('subscription');}},'Подписка');
     var extract=E('button',{class:'btn',click:function(){showSource('manual',true);}},'Извлечь из подписки');
@@ -817,11 +820,11 @@ return view.extend({
     .xs .btn:hover:not(:disabled),.xs button:hover:not(:disabled){color:var(--mint);border-color:#399887}
     .xs .xs-row .btn[aria-pressed=true]{background:#2b3745;color:white;border:0}
     .xs-app button:disabled{cursor:default}
-    .xs-app .xs-top,.xs-app .xs-nav,.xs-main,.xs-bottom,.xs-app .xs-overview,.xs-setting,.xs-item,.xs-profile,.xs-rates{display:flex;align-items:center;gap:16px}
-    .xs-app .xs-top,.xs-setting,.xs-rates{flex-wrap:wrap;justify-content:space-between}
+    .xs-app .xs-top,.xs-app .xs-nav,.xs-main,.xs-bottom,.xs-app .xs-overview,.xs-setting,.xs-item,.xs-profile{display:flex;align-items:center;gap:16px}
+    .xs-app .xs-top,.xs-setting{flex-wrap:wrap;justify-content:space-between}
     .xs-top strong{font-size:clamp(22px,3vw,30px);letter-spacing:-.7px}
     .xs-top strong:before{content:"✕";color:var(--mint);margin-right:12px}
-    .xs-app small,.xs-muted,.xs-foot a,.xs-route span,.xs-rates,.xs-item span:nth-child(2){color:var(--muted);opacity:1}
+    .xs-app small,.xs-muted,.xs-foot a,.xs-route span,.xs-item span:nth-child(2){color:var(--muted);opacity:1}
     .xs-app .xs-nav{margin:12px 0 18px;gap:clamp(10px,4cqw,42px);border-bottom:1px solid var(--line);flex-wrap:wrap}
     .xs-app .xs-nav button{padding:10px 0 12px;color:var(--muted);font-weight:600;border-bottom:3px solid transparent}
     .xs-nav button[aria-pressed=true]{border-color:var(--mint);color:var(--mint)}
@@ -834,7 +837,7 @@ return view.extend({
     .xs-hero:before{content:"";position:absolute;inset:30% -18% 44%;transform:rotate(-8deg) skewY(4deg);opacity:.16;background:repeating-radial-gradient(ellipse at 60% 120%,transparent 0 9px,#49baaa 10px,transparent 11px);mask-image:linear-gradient(transparent,black,transparent);pointer-events:none}
     .xs-hero .xs-line{width:100%;font-size:14px}
     .xs-hero .xs-line:first-child span:first-child{color:#fac17a}
-    .xs-hero[data-on=true] .xs-line:first-child span:first-child,.xs-source .xs-add,.xs-rates span:first-child{color:var(--mint)}
+    .xs-hero[data-on=true] .xs-line:first-child span:first-child,.xs-source .xs-add{color:var(--mint)}
     .xs-hero .xs-line:first-child span:first-child:before{content:"●";font-size:10px;margin-right:8px}
     .xs-hero .xs-line:first-child span+span{font-variant-numeric:tabular-nums;color:var(--muted)}
     .xs-hero>.xs-route{margin-top:16px;padding-top:16px;border-top:1px solid var(--line)}
@@ -863,9 +866,14 @@ return view.extend({
     .xs-source .xs-profile[aria-pressed=true]{background:#163630;border:1px solid #286453;color:var(--mint);border-radius:11px}
     .xs-profile[aria-pressed=true] span:last-child{color:var(--mint)}
     .xs-net .xs-item{padding:12px 0}.xs-net .xs-item:last-child,.xs-source .xs-profile:last-child:not([aria-pressed=true]){border:0}
-    .xs-rates{justify-content:flex-start;gap:22px;font-size:14px;margin:9px 0 14px;color:#89afff}
-    .xs-rates strong{color:white;display:inline-block;margin-left:6px}
-    .xs-bottom canvas{width:100%;height:85px;display:block}
+    .xs-log-head,.xs-log-tabs{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+    .xs-log-head{justify-content:space-between;margin-bottom:12px}
+    .xs-log-head h3{padding:0}
+    .xs-app .xs-log-tabs button{font-size:13px;border-radius:8px;padding:6px 9px;color:var(--muted)}
+    .xs-app .xs-log-tabs button[aria-pressed=true]{color:var(--mint);background:#173932}
+    .xs-app .xs-tail{display:block;width:100%;height:auto;text-align:left;background:#101720;border:1px solid var(--line);border-radius:11px;padding:10px 12px;overflow:hidden}
+    .xs-tail span{display:block;white-space:pre;overflow:hidden;text-overflow:ellipsis;font:13px/21px monospace}
+    .xs-tail small{font-size:12px;color:var(--mint);margin:7px 0 0}
     .xs-foot{font-size:13px;margin-top:18px}
     .xs-app .xs-setting,.xs-app .xs-update,.xs-client{border-top:1px solid var(--line);padding:14px 0}
     .xs-setting>div{flex:1 1 165px}.xs-setting .btn{margin:0!important}
@@ -881,7 +889,7 @@ return view.extend({
         .xs-top small{font-size:12px}.xs-app .xs-top{gap:4px}.xs-app .xs-nav{font-size:clamp(11px,3.55cqw,15px);gap:3cqw}
         .xs-source .xs-line>.xs-row .btn{padding:8px;font-size:13px}.xs-source .xs-line>.xs-row{width:100%}
         .xs-source .xs-profile{gap:7px;font-size:14px;padding:10px 5px}
-        .xs-source .xs-profile small{font-size:11px}.xs-rates{gap:7px}
+        .xs-source .xs-profile small{font-size:11px}
     }
 
     @media(max-width:760px){.xs-app .xs-main,.xs-app .xs-bottom,.xs-app .xs-overview{grid-template-columns:1fr}}
@@ -895,11 +903,9 @@ return view.extend({
     .xs-app button,.xs-app select,.xs-dialog select{max-width:100%}
     .xs [hidden]{display:none!important}
     `);
-    // The router supplies counters, not rates. Keep at most one minute in this view.
     var nav=E('div',{class:'xs-nav'}),body=E('div'),tabs=[],activeTab=0;
     var heading=E('strong'),sourceName=E('div',{class:'xs-muted'}),lanState=E('span'),clock=E('span'),routeName=E('strong');
-    var nodeNames=[],sample=null,history=[],lastReading=0,clockStart=0,clockBase=0;
-    var graph=E('canvas',{height:85,'aria-label':'Скорость прокси за последнюю минуту'}),rx=E('strong'),tx=E('strong');
+    var nodeNames=[],clockStart=0,clockBase=0;
     var power=E('button',{class:'xs-power',type:'button',click:function(){
         if(latest.busy||power.disabled)return;
         var action=latest.enabled?'disable':'enable';
@@ -914,51 +920,6 @@ return view.extend({
         var n=Math.floor(clockBase+(Date.now()-clockStart)/1000);
         clock.textContent=clockStart?[Math.floor(n/3600),Math.floor(n/60)%60,n%60].map(function(a){return String(a).padStart(2,'0');}).join(':'):'';
     }
-    function drawTraffic(){
-        var width=graph.clientWidth;
-        if(!width||!graph.getContext)return;
-        var ratio=Math.min(window.devicePixelRatio||1,2),ctx=graph.getContext('2d');
-        if(!ctx)return;
-        graph.width=width*ratio;graph.height=85*ratio;ctx.scale(ratio,ratio);
-        ctx.strokeStyle='#2d3946';
-        [8,42,76].forEach(function(y){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(width,y);ctx.stroke();});
-        if(!history.length){
-            ctx.fillStyle='#a3b2c5';ctx.font='13px system-ui';
-            ctx.fillText(!latest.running?'Служба остановлена':sample?'Собираю статистику…':'Нет данных Xray',0,29);return;
-        }
-        var max=Math.max(0.01,...history.map(function(h){return Math.max(h.up,h.down);}));
-        ['down','up'].forEach(function(k,i){
-            var color=i?'#89afff':'#4ceac2';
-            ctx.beginPath();ctx.lineWidth=2;ctx.strokeStyle=color;
-            history.forEach(function(h,j){
-                var x=width*(1-(lastReading-h.time)/60000),y=76-h[k]*67/max;
-                if(!j)ctx.moveTo(x,y);else ctx.lineTo(x,y);
-            });
-            ctx.stroke();
-            var end=history[history.length-1];
-            ctx.beginPath();ctx.fillStyle=color;ctx.arc(width-3,76-end[k]*67/max,3,0,Math.PI*2);ctx.fill();
-        });
-    }
-    function traffic(s){
-        if(!s.stats_ok||!s.running){
-            sample=null;history=[];rx.textContent=tx.textContent='—';drawTraffic();return;
-        }
-        var now=Date.now(),a={time:now,pid:s.pid,down:0,up:0};
-        (s.nodes||[]).forEach(function(n){a.down+=Number(n.download)||0;a.up+=Number(n.upload)||0;});
-        var ms=sample?now-sample.time:0;
-        if(!sample||sample.pid!==a.pid||ms>25000||sample.up>a.up||sample.down>a.down){
-            sample=a;history=[];rx.textContent=tx.textContent='—';drawTraffic();return;
-        }
-        if(ms<2000)return;
-        var point={time:now};
-        ['down','up'].forEach(function(k,i){
-            var rate=point[k]=(a[k]-sample[k])*0.008/ms;
-            (i?tx:rx).textContent=rate.toLocaleString('ru-RU',{maximumFractionDigits:2})+' Мбит/с';
-        });
-        if(!history.length)history.push({time:sample.time,up:point.up,down:point.down});
-        lastReading=now;history.push(point);history=history.filter(function(h){return now-h.time<=60000;});
-        sample=a;drawTraffic();
-    }
     function overview(s){
         var on=!!(s.running&&s.enabled&&s.intercept&&!s.degraded);
         hero.setAttribute('data-on',String(on));
@@ -971,7 +932,7 @@ return view.extend({
         routeName.textContent=s.subscription?'По подписке':s.manualJSON?'Свои правила и JSON':'Свои правила';
         if(s!==lastStatus){
             clockBase=Number(s.uptime);clockStart=s.running&&s.uptime!=null&&clockBase>=0?Date.now():0;
-            tickClock();if(activeTab===0)traffic(s);lastStatus=s;
+            tickClock();lastStatus=s;
         }
 
         if(more)more.hidden=sourceMode!=='manual';
@@ -1009,7 +970,7 @@ return view.extend({
         if(n===1&&latest.subscription)return;
         activeTab=n;mountInputs();
         tabs.forEach(function(t,i){t.panel.hidden=i!==n;t.btn.setAttribute('aria-pressed',String(n===i));});
-        if(!n)drawTraffic();
+        if(!n)readPreview();
     }
     function tab(title,items){
         var i=tabs.length,panel=E('div',{},items),btn=E('button',{type:'button',click:function(){activate(i);}},title);
@@ -1067,21 +1028,50 @@ return view.extend({
         mode.value=net.mode||'default';servers.value=(net.servers||[]).join('\n');capture.checked=!!net.capture;dnsView();
         dialog('DNS',[dnsPanel]);
     }
-    var trafficBox=E('section',{},[E('div',{class:'xs-line'},[E('h3',{},'Трафик прокси'),E('small',{},'Последняя минута')]),
-        E('div',{class:'xs-rates'},[E('span',{},['↓ Загрузка  ',rx]),E('span',{},['↑ Отдача  ',tx])]),graph]);
+    var logKind='access',logSerial=0,reading=false,logNames={access:'Подключения',errors:'Ошибки ядра',manager:'Управление'};
+    var logTabs=E('div',{class:'xs-log-tabs'}),logButtons={};
+    var tail=E('button',{class:'xs-tail',type:'button',click:function(){openLog(logKind,logNames[logKind]);}});
+    function paintPreview(text){
+        var rows=text.split(/\r?\n/).filter(Boolean).slice(-5);
+        var lines=rows.map(function(line){return E('span',{},document.createTextNode(line.slice(0,512)));});
+        lines.push(E('small',{},'Открыть журнал  ↗'));
+        tail.replaceChildren(...lines);
+    }
+    function readPreview(){
+        if(activeTab!==0||document.hidden||reading||(fullLog&&fullLog.isConnected))return Promise.resolve();
+        var id=++logSerial;reading=true;
+        return logRead({kind:logKind,cursor:-2,token:''}).then(function(r){
+            if(id!==logSerial)return;
+            if(!r.ok)throw Error();
+            var raw=atob(r.data||'');
+            var text=new TextDecoder().decode(Uint8Array.from(raw,function(c){return c.charCodeAt(0);}));
+            paintPreview(text.trim()||'Записей пока нет');
+        }).catch(function(){if(id===logSerial)paintPreview('Журнал недоступен');})
+          .finally(function(){if(id===logSerial)reading=false;});
+    }
+    Object.keys(logNames).forEach(function(kind){
+        logButtons[kind]=E('button',{type:'button','aria-pressed':String(kind===logKind),click:function(){
+            logKind=kind;logSerial++;reading=false;
+            Object.keys(logButtons).forEach(function(k){logButtons[k].setAttribute('aria-pressed',String(k===kind));});
+            paintPreview('Загружаю…');readPreview();
+        }},logNames[kind]);
+        logTabs.appendChild(logButtons[kind]);
+    });
+    paintPreview('Загружаю…');
+    var journal=E('section',{},[E('div',{class:'xs-log-head'},[E('h3',{},'Журналы'),logTabs]),tail]);
     var network=E('section',{class:'xs-net'},[E('h3',{},'Домашняя сеть'),
         networkItem('Устройства DHCP',clientCount,showClients),networkItem('Исключения',excludedCount,showDevices),networkItem('DNS',dnsValue,showDNS)]);
-    tab('Главное',[E('div',{class:'xs-main'},[hero,subPane]),E('div',{class:'xs-bottom'},[trafficBox,network])]);
+    tab('Главное',[E('div',{class:'xs-main'},[hero,subPane]),E('div',{class:'xs-bottom'},[journal,network])]);
     tab('Маршрутизация',[E('section',{},[
         E('div',{class:'xs-line'},[E('h3',{},'Маршрутизация'),E('label',{},['Если нет совпадений ',fallbackSelect])]),
         routeHelp,routeGrid,save,button('Обновить DAT','update-geo'),routeFooter])]);
     tab('Настройки',[E('div',{class:'xs-overview'},[service,updates,backups,danger])]);
     renderRoutes(data[1]);setStatus(data[0]);dnsLabel();activate(0);
-    if(typeof requestAnimationFrame==='function')requestAnimationFrame(drawTraffic);
+    poll.add(readPreview,5);
     poll.add(refresh,10);
     poll.add(function(){if(!document.hidden&&activeTab===0)tickClock();return Promise.resolve();},1);
     subLoad(false).then(loadManualLinks).then(function(v){
-        renderLinks(v.links||[]);setStatus(latest);
+        renderLinks(v.links||[],v.revision);setStatus(latest);
     }).catch(function(){subMessage.textContent='Нет доступа к подключениям. Проверь права LuCI и обнови страницу.';});
     return E('div',{class:'xs xs-app'},[css,E('div',{class:'xs-top'},[E('strong',{},'Xray Smart'),versions]),
         nav,notice,job,body,E('div',{class:'xs-foot'},[

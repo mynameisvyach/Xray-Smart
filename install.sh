@@ -488,9 +488,12 @@ STOP=9
 USE_PROCD=1
 start_service() {
     [ -f /etc/xray-smart/enabled ] || return 0
+    . /usr/libexec/xray-smart/runtime.sh
+    if [ ! -d /tmp/xray-smart-update.lock ];then
+        smart_geo_recover || { logger -t xray-smart 'DAT rollback failed';return 1; }
+    fi
     procd_open_instance main
     procd_set_param command /usr/bin/xray run -c /etc/xray-smart/config.json
-    . /usr/libexec/xray-smart/runtime.sh
     procd_set_param env XRAY_LOCATION_ASSET=/etc/xray-smart/geo GOMAXPROCS="$(smart_workers)"
     procd_set_param respawn 3600 5 5
     procd_set_param stdout 1
@@ -792,6 +795,84 @@ smart_timeout() {
     wait "$smart_guard" 2>/dev/null || true
     return "$smart_result"
 }
+# The directory is published only after the pre-update files are durable.
+# It survives /tmp loss and can be replayed if power fails during rollback.
+smart_geo_recover() (
+    base=/etc/xray-smart
+    stage=$base/geo/.incoming
+    old=$stage/recovery
+    [ -d "$old" ] || return 0
+    [ ! -L "$stage" ] && [ ! -L "$old" ] || return 1
+    for kind in geosite geoip;do
+        if [ -f "$stage/$kind.old" ];then
+            mv -f "$stage/$kind.old" "$base/geo/$kind.dat" || return 1
+        elif [ -f "$old/$kind.absent" ];then
+            rm -f "$base/geo/$kind.dat" || return 1
+        fi
+    done
+    for item in config.json routes.json categories.json geosite-catalog.json geoip-catalog.json pending-routes.json;do
+        if [ -f "$old/$item" ];then
+            cp -p "$old/$item" "$old/restore" && mv -f "$old/restore" "$base/$item" || return 1
+        else
+            rm -f "$base/$item" || return 1
+        fi
+    done
+    sync
+    mv "$old" "$stage/discard" || return 1
+    rm -rf "$stage/discard"
+    echo 'После прерванного обновления возвращены прежние DAT и настройки.' >> "$base/manager.log"
+)
+
+# Use uptime, not wall time (NTP may change abruptly during boot).
+smart_watchdog() (
+    [ -f /etc/xray-smart/enabled ] && [ -s /etc/xray-smart/config.json ] || return 0
+    prefix=/tmp/xray-smart-watchdog
+    idle(){
+        for operation in web-job manager-update update restore core; do
+            [ ! -d "/tmp/xray-smart-$operation.lock" ] || return 1
+        done
+        [ -f /etc/xray-smart/enabled ]
+    }
+    idle || return 0
+    read -r up rest < /proc/uptime || return 0
+    now=${up%%.*}
+    [ "$now" -gt 90 ] || return 0
+    service=$(ubus call service list '{"name":"xray-smart"}' 2>/dev/null) || return 0
+    pid=$(printf '%s' "$service" | jq -er 'select(type=="object")|.["xray-smart"].instances.main|if .running then (.pid // -1) else 0 end') || return 0
+    case "$pid" in ''|*[!0-9]*) return 0;; esac
+    if [ "$pid" -gt 0 ];then
+        # The local gRPC listener may return a protocol error. Only a refused
+        # connection or a timeout without any response counts as a failure.
+        rc=0
+        received=$(curl -q --proxy '' --noproxy '*' -s --connect-timeout 2 --max-time 3 -o /dev/null -w '%{size_download}' http://127.0.0.1:10085/) || rc=$?
+        case "$rc:$received" in 7:0|28:0) ;; *) rm -f "$prefix-misses";return 0;; esac
+    fi
+    count=0;previous=-1
+    if [ -s "$prefix-misses" ];then read -r previous count < "$prefix-misses" || count=0;fi
+    [ "$previous" = "$pid" ] || count=0
+    count=$((count+1))
+    printf '%s %s\n' "$pid" "$count" > "$prefix-misses"
+    [ "$count" -ge 3 ] || return 0
+    if [ -s "$prefix-time" ];then
+        read -r last < "$prefix-time" || last=0
+        [ $((now-last)) -ge 900 ] || return 0
+    fi
+    smart_health_lock || return 0
+    trap 'smart_health_unlock' EXIT
+    idle || return 0
+    if [ "$pid" -gt 0 ];then
+        [ -d "/proc/$pid" ] && smart_running || return 0
+    else
+        smart_running && return 0
+    fi
+    echo "$now" > "$prefix-time"
+    rm -f "$prefix-misses"
+    outcome='перезапуск не выполнен'
+    if XS_RELOAD=1 /etc/init.d/xray-smart restart && smart_wait;then outcome='служба запущена';fi
+    echo "$(date -Iseconds) · три сбоя локальной проверки · $outcome" > "$prefix-last"
+    cat "$prefix-last" >> /etc/xray-smart/manager.log
+)
+
 smart_profile_categories() {
     jq -cs '
         [.[] | if type=="array" then .[] else .profile[]? end |
@@ -870,8 +951,8 @@ if [ "$fw" = yes ]; then
  ip rule show | grep -Eq 'fwmark 0x67.*lookup 167' || warn 'Нет правила маркировки 0x67.'
  ip route show table 167 | grep -q 'local.*dev lo' || warn 'Нет локального маршрута 167.'
 fi
-if [ "$running" = yes ];then
- smart_timeout 5 /usr/bin/xray api statsquery --server=127.0.0.1:10085 -pattern outbound >/dev/null 2>&1 || warn 'Локальный API статистики недоступен.'
+if [ -f /tmp/xray-smart-watchdog-last ];then
+ echo "Автовосстановление Xray: $(cat /tmp/xray-smart-watchdog-last)"
 fi
 for flag in flow_offloading flow_offloading_hw;do
  [ "$(uci -q get "firewall.@defaults[0].$flag")" != 1 ] || warn "$flag включён. Проверь ускорение потоков."
@@ -1017,7 +1098,9 @@ XRAY_DEVICES
     cat > "$SYSTEM/routes.uc" <<'XRAY_ROUTES_UC'
 // Normalize routing settings. Regex belongs to ucode, not optional jq Oniguruma.
 import { readfile, writefile } from 'fs';
-if (length(ARGV) != 3) die('Usage: routes.uc normalize|categories input output');
+if (length(ARGV) != 3 && !(length(ARGV) == 4 && ARGV[0] == 'categories' &&
+    (ARGV[3] == '' || ARGV[3] == 'mixed')))
+    die('Usage: routes.uc normalize|categories input output [mixed]');
 let raw = readfile(ARGV[1]);
 if (!raw || length(raw) > 32768) die('Маршруты пустые или больше 32 КБ');
 let input = json(raw);
@@ -2034,9 +2117,7 @@ def rules_for($action):
   (if ($ips|length)>0 then [{type:"field",ip:$ips} + target($action)] else [] end) end;
 .outbounds = [.outbounds[] | select(.tag=="direct")] + [{tag:"block",protocol:"blackhole",settings:{}}] + $nodes |
 .env.XRAY_LOCATION_ASSET=$assets |
-.stats={} |
-.policy.system={statsOutboundUplink:true,statsOutboundDownlink:true} |
-.api={tag:"smart-api",listen:"127.0.0.1:10085",services:["StatsService","RoutingService"]} |
+.api={tag:"smart-api",listen:"127.0.0.1:10085",services:["RoutingService"]} |
 .inbounds += [range(1;$node_count+1) | {tag:("probe-ru"+tostring),listen:"127.0.0.1",port:(10840+.),protocol:"socks",settings:{auth:"noauth",udp:false}}] |
 .routing.domainStrategy="IPOnDemand" |
 .routing.rules = ([{type:"field",inboundTag:["bootstrap-dns"],outboundTag:"direct"}] + [range(1;$node_count+1) | {type:"field",inboundTag:[("probe-ru"+tostring)],outboundTag:("proxy-ru"+(("0"+tostring)[-2:]))}] +
@@ -2178,17 +2259,10 @@ cleanup() {
     trap - EXIT HUP INT TERM
     set +e
     if [ "$installed" = yes ] && [ "$committed" != yes ]; then
-        rollback_ok=yes
-        for kind in geosite geoip; do
-            if [ -f "$stage/$kind.old" ]; then
-                mv -f "$stage/$kind.old" "$ASSET/$kind.dat" || rollback_ok=no
-            elif [ -f "$TEMP/$kind.absent" ]; then rm -f "$ASSET/$kind.dat"; fi
-        done
-        for item in config.json routes.json categories.json geosite-catalog.json geoip-catalog.json; do
-            if [ -f "$TEMP/$item.old" ]; then cp -p "$TEMP/$item.old" "$ROOT/$item" || rollback_ok=no; else rm -f "$ROOT/$item"; fi
-        done
-        [ "$live" != yes ] || XS_RELOAD=1 /etc/init.d/xray-smart restart >/dev/null 2>&1 || true
-        if [ "$rollback_ok" = yes ]; then log 'Предыдущие DAT и конфиг возвращены.'; else log 'Откат не завершён. Проверь место и запусти диагностику.'; fi
+        if smart_geo_recover;then
+            [ "$live" != yes ] || XS_RELOAD=1 /etc/init.d/xray-smart restart >/dev/null 2>&1 || true
+            log 'Предыдущие DAT и конфиг возвращены.'
+        else log 'Откат не завершён. Проверь место и запусти диагностику.';fi
     fi
     if [ "$result" != 0 ]; then
         progress "Ошибка · $phase — ${detail:-проверь журнал управления.}"
@@ -2198,6 +2272,7 @@ cleanup() {
     if [ -d "$stage" ] && [ ! -L "$stage" ]; then
         rm -f "$stage/geosite.dat" "$stage/geoip.dat"
         if [ "$committed" = yes ]; then rm -f "$stage/geosite.old" "$stage/geoip.old"; fi
+        rm -rf "$stage/preparing" "$stage/discard"
         rmdir "$stage" 2>/dev/null || true
     fi
     rm -f "$ASSET/geosite.dat.new" "$ASSET/geoip.dat.new" "$ROOT/routes.json.new"
@@ -2215,6 +2290,9 @@ TEMP=$(mktemp -d /tmp/xray-smart-update.XXXXXX)
 mkdir -p "$ASSET"
 [ ! -L "$stage" ] || problem 'Проверь каталог подготовки DAT.'
 mkdir -p "$stage"
+[ ! -d "$stage/recovery" ] || problem 'Нужно восстановление DAT. Перезапусти службу.'
+if [ -d "$stage/discard" ];then rm -f "$stage/geosite.old" "$stage/geoip.old";fi
+rm -rf "$stage/preparing" "$stage/discard"
 [ ! -e "$stage/geosite.old" ] && [ ! -e "$stage/geoip.old" ] || problem 'Остались данные прерванной замены DAT. Требуется проверка.'
 rm -f "$stage/geosite.dat" "$stage/geoip.dat"
 rm -f "$ASSET/geosite.dat.new" "$ASSET/geoip.dat.new"
@@ -2391,19 +2469,30 @@ for attempt in 1 2; do
 done
 progress 'Установка проверенных DAT'
 jq -c --arg path "$ASSET/" '.env.XRAY_LOCATION_ASSET=$path' "$TEMP/config.json" > "$TEMP/ready.json"
-for item in config.json routes.json categories.json geosite-catalog.json geoip-catalog.json; do
-    [ ! -f "$ROOT/$item" ] || cp -p "$ROOT/$item" "$TEMP/$item.old"
+mkdir "$stage/preparing"
+for item in config.json routes.json categories.json geosite-catalog.json geoip-catalog.json pending-routes.json; do
+    [ ! -f "$ROOT/$item" ] || cp -p "$ROOT/$item" "$stage/preparing/$item"
 done
+for kind in geosite geoip;do
+    [ -e "$ASSET/$kind.dat" ] || touch "$stage/preparing/$kind.absent"
+done
+mv "$stage/preparing" "$stage/recovery"
+sync
+commit_geo(){
+    sync
+    mv "$stage/recovery" "$stage/discard"
+    committed=yes
+}
 installed=yes
 for kind in geosite geoip; do
     [ ! -L "$stage/$kind.dat" ] || continue
-    if [ -f "$ASSET/$kind.dat" ]; then mv "$ASSET/$kind.dat" "$stage/$kind.old"; else touch "$TEMP/$kind.absent"; fi
+    if [ -f "$ASSET/$kind.dat" ]; then mv "$ASSET/$kind.dat" "$stage/$kind.old"; fi
     mv "$stage/$kind.dat" "$ASSET/$kind.dat"
 done
 if [ -n "${XRAY_DAT_PROFILE:-}" ];then
     # Activation will independently validate and atomically replace the running config.
     for kind in geosite geoip;do cp "$TEMP/$kind-catalog.json" "$ROOT/$kind-catalog.json";done
-    committed=yes
+    commit_geo
     rm -f /tmp/xray-smart-dat-offer
     echo current > /tmp/xray-smart-dat-check
     date -Iseconds > "$ROOT/last-geo-update"
@@ -2422,7 +2511,7 @@ mv -f "$ROOT/routes.json.new" "$ROOT/routes.json"
 cp "$TEMP/categories.json" "$ROOT/categories.json"
 for kind in geosite geoip; do cp "$TEMP/$kind-catalog.json" "$ROOT/$kind-catalog.json"; done
 rm -f "$ROOT/pending-routes.json"
-committed=yes
+commit_geo
 rm -f /tmp/xray-smart-dat-offer
 echo current > /tmp/xray-smart-dat-check
 date -Iseconds > "$ROOT/last-geo-update"
@@ -2690,7 +2779,7 @@ smart_rotate_logs
 work=$(mktemp -d /tmp/xray-smart-status.XXXXXX) || exit 1
 trap 'rm -rf "$work"' EXIT
 running=false; enabled=false; intercept=false; degraded=false; busy=false
-uptime=null;pid=0;stats_ok=false
+uptime=null;pid=0
 if ubus call service list '{"name":"xray-smart"}' > "$work/service" 2>/dev/null &&
     jq -e '.["xray-smart"].instances.main.running==true' "$work/service" >/dev/null 2>&1;then
     running=true
@@ -2718,11 +2807,6 @@ fi
 for lock in /tmp/xray-smart-web-job.lock /tmp/xray-smart-update.lock /tmp/xray-smart-restore.lock /tmp/xray-smart-core.lock /tmp/xray-smart-manager-update.lock; do
     [ ! -d "$lock" ] || busy=true
 done
-printf '{"stat":[]}\n' > "$work/stats.json"
-if [ "${1:-}" != brief ] && [ "$running" = true ]; then
-    if /usr/bin/xray api statsquery --server=127.0.0.1:10085 --timeout=2 -pattern 'outbound>>>proxy-ru' > "$work/api.json" 2>/dev/null &&
-       jq -e 'type=="object"' "$work/api.json" >/dev/null 2>&1; then mv "$work/api.json" "$work/stats.json" && stats_ok=true; fi
-fi
 : > "$work/probes.txt"
 count=$(awk 'NF {n++} END {print n+0}' "$ROOT/links.txt")
 i=1
@@ -2750,7 +2834,7 @@ case "$(smart_source)" in
     subscription) submode=true ;;
     json) jsonmode=true ;;
 esac
-jq -n --argjson uptime "${uptime:-null}" --argjson pid "$pid" --argjson stats_ok "$stats_ok" --argjson manualJSON "$jsonmode" --argjson subscription "$submode" --argjson github "$github" --slurpfile pauses "$work/pauses" --argjson active "$active" --slurpfile stats "$work/stats.json" --rawfile probes "$work/probes.txt" \
+jq -n --argjson uptime "${uptime:-null}" --argjson pid "$pid" --argjson manualJSON "$jsonmode" --argjson subscription "$submode" --argjson github "$github" --slurpfile pauses "$work/pauses" --argjson active "$active" --rawfile probes "$work/probes.txt" \
     --argjson count "$count" --argjson running "$running" --argjson enabled "$enabled" \
     --arg lan "$lan" --argjson intercept "$intercept" --argjson degraded "$degraded" --argjson busy "$busy" \
     --arg pending "$(test ! -f "$ROOT/pending-routes.json" || echo yes)" \
@@ -2764,12 +2848,10 @@ jq -n --argjson uptime "${uptime:-null}" --argjson pid "$pid" --argjson stats_ok
     --arg last "$(cat "$ROOT/last-geo-update" 2>/dev/null || echo 'ещё не обновлялись')" \
     --arg job "$(head -c 1024 /tmp/xray-smart-job-status 2>/dev/null || true)" \
     --arg restore "$(cat "$ROOT/restore-status" 2>/dev/null || true)" '
-    (reduce ($stats[0].stat // [])[] as $s ({};.[$s.name]=(($s.value|tonumber?) // 0))) as $bytes |
     ($probes|split("\n")) as $delays |
-    def bytes($i;$direction): $bytes["outbound>>>proxy-ru"+(("0"+($i|tostring))[-2:])+">>>traffic>>>"+$direction] // 0;
-    {pid:$pid,uptime:$uptime,stats_ok:$stats_ok,subscription:$subscription,manualJSON:$manualJSON,core_checked:$core_checked,core_offer:$core_offer,dat_phase:$dat_phase,dat_check:$dat_check,github:$github,active_node:$active,running:$running,enabled:$enabled,lan:$lan,intercept:$intercept,degraded:$degraded,busy:$busy,
+    {pid:$pid,uptime:$uptime,subscription:$subscription,manualJSON:$manualJSON,core_checked:$core_checked,core_offer:$core_offer,dat_phase:$dat_phase,dat_check:$dat_check,github:$github,active_node:$active,running:$running,enabled:$enabled,lan:$lan,intercept:$intercept,degraded:$degraded,busy:$busy,
      core_update_message:$core_message,routes_pending:($subscription==false and $pending=="yes"),manager_version:$manager,core:$core,last_update:$last,job:$job,restore_status:$restore,
-     nodes:[range(1;$count+1) as $i | {index:$i,pause:($pauses[$i-1] // 0),delay:$delays[$i-1],upload:bytes($i;"uplink"),download:bytes($i;"downlink")}]} '
+     nodes:[range(1;$count+1) as $i | {index:$i,pause:($pauses[$i-1] // 0),delay:$delays[$i-1]}]} '
 XRAY_STATUS
     cat > "$SYSTEM/web-job.sh.new" <<'XRAY_WEB_JOB'
 #!/bin/sh
@@ -2830,7 +2912,13 @@ case "$action" in
         printf '%s: %s\n' "$prefix" "${message:-Проверь журнал управления.}" > /tmp/xray-smart-job-status
         exit "$result" ;;
     set-link) /usr/libexec/xray-smart/actions.sh set-link "$2" /tmp/xray-smart-web-payload; result=$? ;;
-    delete-link) /usr/libexec/xray-smart/actions.sh delete-link "$2"; result=$? ;;
+    delete-link)
+        message=$(/usr/libexec/xray-smart/actions.sh delete-link "$2");result=$?
+        printf '%s\n' "${message:-Удаление не завершено. Проверь список ключей.}"
+        if [ "$result" != 0 ];then
+            printf 'Ошибка: %s\n' "${message:-Обнови список ключей и повтори удаление.}" > /tmp/xray-smart-job-status
+            exit "$result"
+        fi ;;
     set-dns)
         message=$(/usr/libexec/xray-smart/actions.sh set-dns /tmp/xray-smart-web-payload);result=$?
         if [ "$result" = 0 ];then prefix=Готово;else prefix=Ошибка;fi
@@ -3120,6 +3208,7 @@ umask 077
 
 . /usr/libexec/xray-smart/runtime.sh
 if [ "${1:-}" = watchdog ];then
+ smart_watchdog || true
  stamp=$(date +%s)
  for f in /tmp/xray-smart-copy-in /tmp/xray-smart-copy-out /tmp/xray-smart-sub-preview;do
     [ -f "$f" ] || continue
@@ -3398,7 +3487,7 @@ function queued(action, data, index) {
     }
     // action and index are exclusively validated literals/integers, never user shell text.
     let suffix = index != null ? ' ' + index : '';
-    let result = system(['/bin/sh','-c','(umask 077; /bin/sh /usr/libexec/xray-smart/web-job.sh ' + action + suffix + ' >> /tmp/xray-smart-web-action.log 2>&1) </dev/null >/dev/null 2>&1 &']);
+    let result = system(['/bin/sh','-c','(umask 077; /bin/sh /usr/libexec/xray-smart/web-job.sh ' + action + suffix + ' >> /tmp/xray-smart-manager.log 2>&1) </dev/null >/dev/null 2>&1 &']);
     if (result != 0) { unlink('/tmp/xray-smart-web-payload'); rmdir('/tmp/xray-smart-web-job.lock'); return {ok:false,message:'Не удалось запустить операцию.'}; }
     return {ok:true};
 }
@@ -3420,6 +3509,14 @@ function loadPart(p,token){
     return data && substr(data,0,36)==token ? substr(data,36) : null;
 }
 const logpaths={access:'/tmp/xray-smart-access.log',errors:'/tmp/xray-smart-error.log',manager:root+'manager.log',action:'/tmp/xray-smart-web-action.log'};
+function link_path(){
+    let parked=access(root+'subscription.json')||length(parse(readfile(root+'profile.json')||'[]',[]))>0;
+    return root+(parked?'manual-links.txt':'links.txt');
+}
+function link_revision(path){
+    let st=stat(path);
+    return st ? path+':'+st.inode+':'+st.size+':'+st.mtime : '';
+}
 function log_read(a) {
     let path=logpaths[a.kind];
     if (!path) return {ok:false,message:'Неизвестный журнал'};
@@ -3429,10 +3526,12 @@ function log_read(a) {
     let offset=a.cursor;
     let reset=(a.token!='' && a.token!=token) || offset>st.size;
     if (reset) offset=0;
+    if (offset==-2) offset=st.size>3072?st.size-3072:0;
     if (offset<0) offset=st.size>65536?st.size-65536:0;
     let f=open(path,'r');
     if (!f || !f.seek(offset)) { if (f) f.close(); return {ok:false,message:'Не удалось прочитать журнал'}; }
-    let data=f.read(16384); let cursor=f.tell(); f.close();
+    if (offset==st.size) { f.close(); return {ok:true,data:'',cursor:offset,token:token,reset:reset,more:false}; }
+    let data=f.read(a.cursor==-2 ? 3072 : 16384); let cursor=f.tell(); f.close();
     if (data==null) return {ok:false,message:'Ошибка чтения журнала'};
     return {ok:true,data:b64enc(data),cursor:cursor,token:token,reset:reset,more:cursor<st.size};
 }
@@ -3460,8 +3559,10 @@ return {
     diagnosticReport:{call:function() { let text=readfile('/tmp/xray-smart-diagnostic.txt'); return text ? {ok:true,report:text} : {ok:false,message:'Сначала запусти диагностику.'}; }},
     status:{args:{detail:0},call:function(req) { return parse(command('/bin/sh /usr/libexec/xray-smart/status.sh'+(req.args.detail==1?'':' brief')) || '{}',{}); }},
     links:{call:function() {
-        let parked=access(root+'subscription.json')||length(parse(readfile(root+'profile.json')||'[]',[]))>0;
-        let s=trim(readfile(root+(parked?'manual-links.txt':'links.txt'))||''); return {links:s?split(s,'\n'):[]}; }},
+        let path=link_path();
+        let revision=link_revision(path);
+        let s=trim(readfile(path)||'');
+        return {revision:revision,links:s?split(s,'\n'):[]}; }},
     dnsSettings:{call:function(){return parse(readfile(root+'dns.json')||'{}',{});}},
     categories:{call:function() { return {routes:parse(readfile(root+'pending-routes.json')||readfile(root+'routes.json')||'{}',{}),pending:access(root+'pending-routes.json'),
         geosite:parse(readfile(root+'geosite-catalog.json')||'[]',[]),geoip:parse(readfile(root+'geoip-catalog.json')||'[]',[])}; }},
@@ -3506,9 +3607,11 @@ return {
         if (type(i)!='int'||i<1||i>64) return {ok:false,message:'Неверный номер ключа.'};
         return queued('select-link',null,i);
     }},
-    deleteLink:{args:{index:0},call:function(req) {
+    deleteLink:{args:{index:0,expected:''},call:function(req) {
         let i=req.args.index;
         if (type(i)!='int'||i<1||i>64) return {ok:false,message:'Неверный номер ключа.'};
+        if (!req.args.expected || link_revision(link_path())!=req.args.expected)
+            return {ok:false,message:'Список ключей изменился. Обнови страницу.'};
         return queued('delete-link',null,i);
     }},
     setCategories:{args:{data:''},call:function(req) {
@@ -3581,10 +3684,10 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261223-v61';
+var UI_VERSION='20261224-v62';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links');
-var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index']);
+var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index','expected']);
 var saveRoutes=call('setCategories',['data']), getCopy=call('exportBackup',['offset','token']), putCopy=call('importBackup',['data','offset','token','more']), configCall=call('configuration');
 var devicesCall=call('devices'),setExclusions=call('setExclusions',['data']);
 var setDNS=call('setDNS',['data']),dnsSettings=call('dnsSettings');
@@ -3616,7 +3719,6 @@ function download(name,text) {
     var url=URL.createObjectURL(new Blob([text],{type:name.endsWith('.log')?'text/plain;charset=utf-8':'application/json'}));
     var a=E('a',{href:url,download:name});document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(url);},1000);
 }
-function bytes(value) { value=Number(value)||0;var units=['Б','КиБ','МиБ','ГиБ','ТиБ'],n=0;while(value>=1024&&n<4){value/=1024;n++;}return value.toFixed(n?1:0)+' '+units[n]; }
 return view.extend({
  load:function(){return Promise.all([statusCall(1),routesCall(),dnsSettings().catch(function(){return {}; })]);},
  render:function(data){
@@ -3647,15 +3749,17 @@ return view.extend({
             ui.showModal('Проверки и переключение узлов',rows);
         });
     }
+    var fullLog;
     function openLog(kind,title){
         var box=E('pre',{tabindex:0,style:'height:55vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #8885;padding:12px;font:13px monospace'});
+        fullLog=box;
         var note=E('p',{},'Подключаю журнал…'),cursor=-1,token='',paused=false,closed=false,epoch=0;
         var decoder=new TextDecoder('utf-8'),chars=0;
-        var pause=E('button',{class:'btn',click:function(){paused=!paused;pause.textContent=paused?'Продолжить':'Пауза';}},'Пауза');
+        var pause=E('button',{class:'btn',click:function(){if(paused&&chars>2000000){box.replaceChildren();chars=0;}paused=!paused;pause.textContent=paused?'Продолжить':'Пауза';}},'Пауза');
         function reset(start){epoch++;cursor=start;token='';decoder=new TextDecoder('utf-8');box.replaceChildren();chars=0;}
         function tick(){
-            if(closed||!box.isConnected)return;
-            if(paused){setTimeout(tick,500);return;}
+            if(closed||!box.isConnected){if(fullLog===box)fullLog=null;return;}
+            if(paused||document.hidden){setTimeout(tick,1000);return;}
             var requestEpoch=epoch;
             logRead({kind:kind,cursor:cursor,token:token}).then(function(r){
                 if(closed||requestEpoch!==epoch)return;
@@ -3671,8 +3775,8 @@ return view.extend({
                 if(atBottom&&!selecting&&!paused)box.scrollTop=box.scrollHeight;
                 note.textContent='Новые строки добавляются автоматически. Прокрутка вверх и выделение текста сохраняются.';
                 // Keep existing text/selection intact instead of silently dropping old lines.
-                if(chars>4000000){paused=true;pause.textContent='Продолжить';note.textContent='В окне больше 4 МБ текста. Пауза; можно скачать показанный текст или продолжить.';chars=0;}
-            }).catch(function(e){note.textContent='Связь прервана, повторяю: '+e;}).finally(function(){if(!closed)setTimeout(tick,500);});
+                if(chars>2000000){paused=true;pause.textContent='Продолжить';note.textContent='Окно заполнено. Скачай текст перед продолжением. При возобновлении окно очистится.';}
+            }).catch(function(e){note.textContent='Связь прервана, повторяю: '+e;}).finally(function(){if(!closed)setTimeout(tick,1000);});
         }
         ui.showModal(title,[note,box,E('div',{style:'display:flex;gap:8px;flex-wrap:wrap'},[
             pause,
@@ -3684,7 +3788,7 @@ return view.extend({
                 var wasPaused=paused;paused=true;epoch++;
                 clearLog(kind).then(function(r){if(r.ok)reset(0);else notify(r);}).finally(function(){paused=wasPaused;});
             }},'Очистить журнал'),
-            E('button',{class:'btn',click:function(){closed=true;ui.hideModal();}},'Закрыть')
+            E('button',{class:'btn',click:function(){closed=true;fullLog=null;ui.hideModal();readPreview();}},'Закрыть')
         ])]);
         tick();
     }
@@ -3730,7 +3834,7 @@ return view.extend({
         if(!s.busy&&s.job==='Готово: manager-update')job.textContent='Обновление завершено';
         if(!s.busy&&(s.job||'')==='Готово: core-update')job.textContent=s.core_update_message||s.job;
         if(s.manager_version&&s.manager_version!==UI_VERSION)job.textContent+=' · Версия панели '+UI_VERSION+' отличается от менеджера '+s.manager_version+'. Обнови страницу без кэша.';
-        if(!s.subscription&&!s.manualJSON&&activeTab===0)(s.nodes||[]).forEach(function(n){if(metrics[n.index])metrics[n.index].textContent=(n.index===s.active_node?'Активен · ':'')+(n.pause?'Пауза ещё '+Math.ceil(n.pause/60)+' мин':'HTTPS · '+n.delay)+' · ↑ '+bytes(n.upload)+' · ↓ '+bytes(n.download);});
+        if(!s.subscription&&!s.manualJSON&&activeTab===0)(s.nodes||[]).forEach(function(n){if(metrics[n.index])metrics[n.index].textContent=(n.index===s.active_node?'Активен · ':'')+(n.pause?'Пауза ещё '+Math.ceil(n.pause/60)+' мин':'HTTPS · '+n.delay);});
         if(wasBusy&&!s.busy){
             var done=afterAction;afterAction=null;
             if((done==='add-link'||done==='sub-json')&&(s.job||'').startsWith('Готово:'))clearNewKey();
@@ -3738,7 +3842,7 @@ return view.extend({
                 subLoad(done==='sub-list',done).then(function(){
                     if(done!=='sub-list'){
                         if((s.job||'').startsWith('Готово:')){subURL.value='';sourceURL='';}
-                        loadManualLinks().then(function(v){renderLinks(v.links||[]);setStatus(latest);});
+                        loadManualLinks().then(function(v){renderLinks(v.links||[],v.revision);setStatus(latest);});
                     }
                 });
             }
@@ -3751,7 +3855,7 @@ return view.extend({
                 if((s.job||'').indexOf('Ошибка:')!==0){
                     if(what==='dns'){net=pendingDNS;dnsLabel();}
                     if(what==='routes')routesCall().then(renderRoutes);
-                    else if(what==='links')loadManualLinks().then(function(v){renderLinks(v.links||[]);setStatus(latest);});
+                    else if(what==='links')loadManualLinks().then(function(v){renderLinks(v.links||[],v.revision);setStatus(latest);});
                 }
             }
             if(deviceDirty){deviceDirty=false;renderDevices();}
@@ -3766,7 +3870,7 @@ return view.extend({
             if(request!==statusRequest)return;
             if(typeof s.running!=='boolean')throw Error('Нет данных LuCI');
             setStatus(s);
-        }).catch(function(e){if(request!==statusRequest)return;switcher.disabled=true;installUpdate.disabled=true;power.disabled=true;hero.setAttribute('data-on','false');heading.textContent='Нет связи';clockStart=0;traffic({});job.textContent='Не удалось прочитать состояние: '+e;});}
+        }).catch(function(e){if(request!==statusRequest)return;switcher.disabled=true;installUpdate.disabled=true;power.disabled=true;hero.setAttribute('data-on','false');heading.textContent='Нет связи';clockStart=0;job.textContent='Не удалось прочитать состояние: '+e;});}
     function connectionName(raw,fallback){
         var name=String(raw||'');
         if(/^base64:/i.test(name)){
@@ -3811,7 +3915,7 @@ return view.extend({
         if(sourceMode!=='manual')return Promise.resolve({links:[]});
         return linksCall().then(function(v){hasManual=!!(v.links||[]).length;return v;});
     }
-    function renderLinks(values){
+    function renderLinks(values,revision){
         if(!subActive&&!jsonActive&&sourceMode==='manual')nodeNames=values.map(function(v,i){return label(v)==='без примечания'?'Ключ № '+(i+1):label(v);});
         links.replaceChildren();metrics={};selectButtons={};
         if(!values.length&&!jsonKeys.length)links.appendChild(E('p',{},'Добавь первый ручной ключ.'));
@@ -3836,7 +3940,9 @@ return view.extend({
                 selectButtons[i+1].disabled=true;afterAction='select-link';result(selectLink(i+1));
             }},'Включить этот ключ');
             metrics[i+1]=E('div',{},parked?'Сохранён':'Ожидаю статистику…');
-            var remove=E('button',{class:'btn cbi-button-negative',click:function(){if(window.confirm('Удалить ключ '+(i+1)+'?'))result(deleteLink(i+1),'links');}},'Удалить');
+            var remove=E('button',{class:'btn cbi-button-negative',click:function(){if(latest.busy||remove.disabled||!window.confirm('Удалить ключ '+(i+1)+'?'))return;
+                remove.disabled=true;
+                result(deleteLink(i+1,revision),'links').finally(function(){remove.disabled=false;});}},'Удалить');
             remove.disabled=!parked&&values.length<=1;
             remove.title=remove.disabled?'Нужен хотя бы один ключ':'';
             links.appendChild(E('div',{class:'xs-key'},[
@@ -3990,7 +4096,7 @@ return view.extend({
     var sourceContainer=E('div'),sourceTabs=E('div',{class:'xs-row'}),sourceForm=E('div',{class:'xs-key',role:'group'});
     var manualTab=E('button',{class:'btn',click:function(){if(!latest.busy){
         showSource('manual');
-        loadManualLinks().then(function(v){renderLinks(v.links||[]);setStatus(latest);}).catch(function(){notify({ok:false,message:'Не удалось загрузить ручные ключи.'});});
+        loadManualLinks().then(function(v){renderLinks(v.links||[],v.revision);setStatus(latest);}).catch(function(){notify({ok:false,message:'Не удалось загрузить ручные ключи.'});});
     }}},'Ручные ключи');
     var subscriptionTab=E('button',{class:'btn',click:function(){if(!latest.busy)showSource('subscription');}},'Подписка');
     var extract=E('button',{class:'btn',click:function(){showSource('manual',true);}},'Извлечь из подписки');
@@ -4395,11 +4501,11 @@ return view.extend({
     .xs .btn:hover:not(:disabled),.xs button:hover:not(:disabled){color:var(--mint);border-color:#399887}
     .xs .xs-row .btn[aria-pressed=true]{background:#2b3745;color:white;border:0}
     .xs-app button:disabled{cursor:default}
-    .xs-app .xs-top,.xs-app .xs-nav,.xs-main,.xs-bottom,.xs-app .xs-overview,.xs-setting,.xs-item,.xs-profile,.xs-rates{display:flex;align-items:center;gap:16px}
-    .xs-app .xs-top,.xs-setting,.xs-rates{flex-wrap:wrap;justify-content:space-between}
+    .xs-app .xs-top,.xs-app .xs-nav,.xs-main,.xs-bottom,.xs-app .xs-overview,.xs-setting,.xs-item,.xs-profile{display:flex;align-items:center;gap:16px}
+    .xs-app .xs-top,.xs-setting{flex-wrap:wrap;justify-content:space-between}
     .xs-top strong{font-size:clamp(22px,3vw,30px);letter-spacing:-.7px}
     .xs-top strong:before{content:"✕";color:var(--mint);margin-right:12px}
-    .xs-app small,.xs-muted,.xs-foot a,.xs-route span,.xs-rates,.xs-item span:nth-child(2){color:var(--muted);opacity:1}
+    .xs-app small,.xs-muted,.xs-foot a,.xs-route span,.xs-item span:nth-child(2){color:var(--muted);opacity:1}
     .xs-app .xs-nav{margin:12px 0 18px;gap:clamp(10px,4cqw,42px);border-bottom:1px solid var(--line);flex-wrap:wrap}
     .xs-app .xs-nav button{padding:10px 0 12px;color:var(--muted);font-weight:600;border-bottom:3px solid transparent}
     .xs-nav button[aria-pressed=true]{border-color:var(--mint);color:var(--mint)}
@@ -4412,7 +4518,7 @@ return view.extend({
     .xs-hero:before{content:"";position:absolute;inset:30% -18% 44%;transform:rotate(-8deg) skewY(4deg);opacity:.16;background:repeating-radial-gradient(ellipse at 60% 120%,transparent 0 9px,#49baaa 10px,transparent 11px);mask-image:linear-gradient(transparent,black,transparent);pointer-events:none}
     .xs-hero .xs-line{width:100%;font-size:14px}
     .xs-hero .xs-line:first-child span:first-child{color:#fac17a}
-    .xs-hero[data-on=true] .xs-line:first-child span:first-child,.xs-source .xs-add,.xs-rates span:first-child{color:var(--mint)}
+    .xs-hero[data-on=true] .xs-line:first-child span:first-child,.xs-source .xs-add{color:var(--mint)}
     .xs-hero .xs-line:first-child span:first-child:before{content:"●";font-size:10px;margin-right:8px}
     .xs-hero .xs-line:first-child span+span{font-variant-numeric:tabular-nums;color:var(--muted)}
     .xs-hero>.xs-route{margin-top:16px;padding-top:16px;border-top:1px solid var(--line)}
@@ -4441,9 +4547,14 @@ return view.extend({
     .xs-source .xs-profile[aria-pressed=true]{background:#163630;border:1px solid #286453;color:var(--mint);border-radius:11px}
     .xs-profile[aria-pressed=true] span:last-child{color:var(--mint)}
     .xs-net .xs-item{padding:12px 0}.xs-net .xs-item:last-child,.xs-source .xs-profile:last-child:not([aria-pressed=true]){border:0}
-    .xs-rates{justify-content:flex-start;gap:22px;font-size:14px;margin:9px 0 14px;color:#89afff}
-    .xs-rates strong{color:white;display:inline-block;margin-left:6px}
-    .xs-bottom canvas{width:100%;height:85px;display:block}
+    .xs-log-head,.xs-log-tabs{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+    .xs-log-head{justify-content:space-between;margin-bottom:12px}
+    .xs-log-head h3{padding:0}
+    .xs-app .xs-log-tabs button{font-size:13px;border-radius:8px;padding:6px 9px;color:var(--muted)}
+    .xs-app .xs-log-tabs button[aria-pressed=true]{color:var(--mint);background:#173932}
+    .xs-app .xs-tail{display:block;width:100%;height:auto;text-align:left;background:#101720;border:1px solid var(--line);border-radius:11px;padding:10px 12px;overflow:hidden}
+    .xs-tail span{display:block;white-space:pre;overflow:hidden;text-overflow:ellipsis;font:13px/21px monospace}
+    .xs-tail small{font-size:12px;color:var(--mint);margin:7px 0 0}
     .xs-foot{font-size:13px;margin-top:18px}
     .xs-app .xs-setting,.xs-app .xs-update,.xs-client{border-top:1px solid var(--line);padding:14px 0}
     .xs-setting>div{flex:1 1 165px}.xs-setting .btn{margin:0!important}
@@ -4459,7 +4570,7 @@ return view.extend({
         .xs-top small{font-size:12px}.xs-app .xs-top{gap:4px}.xs-app .xs-nav{font-size:clamp(11px,3.55cqw,15px);gap:3cqw}
         .xs-source .xs-line>.xs-row .btn{padding:8px;font-size:13px}.xs-source .xs-line>.xs-row{width:100%}
         .xs-source .xs-profile{gap:7px;font-size:14px;padding:10px 5px}
-        .xs-source .xs-profile small{font-size:11px}.xs-rates{gap:7px}
+        .xs-source .xs-profile small{font-size:11px}
     }
 
     @media(max-width:760px){.xs-app .xs-main,.xs-app .xs-bottom,.xs-app .xs-overview{grid-template-columns:1fr}}
@@ -4473,11 +4584,9 @@ return view.extend({
     .xs-app button,.xs-app select,.xs-dialog select{max-width:100%}
     .xs [hidden]{display:none!important}
     `);
-    // The router supplies counters, not rates. Keep at most one minute in this view.
     var nav=E('div',{class:'xs-nav'}),body=E('div'),tabs=[],activeTab=0;
     var heading=E('strong'),sourceName=E('div',{class:'xs-muted'}),lanState=E('span'),clock=E('span'),routeName=E('strong');
-    var nodeNames=[],sample=null,history=[],lastReading=0,clockStart=0,clockBase=0;
-    var graph=E('canvas',{height:85,'aria-label':'Скорость прокси за последнюю минуту'}),rx=E('strong'),tx=E('strong');
+    var nodeNames=[],clockStart=0,clockBase=0;
     var power=E('button',{class:'xs-power',type:'button',click:function(){
         if(latest.busy||power.disabled)return;
         var action=latest.enabled?'disable':'enable';
@@ -4492,51 +4601,6 @@ return view.extend({
         var n=Math.floor(clockBase+(Date.now()-clockStart)/1000);
         clock.textContent=clockStart?[Math.floor(n/3600),Math.floor(n/60)%60,n%60].map(function(a){return String(a).padStart(2,'0');}).join(':'):'';
     }
-    function drawTraffic(){
-        var width=graph.clientWidth;
-        if(!width||!graph.getContext)return;
-        var ratio=Math.min(window.devicePixelRatio||1,2),ctx=graph.getContext('2d');
-        if(!ctx)return;
-        graph.width=width*ratio;graph.height=85*ratio;ctx.scale(ratio,ratio);
-        ctx.strokeStyle='#2d3946';
-        [8,42,76].forEach(function(y){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(width,y);ctx.stroke();});
-        if(!history.length){
-            ctx.fillStyle='#a3b2c5';ctx.font='13px system-ui';
-            ctx.fillText(!latest.running?'Служба остановлена':sample?'Собираю статистику…':'Нет данных Xray',0,29);return;
-        }
-        var max=Math.max(0.01,...history.map(function(h){return Math.max(h.up,h.down);}));
-        ['down','up'].forEach(function(k,i){
-            var color=i?'#89afff':'#4ceac2';
-            ctx.beginPath();ctx.lineWidth=2;ctx.strokeStyle=color;
-            history.forEach(function(h,j){
-                var x=width*(1-(lastReading-h.time)/60000),y=76-h[k]*67/max;
-                if(!j)ctx.moveTo(x,y);else ctx.lineTo(x,y);
-            });
-            ctx.stroke();
-            var end=history[history.length-1];
-            ctx.beginPath();ctx.fillStyle=color;ctx.arc(width-3,76-end[k]*67/max,3,0,Math.PI*2);ctx.fill();
-        });
-    }
-    function traffic(s){
-        if(!s.stats_ok||!s.running){
-            sample=null;history=[];rx.textContent=tx.textContent='—';drawTraffic();return;
-        }
-        var now=Date.now(),a={time:now,pid:s.pid,down:0,up:0};
-        (s.nodes||[]).forEach(function(n){a.down+=Number(n.download)||0;a.up+=Number(n.upload)||0;});
-        var ms=sample?now-sample.time:0;
-        if(!sample||sample.pid!==a.pid||ms>25000||sample.up>a.up||sample.down>a.down){
-            sample=a;history=[];rx.textContent=tx.textContent='—';drawTraffic();return;
-        }
-        if(ms<2000)return;
-        var point={time:now};
-        ['down','up'].forEach(function(k,i){
-            var rate=point[k]=(a[k]-sample[k])*0.008/ms;
-            (i?tx:rx).textContent=rate.toLocaleString('ru-RU',{maximumFractionDigits:2})+' Мбит/с';
-        });
-        if(!history.length)history.push({time:sample.time,up:point.up,down:point.down});
-        lastReading=now;history.push(point);history=history.filter(function(h){return now-h.time<=60000;});
-        sample=a;drawTraffic();
-    }
     function overview(s){
         var on=!!(s.running&&s.enabled&&s.intercept&&!s.degraded);
         hero.setAttribute('data-on',String(on));
@@ -4549,7 +4613,7 @@ return view.extend({
         routeName.textContent=s.subscription?'По подписке':s.manualJSON?'Свои правила и JSON':'Свои правила';
         if(s!==lastStatus){
             clockBase=Number(s.uptime);clockStart=s.running&&s.uptime!=null&&clockBase>=0?Date.now():0;
-            tickClock();if(activeTab===0)traffic(s);lastStatus=s;
+            tickClock();lastStatus=s;
         }
 
         if(more)more.hidden=sourceMode!=='manual';
@@ -4587,7 +4651,7 @@ return view.extend({
         if(n===1&&latest.subscription)return;
         activeTab=n;mountInputs();
         tabs.forEach(function(t,i){t.panel.hidden=i!==n;t.btn.setAttribute('aria-pressed',String(n===i));});
-        if(!n)drawTraffic();
+        if(!n)readPreview();
     }
     function tab(title,items){
         var i=tabs.length,panel=E('div',{},items),btn=E('button',{type:'button',click:function(){activate(i);}},title);
@@ -4645,21 +4709,50 @@ return view.extend({
         mode.value=net.mode||'default';servers.value=(net.servers||[]).join('\n');capture.checked=!!net.capture;dnsView();
         dialog('DNS',[dnsPanel]);
     }
-    var trafficBox=E('section',{},[E('div',{class:'xs-line'},[E('h3',{},'Трафик прокси'),E('small',{},'Последняя минута')]),
-        E('div',{class:'xs-rates'},[E('span',{},['↓ Загрузка  ',rx]),E('span',{},['↑ Отдача  ',tx])]),graph]);
+    var logKind='access',logSerial=0,reading=false,logNames={access:'Подключения',errors:'Ошибки ядра',manager:'Управление'};
+    var logTabs=E('div',{class:'xs-log-tabs'}),logButtons={};
+    var tail=E('button',{class:'xs-tail',type:'button',click:function(){openLog(logKind,logNames[logKind]);}});
+    function paintPreview(text){
+        var rows=text.split(/\r?\n/).filter(Boolean).slice(-5);
+        var lines=rows.map(function(line){return E('span',{},document.createTextNode(line.slice(0,512)));});
+        lines.push(E('small',{},'Открыть журнал  ↗'));
+        tail.replaceChildren(...lines);
+    }
+    function readPreview(){
+        if(activeTab!==0||document.hidden||reading||(fullLog&&fullLog.isConnected))return Promise.resolve();
+        var id=++logSerial;reading=true;
+        return logRead({kind:logKind,cursor:-2,token:''}).then(function(r){
+            if(id!==logSerial)return;
+            if(!r.ok)throw Error();
+            var raw=atob(r.data||'');
+            var text=new TextDecoder().decode(Uint8Array.from(raw,function(c){return c.charCodeAt(0);}));
+            paintPreview(text.trim()||'Записей пока нет');
+        }).catch(function(){if(id===logSerial)paintPreview('Журнал недоступен');})
+          .finally(function(){if(id===logSerial)reading=false;});
+    }
+    Object.keys(logNames).forEach(function(kind){
+        logButtons[kind]=E('button',{type:'button','aria-pressed':String(kind===logKind),click:function(){
+            logKind=kind;logSerial++;reading=false;
+            Object.keys(logButtons).forEach(function(k){logButtons[k].setAttribute('aria-pressed',String(k===kind));});
+            paintPreview('Загружаю…');readPreview();
+        }},logNames[kind]);
+        logTabs.appendChild(logButtons[kind]);
+    });
+    paintPreview('Загружаю…');
+    var journal=E('section',{},[E('div',{class:'xs-log-head'},[E('h3',{},'Журналы'),logTabs]),tail]);
     var network=E('section',{class:'xs-net'},[E('h3',{},'Домашняя сеть'),
         networkItem('Устройства DHCP',clientCount,showClients),networkItem('Исключения',excludedCount,showDevices),networkItem('DNS',dnsValue,showDNS)]);
-    tab('Главное',[E('div',{class:'xs-main'},[hero,subPane]),E('div',{class:'xs-bottom'},[trafficBox,network])]);
+    tab('Главное',[E('div',{class:'xs-main'},[hero,subPane]),E('div',{class:'xs-bottom'},[journal,network])]);
     tab('Маршрутизация',[E('section',{},[
         E('div',{class:'xs-line'},[E('h3',{},'Маршрутизация'),E('label',{},['Если нет совпадений ',fallbackSelect])]),
         routeHelp,routeGrid,save,button('Обновить DAT','update-geo'),routeFooter])]);
     tab('Настройки',[E('div',{class:'xs-overview'},[service,updates,backups,danger])]);
     renderRoutes(data[1]);setStatus(data[0]);dnsLabel();activate(0);
-    if(typeof requestAnimationFrame==='function')requestAnimationFrame(drawTraffic);
+    poll.add(readPreview,5);
     poll.add(refresh,10);
     poll.add(function(){if(!document.hidden&&activeTab===0)tickClock();return Promise.resolve();},1);
     subLoad(false).then(loadManualLinks).then(function(v){
-        renderLinks(v.links||[]);setStatus(latest);
+        renderLinks(v.links||[],v.revision);setStatus(latest);
     }).catch(function(){subMessage.textContent='Нет доступа к подключениям. Проверь права LuCI и обнови страницу.';});
     return E('div',{class:'xs xs-app'},[css,E('div',{class:'xs-top'},[E('strong',{},'Xray Smart'),versions]),
         nav,notice,job,body,E('div',{class:'xs-foot'},[
@@ -4684,8 +4777,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
-    printf '%s\n' '20261223-v61' > "$ROOT/version"
-    echo 2026122361 > "$ROOT/release-sequence"
+    printf '%s\n' '20261224-v62' > "$ROOT/version"
+    echo 2026122462 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -4829,7 +4922,7 @@ set_link_file() {
     index=$1
     input=$2
     case "$index" in ''|*[!0-9]*) echo 'Неверный номер ключа.'; return 1 ;; esac
-    [ "$index" -ge 1 ] && [ "$index" -le "$(wc -l < "$LINKS")" ] || return 1
+    [ "$index" -ge 1 ] && [ "$index" -le "$(awk 'END{print NR+0}' "$LINKS")" ] || return 1
     [ -f "$input" ] || return 1
     [ "$(wc -c < "$input")" -le 2049 ] || return 1
     link=$(cat "$input")
@@ -4839,7 +4932,7 @@ set_link_file() {
     trap 'rm -f "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
     line_number=1
-    while IFS= read -r existing; do
+    while IFS= read -r existing || [ -n "$existing" ]; do
         if [ "$line_number" -eq "$index" ]; then printf '%s\n' "$link"; else printf '%s\n' "$existing"; fi
         line_number=$((line_number+1))
     done < "$LINKS" > "$tmp"
@@ -4854,7 +4947,7 @@ set_link_file() {
 
 add_link_file() {
     input=$1
-    [ "$(wc -l < "$LINKS")" -lt 64 ] || { echo 'Можно добавить не больше 64 ключей.'; return 1; }
+    [ "$(awk 'END{print NR+0}' "$LINKS")" -lt 64 ] || { echo 'Можно добавить не больше 64 ключей.'; return 1; }
     [ -f "$input" ] && [ "$(wc -c < "$input")" -le 2049 ] || return 1
     link=$(cat "$input")
     [ "${#link}" -le 2048 ] && [ "$(printf "%s" "$link" | wc -l)" -eq 0 ] || return 1
@@ -4862,7 +4955,7 @@ add_link_file() {
     tmp=$(mktemp /tmp/xray-smart-links.XXXXXX)
     trap 'rm -f "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
-    cp "$LINKS" "$tmp"
+    awk '{print}' "$LINKS" > "$tmp"
     printf '%s\n' "$link" >> "$tmp"
     apply_links "$tmp"
 }
@@ -4870,13 +4963,18 @@ add_link_file() {
 delete_link() {
     index=$1
     case "$index" in ''|*[!0-9]*) echo 'Неверный номер ключа.'; return 1 ;; esac
-    count=$(wc -l < "$LINKS")
+    count=$(awk 'END{print NR+0}' "$LINKS")
     [ "$LINKS" = "$ROOT/manual-links.txt" ] || [ "$count" -ge 2 ] || { echo 'Последний ключ удалить нельзя.'; return 1; }
-    [ "$index" -ge 1 ] && [ "$index" -le "$count" ] || return 1
+    [ "$index" -ge 1 ] && [ "$index" -le "$count" ] || { echo 'Список изменился. Обнови страницу.';return 1; }
     tmp=$(mktemp /tmp/xray-smart-links.XXXXXX)
     trap 'rm -f "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
     awk -v n="$index" 'NR!=n {print}' "$LINKS" > "$tmp"
+    if [ "$LINKS" = "$ROOT/manual-links.txt" ] && [ "$count" = 1 ];then
+        rm -f "$LINKS"
+        echo 'Последний сохранённый VLESS удалён. Активный профиль сохранён.'
+        return 0
+    fi
     apply_links "$tmp"
 }
 
@@ -5258,6 +5356,7 @@ uninstall() {
     # Keep a working DNS instead of restoring potentially broken old Podkop settings.
     /etc/init.d/firewall reload >/dev/null 2>&1 || true
     /etc/init.d/dnsmasq restart || true
+    rm -f /tmp/xray-smart-watchdog-*
     rm -f /tmp/xray-smart-copy-in /tmp/xray-smart-copy-out /tmp/xray-smart-watch /tmp/xray-smart-scan /tmp/xray-smart-core-version /tmp/xray-smart-fw-time
     rm -f /tmp/xray-smart-diagnostic.txt /tmp/xray-smart-sub-preview /tmp/xray-smart-sub-report /tmp/xray-smart-sub-cooldown /tmp/xray-smart-sub-trace /tmp/xray-smart-dat-comparison /tmp/xray-smart-dat-phase /tmp/xray-smart-dat-memory /tmp/xray-smart-geo-message /tmp/xray-smart-github.json /tmp/xray-smart-pauses /tmp/xray-smart-sub-status /tmp/xray-smart-sub-list
     rm -rf "$ROOT" "$SYSTEM"

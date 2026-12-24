@@ -23,11 +23,11 @@ global.E=(tag,attrs,children)=>{
     return el;
 };
 const group={geosite:[],geoip:[],domains:[],ips:[]},calls=[],ticks={};
-const state={subscription:true,intercept:true,enabled:true,running:true,nodes:[{index:1,upload:100,download:300}],stats_ok:true,uptime:6543};
+const state={subscription:true,intercept:true,enabled:true,running:true,nodes:[{index:1}],uptime:6543};
 const db={status:state,subscription:{active:true,linked:true,name:'First',choices:[
     {name:'First',count:3},{name:'Second',count:2,entries:['A','B']},{name:'Third',count:1}]},
     devices:{clients:[],exclusions:[]},categories:{routes:{version:1,direct:group,proxy:group,block:group,fallback:'proxy'}},
-    dnsSettings:{mode:'profile'},links:{links:['sample#One','sample#Two']},core:{}};
+    dnsSettings:{mode:'profile'},links:{revision:'list1',links:['sample#One','sample#Two']},core:{}};
 global.rpc={declare:({method})=>async(...args)=>{
     calls.push([method,...args]);
     return JSON.parse(JSON.stringify(db[method]||{ok:true}));
@@ -46,14 +46,16 @@ async function run(){
     const get=(name)=>[...visible(root),...visible(modal)].find(n=>n.tag==='button'&&allText(n).includes(name));
     const find=c=>visible(root).find(n=>n.class===c);
     const click=async n=>{assert(n&&!n.disabled);n.click({currentTarget:n});await tick();};
-    const now=Date.now();
-    Date.now=()=>now+10000;
-    state.nodes[0].download+=1250000;
-    await ticks[10]();
-    assert(allText(find('xs-rates')).includes('1 Мбит/с'));
-    state.nodes[0].download=0;
-    await ticks[10]();
-    assert(!allText(find('xs-rates')).includes('Мбит/с'));
+    assert(!visible(root).some(n=>n.tag==='canvas'));
+    assert.equal(calls.find(c=>c[0]==='logRead')[1],'access');
+    db.logRead={ok:true,data:Buffer.from('первая\nвторая\n').toString('base64')};
+    await click(get('Ошибки ядра'));
+    assert(allText(find('xs-tail')).includes('вторая'));
+    await click(get('Управление'));
+    assert.equal(calls.filter(c=>c[0]==='logRead').at(-1)[1],'manager');
+    await click(find('xs-tail'));
+    assert(get('Скачать показанное')&&get('Очистить журнал'));
+    await click(get('Закрыть'));
     assert(!get('Маршрутизация'));
     assert.equal(visible(root).filter(n=>n.class==='xs-profile').length,3);
     await click(get('Third'));
@@ -78,7 +80,10 @@ async function run(){
     await click(get('Исключить'));
     assert.equal(JSON.parse(calls.find(c=>c[0]==='setExclusions')[1])[0].id,'192.0.2.0/24');
     ui.hideModal();
-    await click(get('Ручные ключи'));await click(find('xs-more'));
+    await click(get('Ручные ключи'));
+    await click(get('Удалить'));
+    assert.deepEqual(calls.find(c=>c[0]==='deleteLink'),['deleteLink',1,'list1']);
+    await click(find('xs-more'));
     assert(calls.some(c=>c[0]==='healthSettings'));ui.hideModal();
     await click(find('xs-add'));
     assert(visible(root).some(n=>n.placeholder&&n.placeholder.includes('JSON Xray')));

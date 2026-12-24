@@ -114,7 +114,7 @@ set_link_file() {
     index=$1
     input=$2
     case "$index" in ''|*[!0-9]*) echo 'Неверный номер ключа.'; return 1 ;; esac
-    [ "$index" -ge 1 ] && [ "$index" -le "$(wc -l < "$LINKS")" ] || return 1
+    [ "$index" -ge 1 ] && [ "$index" -le "$(awk 'END{print NR+0}' "$LINKS")" ] || return 1
     [ -f "$input" ] || return 1
     [ "$(wc -c < "$input")" -le 2049 ] || return 1
     link=$(cat "$input")
@@ -124,7 +124,7 @@ set_link_file() {
     trap 'rm -f "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
     line_number=1
-    while IFS= read -r existing; do
+    while IFS= read -r existing || [ -n "$existing" ]; do
         if [ "$line_number" -eq "$index" ]; then printf '%s\n' "$link"; else printf '%s\n' "$existing"; fi
         line_number=$((line_number+1))
     done < "$LINKS" > "$tmp"
@@ -139,7 +139,7 @@ set_link_file() {
 
 add_link_file() {
     input=$1
-    [ "$(wc -l < "$LINKS")" -lt 64 ] || { echo 'Можно добавить не больше 64 ключей.'; return 1; }
+    [ "$(awk 'END{print NR+0}' "$LINKS")" -lt 64 ] || { echo 'Можно добавить не больше 64 ключей.'; return 1; }
     [ -f "$input" ] && [ "$(wc -c < "$input")" -le 2049 ] || return 1
     link=$(cat "$input")
     [ "${#link}" -le 2048 ] && [ "$(printf "%s" "$link" | wc -l)" -eq 0 ] || return 1
@@ -147,7 +147,7 @@ add_link_file() {
     tmp=$(mktemp /tmp/xray-smart-links.XXXXXX)
     trap 'rm -f "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
-    cp "$LINKS" "$tmp"
+    awk '{print}' "$LINKS" > "$tmp"
     printf '%s\n' "$link" >> "$tmp"
     apply_links "$tmp"
 }
@@ -155,13 +155,18 @@ add_link_file() {
 delete_link() {
     index=$1
     case "$index" in ''|*[!0-9]*) echo 'Неверный номер ключа.'; return 1 ;; esac
-    count=$(wc -l < "$LINKS")
+    count=$(awk 'END{print NR+0}' "$LINKS")
     [ "$LINKS" = "$ROOT/manual-links.txt" ] || [ "$count" -ge 2 ] || { echo 'Последний ключ удалить нельзя.'; return 1; }
-    [ "$index" -ge 1 ] && [ "$index" -le "$count" ] || return 1
+    [ "$index" -ge 1 ] && [ "$index" -le "$count" ] || { echo 'Список изменился. Обнови страницу.';return 1; }
     tmp=$(mktemp /tmp/xray-smart-links.XXXXXX)
     trap 'rm -f "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
     awk -v n="$index" 'NR!=n {print}' "$LINKS" > "$tmp"
+    if [ "$LINKS" = "$ROOT/manual-links.txt" ] && [ "$count" = 1 ];then
+        rm -f "$LINKS"
+        echo 'Последний сохранённый VLESS удалён. Активный профиль сохранён.'
+        return 0
+    fi
     apply_links "$tmp"
 }
 

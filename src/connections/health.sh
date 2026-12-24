@@ -5,6 +5,7 @@ umask 077
 
 . /usr/libexec/xray-smart/runtime.sh
 if [ "${1:-}" = watchdog ];then
+ smart_watchdog || true
  stamp=$(date +%s)
  for f in /tmp/xray-smart-copy-in /tmp/xray-smart-copy-out /tmp/xray-smart-sub-preview;do
     [ -f "$f" ] || continue

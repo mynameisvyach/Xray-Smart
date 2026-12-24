@@ -22,7 +22,7 @@ function queued(action, data, index) {
     }
     // action and index are exclusively validated literals/integers, never user shell text.
     let suffix = index != null ? ' ' + index : '';
-    let result = system(['/bin/sh','-c','(umask 077; /bin/sh /usr/libexec/xray-smart/web-job.sh ' + action + suffix + ' >> /tmp/xray-smart-web-action.log 2>&1) </dev/null >/dev/null 2>&1 &']);
+    let result = system(['/bin/sh','-c','(umask 077; /bin/sh /usr/libexec/xray-smart/web-job.sh ' + action + suffix + ' >> /tmp/xray-smart-manager.log 2>&1) </dev/null >/dev/null 2>&1 &']);
     if (result != 0) { unlink('/tmp/xray-smart-web-payload'); rmdir('/tmp/xray-smart-web-job.lock'); return {ok:false,message:'Не удалось запустить операцию.'}; }
     return {ok:true};
 }
@@ -44,6 +44,14 @@ function loadPart(p,token){
     return data && substr(data,0,36)==token ? substr(data,36) : null;
 }
 const logpaths={access:'/tmp/xray-smart-access.log',errors:'/tmp/xray-smart-error.log',manager:root+'manager.log',action:'/tmp/xray-smart-web-action.log'};
+function link_path(){
+    let parked=access(root+'subscription.json')||length(parse(readfile(root+'profile.json')||'[]',[]))>0;
+    return root+(parked?'manual-links.txt':'links.txt');
+}
+function link_revision(path){
+    let st=stat(path);
+    return st ? path+':'+st.inode+':'+st.size+':'+st.mtime : '';
+}
 function log_read(a) {
     let path=logpaths[a.kind];
     if (!path) return {ok:false,message:'Неизвестный журнал'};
@@ -53,10 +61,12 @@ function log_read(a) {
     let offset=a.cursor;
     let reset=(a.token!='' && a.token!=token) || offset>st.size;
     if (reset) offset=0;
+    if (offset==-2) offset=st.size>3072?st.size-3072:0;
     if (offset<0) offset=st.size>65536?st.size-65536:0;
     let f=open(path,'r');
     if (!f || !f.seek(offset)) { if (f) f.close(); return {ok:false,message:'Не удалось прочитать журнал'}; }
-    let data=f.read(16384); let cursor=f.tell(); f.close();
+    if (offset==st.size) { f.close(); return {ok:true,data:'',cursor:offset,token:token,reset:reset,more:false}; }
+    let data=f.read(a.cursor==-2 ? 3072 : 16384); let cursor=f.tell(); f.close();
     if (data==null) return {ok:false,message:'Ошибка чтения журнала'};
     return {ok:true,data:b64enc(data),cursor:cursor,token:token,reset:reset,more:cursor<st.size};
 }
@@ -84,8 +94,10 @@ return {
     diagnosticReport:{call:function() { let text=readfile('/tmp/xray-smart-diagnostic.txt'); return text ? {ok:true,report:text} : {ok:false,message:'Сначала запусти диагностику.'}; }},
     status:{args:{detail:0},call:function(req) { return parse(command('/bin/sh /usr/libexec/xray-smart/status.sh'+(req.args.detail==1?'':' brief')) || '{}',{}); }},
     links:{call:function() {
-        let parked=access(root+'subscription.json')||length(parse(readfile(root+'profile.json')||'[]',[]))>0;
-        let s=trim(readfile(root+(parked?'manual-links.txt':'links.txt'))||''); return {links:s?split(s,'\n'):[]}; }},
+        let path=link_path();
+        let revision=link_revision(path);
+        let s=trim(readfile(path)||'');
+        return {revision:revision,links:s?split(s,'\n'):[]}; }},
     dnsSettings:{call:function(){return parse(readfile(root+'dns.json')||'{}',{});}},
     categories:{call:function() { return {routes:parse(readfile(root+'pending-routes.json')||readfile(root+'routes.json')||'{}',{}),pending:access(root+'pending-routes.json'),
         geosite:parse(readfile(root+'geosite-catalog.json')||'[]',[]),geoip:parse(readfile(root+'geoip-catalog.json')||'[]',[])}; }},
@@ -130,9 +142,11 @@ return {
         if (type(i)!='int'||i<1||i>64) return {ok:false,message:'Неверный номер ключа.'};
         return queued('select-link',null,i);
     }},
-    deleteLink:{args:{index:0},call:function(req) {
+    deleteLink:{args:{index:0,expected:''},call:function(req) {
         let i=req.args.index;
         if (type(i)!='int'||i<1||i>64) return {ok:false,message:'Неверный номер ключа.'};
+        if (!req.args.expected || link_revision(link_path())!=req.args.expected)
+            return {ok:false,message:'Список ключей изменился. Обнови страницу.'};
         return queued('delete-link',null,i);
     }},
     setCategories:{args:{data:''},call:function(req) {
