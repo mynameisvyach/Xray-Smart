@@ -519,8 +519,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
-    printf '%s\n' '20261224-v63' > "$ROOT/version"
-    echo 2026122463 > "$ROOT/release-sequence"
+    printf '%s\n' '20261224-v64' > "$ROOT/version"
+    echo 2026122464 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -630,8 +630,6 @@ install() {
         fail 'Служба Xray Smart не запустилась. Проверь журналы в LuCI.'
     fi
     check_nodes || echo 'Проверка не завершена, повтор в фоне.'
-    # Updates run after installation: if the network/proxy is unavailable, keep old dat.
-    (sh "$SYSTEM/geo-update.sh" >/dev/null 2>&1) &
     finish_migration
     touch "$ROOT/installed"
     echo 'Готово. Управление через Services → Xray Smart.'

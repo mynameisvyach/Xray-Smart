@@ -45,7 +45,7 @@ for flag in flow_offloading flow_offloading_hw;do
  [ "$(uci -q get "firewall.@defaults[0].$flag")" != 1 ] || warn "$flag включён. Проверь ускорение потоков."
 done
 for name in cron dnsmasq; do /etc/init.d/$name running >/dev/null 2>&1 || warn "$name не запущен.";done
-grep -q '^0 0 .*midnight.sh' /etc/crontabs/root || warn 'Нет ночного задания.'
+grep -q '^0,15,30,45 .*midnight[.]sh' /etc/crontabs/root || warn 'Нет ночного задания.'
 smart_timeout 6 nslookup example.org 127.0.0.1 >/dev/null 2>&1 && echo 'DNS отвечает' || warn 'Не прошёл запрос локального DNS.'
 awk '/MemTotal:|MemAvailable:|SwapFree:/ {print}' /proc/meminfo
 for path in /tmp "$ROOT";do df -Pk "$path" | awk -v p="$path" 'END{print p,"свободно КиБ",$4+0}';done

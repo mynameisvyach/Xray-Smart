@@ -8,6 +8,23 @@ SOURCE = (Path(__file__).resolve().parents[1] / "install.sh").read_text()
 
 
 class UpdateTest(unittest.TestCase):
+    def test_daily_utc(self):
+        src = Path(__file__).resolve().parents[1] / "src"
+        cron = (src / "service/cron").read_text()
+        self.assertIn("0,15,30,45 * * * * /bin/sh /usr/libexec/xray-smart/midnight.sh", cron)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = (src / "updates/midnight.sh").read_text().replace("/tmp/", "./").replace(
+                "/usr/libexec/xray-smart", ".").replace("/etc/xray-smart", ".")
+            (root / "night").write_text('date(){ test "$1" = -u && echo "$STAMP"; }\n' + script)
+            (root / "links.txt").write_text("test")
+            for name in ["github-update.sh","core.sh","geo-update.sh"]:
+                (root / name).write_text('echo "$0 $*" >> calls')
+            for stamp in ("20261223-2345","20261224-0000","20261224-0000","20261224-0300","20261224-1200"):
+                subprocess.run(["sh","night"],cwd=root,env={"STAMP":stamp,"TZ":"MSK-3"},check=True,capture_output=True)
+            self.assertEqual((root / "calls").read_text().splitlines(),
+                             ["./github-update.sh daily","./core.sh check","./geo-update.sh "])
+
     def test_manager_rollback(self):
         import hashlib
         import json

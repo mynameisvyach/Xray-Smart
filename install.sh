@@ -958,7 +958,7 @@ for flag in flow_offloading flow_offloading_hw;do
  [ "$(uci -q get "firewall.@defaults[0].$flag")" != 1 ] || warn "$flag включён. Проверь ускорение потоков."
 done
 for name in cron dnsmasq; do /etc/init.d/$name running >/dev/null 2>&1 || warn "$name не запущен.";done
-grep -q '^0 0 .*midnight.sh' /etc/crontabs/root || warn 'Нет ночного задания.'
+grep -q '^0,15,30,45 .*midnight[.]sh' /etc/crontabs/root || warn 'Нет ночного задания.'
 smart_timeout 6 nslookup example.org 127.0.0.1 >/dev/null 2>&1 && echo 'DNS отвечает' || warn 'Не прошёл запрос локального DNS.'
 awk '/MemTotal:|MemAvailable:|SwapFree:/ {print}' /proc/meminfo
 for path in /tmp "$ROOT";do df -Pk "$path" | awk -v p="$path" 'END{print p,"свободно КиБ",$4+0}';done
@@ -2614,7 +2614,7 @@ fi
 if [ "$sequence" -eq "$current" ]; then report false 'Установлена актуальная версия Xray Smart.';exit 0; fi
 if [ "$mode" != install ]; then report true "Доступна версия $version"; exit 0; fi
 if [ "$pin" != "$digest" ] || [ "$(jq -r .sequence "$offer")" != "$sequence" ] || [ "$(jq -r .version "$offer")" != "$version" ];then
-    report false 'Выпуск изменился. Следующая проверка в 00:00.'
+    report false 'Выпуск изменился. Нажми «Проверить» ещё раз.'
     exit 1
 fi
 smart_storage_ready
@@ -2659,6 +2659,14 @@ XRAY_GITHUB
     cat > "$SYSTEM/midnight.sh" <<'XRAY_MIDNIGHT'
 #!/bin/sh
 umask 077
+# Cron uses router time. Only run network checks at midnight UTC.
+stamp=$(date -u +%Y%m%d-%H%M) || exit 1
+case "$stamp" in ????????-0000) ;; *) exit 0 ;; esac
+once=/tmp/xray-smart-daily
+[ "$(cat "$once" 2>/dev/null)" != "$stamp" ] || exit 0
+tmp=$(mktemp /tmp/xray-smart-stamp.XXXXXX) || exit 1
+printf '%s\n' "$stamp" > "$tmp" && mv -f "$tmp" "$once" || { rm -f "$tmp"; exit 1; }
+echo "--- $stamp UTC · daily ---"
 SYSTEM=/usr/libexec/xray-smart
 sh "$SYSTEM/github-update.sh" daily
 sh "$SYSTEM/core.sh" check
@@ -3726,7 +3734,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261224-v63';
+var UI_VERSION='20261224-v64';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index','expected']);
@@ -3765,16 +3773,63 @@ return view.extend({
  load:function(){return Promise.all([statusCall(1),routesCall(),dnsSettings().catch(function(){return {}; })]);},
  render:function(data){
     var job=E('div',{class:'xs-job'}),notice=E('div'),links=E('div'),routeGrid=E('div');
-    var githubText=E('p'),upgrade=call('upgrade',['digest']),installUpdate=E('button',{class:'btn cbi-button-action',click:function(){
-        var g=latest.github||{};
-        if(!installUpdate.disabled&&g.available&&window.confirm('Перед обновлением на роутере сохранится одна копия настроек с ключами и подпиской. Установить '+g.version+' из mynameisvyach/Xray-Smart? SHA-256 проверится автоматически. Служба перезапустится.')){
-            installUpdate.disabled=true;afterAction='manager-update';result(upgrade(g.digest));
-        }
-    }},'Установить обновление');
+    var githubText=E('p'),upgrade=call('upgrade',['digest']),updatePending=false;
     var versions=E('small'),coreInfo=E('p'),datInfo=E('p');
-    var coreInstall=button('Установить обновление','core-update','Обновить ядро Xray? Служба перезапустится.');
-    var datInstall=button('Установить обновление','update-geo','Применить новые базы DAT? Служба может перезапуститься.');
-    var checks=[button('Проверить','manager-check'),button('Проверить','core-check'),button('Проверить','dat-check')];
+    var updateNote=E('small',{'aria-live':'polite',role:'status'}),updateError='',statusOffline=false;
+    var components=['Xray Smart','Ядро Xray','Базы DAT'];
+    var installActions=['manager-update','core-update','update-geo'];
+    function updateControls(s){
+        var gh=s.github||{},locked=updatePending||!!s.busy||statusOffline;
+        var valid=gh.available===true&&/^[0-9a-f]{64}$/.test(gh.digest||'');
+        checks.forEach(function(b){b.disabled=locked;});
+        installUpdate.hidden=!valid;installUpdate.disabled=locked||!valid;
+        coreInstall.hidden=!s.core_offer;coreInstall.disabled=locked;
+        datInstall.hidden=s.dat_check!=='available';datInstall.disabled=locked||!(s.nodes||[]).length;
+        if(!updatePending)updateNote.textContent=statusOffline?'Нет связи с LuCI. Ожидаю ответа роутера.':updateError?updateError:s.busy?((s.job||'').startsWith('Обновление')?s.job:'Дождись завершения текущей операции.'):
+            gh.available&&!valid?'Не удалось проверить данные выпуска. Нажми «Проверить» для Xray Smart.':'';
+    }
+    async function sendUpdate(action,digest){
+        if(updatePending||latest.busy)return;
+        updatePending=true;updateError='';
+        updateNote.textContent='Отправляю запрос…';
+        updateControls(latest);
+        var failure='';
+        try{
+            var r=await (action==='manager-update'?upgrade(digest):controlCall(action));
+            if(!r||!r.ok)failure=(r&&r.message)||'Роутер не принял запрос.';
+            else{afterAction=action;wasBusy=true;}
+        }catch(e){failure='Не удалось подтвердить запуск. Проверь журнал управления. '+String(e);}
+        finally{
+            await refresh();
+            updatePending=false;updateError=failure;
+            updateControls(latest);
+            if(failure)notify({ok:false,message:failure});
+        }
+    }
+    function installButton(i){
+        var btn=E('button',{type:'button',class:'btn cbi-button-action',click:function(){
+            if(btn.disabled||btn.hidden||latest.busy||updatePending)return;
+            var gh=latest.github||{},digest=gh.digest;
+            var note=['Установить '+gh.version+'? Сохраним копию настроек и сверим SHA-256. Может потребоваться повторный вход в LuCI.',
+                'Обновить ядро Xray из репозиториев OpenWrt? Служба перезапустится.',
+                'Применить новые базы DAT? Служба может перезапуститься.'][i];
+            var accept=E('button',{type:'button',class:'btn cbi-button-action',click:function(){
+                if(accept.disabled)return;
+                accept.disabled=true;ui.hideModal();
+                if(btn.hidden||btn.disabled||latest.busy||updatePending||(i===0&&digest!==(latest.github||{}).digest)){
+                    notify({ok:false,message:'Состояние изменилось. Проверь доступность обновления ещё раз.'});return;
+                }
+                sendUpdate(installActions[i],digest);
+            }},'Установить');
+            ui.showModal('Обновление · '+components[i],[E('p',{},document.createTextNode(note)),
+                E('div',{class:'right'},[E('button',{type:'button',class:'btn',click:ui.hideModal},'Отмена'),document.createTextNode(' '),accept])]);
+        }},'Установить обновление');
+        return btn;
+    }
+    var installUpdate=installButton(0),coreInstall=installButton(1),datInstall=installButton(2);
+    var checks=['manager-check','core-check','dat-check'].map(function(action){
+        return E('button',{type:'button',class:'btn cbi-button',click:function(){sendUpdate(action);}},'Проверить');
+    });
     function updateRow(title,i,info,action){
         checks[i].title='Проверить '+title; action.title='Обновить '+title;
         return E('div',{class:'xs-update'},[E('div',{},[E('strong',{},title),checks[i]]),info,action]);
@@ -3838,7 +3893,7 @@ return view.extend({
     function result(p,refreshData){return p.then(function(r){if(!r.ok)notify(r);if(r.ok){reloadAfter=refreshData;wasBusy=true;}else{afterAction=null;}return refresh();}).catch(function(e){notify({ok:false,message:String(e)});});}
     function button(label,action,confirmation){return E('button',{class:'btn cbi-button',click:function(){if(latest.busy)return;if(!confirmation||window.confirm(confirmation)){afterAction=action;result(controlCall(action),action==='reset-settings');}}},label);}
     function setStatus(s){
-        latest=s;
+        latest=s;statusOffline=false;
         switcher.hidden=!!s.subscription||!!s.manualJSON;
         if(routeHelp){
             routeHelp.textContent=s.manualJSON?'Сначала все явные правила BLOCK → DIRECT → PROXY, затем правила JSON. Если ничего не совпало, действует общий выбор.':'Правила общего блока сохраняются, но после применения работают только два других блока. Порядок проверки оставшихся правил — BLOCK → DIRECT → PROXY. Нажми ×, чтобы освободить пункт.';
@@ -3851,15 +3906,11 @@ return view.extend({
         }
 
         var gh=s.github||{};
-        githubText.textContent=(gh.message||'Проверка GitHub ежедневно в 00:00')+(gh.checked?' · '+new Date(gh.checked).toLocaleString('ru-RU'):'');
-        installUpdate.disabled=!!s.busy||gh.available!==true||!/^[0-9a-f]{64}$/.test(gh.digest||'');
+        githubText.textContent=(gh.message||'Проверка GitHub в 03:00 МСК')+(gh.checked?' · '+new Date(gh.checked).toLocaleString('ru-RU'):'');
         versions.textContent='Smart '+UI_VERSION+'   ·   '+((s.core||'Xray').split(' (')[0]);
-        checks.forEach(function(b){b.disabled=!!s.busy;});
-        installUpdate.hidden=!gh.available||!gh.digest;
-        coreInstall.hidden=!s.core_offer;coreInstall.disabled=!!s.busy;
-        datInstall.hidden=s.dat_check!=='available';datInstall.disabled=!!s.busy||!(s.nodes||[]).length;
-        coreInfo.textContent=s.core_offer?'Есть обновление':s.core_checked?'Обновлений нет':'Проверка в 00:00';
-        datInfo.textContent=s.dat_phase || (s.dat_check==='available'?((s.nodes||[]).length?'Есть изменения':'Добавь ключ для установки'):s.dat_check==='current'?'Базы актуальны':'Автообновление в 00:00')+(s.last_update?' · '+s.last_update:'');
+        updateControls(s);
+        coreInfo.textContent=s.core_offer?'Есть обновление':s.core_checked?'Обновлений нет':'Проверка в 03:00 МСК';
+        datInfo.textContent=s.dat_phase || (s.dat_check==='available'?((s.nodes||[]).length?'Есть изменения':'Добавь ключ для установки'):s.dat_check==='current'?'Базы актуальны':'Автообновление в 03:00 МСК')+(s.last_update?' · '+s.last_update:'');
         overview(s);dnsLabel();
         Object.keys(selectButtons).forEach(function(k){
             var b=selectButtons[k],active=!s.subscription&&!s.manualJSON&&Number(k)===s.active_node&&s.running;
@@ -3912,7 +3963,7 @@ return view.extend({
             if(request!==statusRequest)return;
             if(typeof s.running!=='boolean')throw Error('Нет данных LuCI');
             setStatus(s);
-        }).catch(function(e){if(request!==statusRequest)return;switcher.disabled=true;installUpdate.disabled=true;power.disabled=true;hero.setAttribute('data-on','false');heading.textContent='Нет связи';clockStart=0;job.textContent='Не удалось прочитать состояние: '+e;});}
+        }).catch(function(e){if(request!==statusRequest)return;switcher.disabled=true;statusOffline=true;updateControls(latest);power.disabled=true;hero.setAttribute('data-on','false');heading.textContent='Нет связи';clockStart=0;job.textContent='Не удалось прочитать состояние: '+e;});}
     function connectionName(raw,fallback){
         var name=String(raw||'');
         if(/^base64:/i.test(name)){
@@ -4190,6 +4241,7 @@ return view.extend({
             Object.keys(deviceInputs).forEach(function(k){deviceInputs[k].value='';deviceInputs[k].edited=false;});
             updateDeviceFields();
         }
+        if(sourceMode!==mode)sourceScroll.scrollTop=0;
         sourceMode=mode;
         extracting=!!oneTime;
         var manual=mode==='manual';
@@ -4253,6 +4305,7 @@ return view.extend({
     sourceForm.append(deviceFields,agentRow,E('div',{class:'xs-row'},[subURL,subBtn('Загрузить подключения','sub-list')]),subChoice);
     var profileRows=E('div',{class:'xs-profiles'}),profileHeader=E('strong'),sourceTools=E('div',{class:'xs-line'});
     var addSource=E('button',{class:'xs-add',click:function(){
+        sourceScroll.scrollTop=0;
         if(sourceMode==='manual'){
             if(extracting){showSource('manual');return;}
             jsonBox.hidden=!jsonBox.hidden;
@@ -4268,7 +4321,8 @@ return view.extend({
     sourceTools.append(sourceTabs,addSource,more);
     var sourceHead=E('div',{class:'xs-line xs-source-head'},[profileHeader,refreshSub]);
     subPane.setAttribute('class','xs-source');
-    subPane.append(sourceTools,sourceHead,subActions,sourceContainer,jsonBox,profileRows,manualContainer,subMessage);
+    var sourceScroll=E('div',{class:'xs-source-scroll'},[sourceHead,subActions,sourceContainer,jsonBox,profileRows,manualContainer,subMessage]);
+    subPane.append(sourceTools,sourceScroll);
     function profileList(){
         profileRows.replaceChildren();
         profileRows.hidden=sourceMode==='manual';
@@ -4596,8 +4650,9 @@ return view.extend({
     .xs-hero[data-on=true] .xs-power span{border-color:#103a35;border-top-color:transparent}
     .xs-power span:after{content:"";position:absolute;top:-18%;height:62%;left:44%;width:12%;border-radius:8px;background:#d5e0e6}
     .xs-hero[data-on=true] .xs-power span:after{background:#103a35}
-    .xs-source{max-height:480px;overflow:auto;scrollbar-width:thin}
-    .xs-source>.xs-line:first-child{margin-bottom:13px}
+    .xs-app section.xs-source{max-height:480px;display:flex;flex-direction:column;overflow:hidden;padding:0;--pad:clamp(14px,2cqw,24px)}
+    .xs-app .xs-source>.xs-line:first-child{flex:none;padding:14px var(--pad);margin:0;background:var(--panel);border-bottom:1px solid var(--line)}
+    .xs-source-scroll{min-height:0;flex:1 1 auto;overflow:auto;scrollbar-width:thin;padding:8px var(--pad) var(--pad)}
     .xs-source .xs-line>.xs-row{margin:0 auto 0 0;background:#0e131a;border-radius:12px;padding:4px;gap:2px}
     .xs-source .xs-line>.xs-row .btn{flex:auto;margin:0;background:transparent;border:0;color:var(--muted);font-weight:600;padding:8px 14px}
     .xs-source .xs-line>.xs-row .btn[aria-pressed=true]{color:white;background:#2b3745}
@@ -4639,7 +4694,6 @@ return view.extend({
     }
 
     @media(max-width:760px){.xs-app .xs-main,.xs-app .xs-bottom,.xs-app .xs-overview{grid-template-columns:1fr}}
-    .xs-app .xs-source>.xs-line:first-child{position:sticky;top:0;background:var(--panel);z-index:1}
     .xs-app .xs-source .xs-profile strong{white-space:normal;text-align:left}
     .xs-app .xs-source .xs-key{padding:10px 12px}
     .xs-app .xs-lane{border-top:3px solid var(--xs-accent)}
@@ -4735,7 +4789,7 @@ return view.extend({
         row('Журналы','Подключения, ошибки ядра и управление',logs)]);
     var updates=E('section',{},[E('h3',{},'Обновления'),updateRow('Xray Smart',0,githubText,installUpdate),
         updateRow('Ядро Xray',1,coreInfo,coreInstall),updateRow('Базы DAT',2,datInfo,datInstall),
-        E('small',{},'Проверка в 00:00. Автоматически обновляются только базы DAT.')]);
+        updateNote,E('small',{},'Фоновая проверка один раз в сутки в 03:00 МСК (00:00 UTC). Автоматически обновляются только базы DAT.')]);
     var backups=E('section',{},[E('h3',{},'Резервные копии'),
         row('Экспорт копии','Все настройки, ключи и подписка на ПК',backupDownload),
         row('Импорт копии','Восстановить настройки из файла на ПК',backupUpload),upload]);
@@ -4841,8 +4895,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
-    printf '%s\n' '20261224-v63' > "$ROOT/version"
-    echo 2026122463 > "$ROOT/release-sequence"
+    printf '%s\n' '20261224-v64' > "$ROOT/version"
+    echo 2026122464 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -4859,7 +4913,7 @@ install_cron() (
     trap 'exit 1' HUP INT TERM
     awk '!/#[[:space:]]*xray-smart[[:space:]]*$/ && !/\/usr\/libexec\/xray-smart\/(health|subscription|geo-update|github-update)[.]sh/' /etc/crontabs/root > "$cron_tmp"
     cat >> "$cron_tmp" <<'XRAY_CRON'
-0 0 * * * /bin/sh /usr/libexec/xray-smart/midnight.sh >> /tmp/xray-smart-manager.log 2>&1 # xray-smart
+0,15,30,45 * * * * /bin/sh /usr/libexec/xray-smart/midnight.sh >> /tmp/xray-smart-manager.log 2>&1 # xray-smart
 * * * * * /bin/sh /usr/libexec/xray-smart/health.sh watchdog >/dev/null 2>&1 # xray-smart
 43 */12 * * * /bin/sh /usr/libexec/xray-smart/subscription.sh daily >/dev/null 2>&1 # xray-smart
 
@@ -5268,8 +5322,6 @@ install() {
         fail 'Служба Xray Smart не запустилась. Проверь журналы в LuCI.'
     fi
     check_nodes || echo 'Проверка не завершена, повтор в фоне.'
-    # Updates run after installation: if the network/proxy is unavailable, keep old dat.
-    (sh "$SYSTEM/geo-update.sh" >/dev/null 2>&1) &
     finish_migration
     touch "$ROOT/installed"
     echo 'Готово. Управление через Services → Xray Smart.'

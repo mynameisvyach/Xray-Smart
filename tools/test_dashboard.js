@@ -46,6 +46,9 @@ async function run(){
     const get=(name)=>[...visible(root),...visible(modal)].find(n=>n.tag==='button'&&allText(n).includes(name));
     const find=c=>visible(root).find(n=>n.class===c);
     const click=async n=>{assert(n&&!n.disabled);n.click({currentTarget:n});await tick();};
+    const scroll=find('xs-source-scroll');
+    assert(scroll&&find('xs-source').children[1]===scroll);
+    assert(!visible(scroll).includes(get('Ручные ключи')));
     assert(!visible(root).some(n=>n.tag==='canvas'));
     assert.equal(calls.find(c=>c[0]==='logRead')[1],'access');
     db.logRead={ok:true,data:Buffer.from('первая\nвторая\n').toString('base64')};
@@ -105,7 +108,30 @@ async function run(){
     config.open=true;await config.toggle();
     assert(get('Скачать JSON'));ui.hideModal();delete state.job;
     assert(!get('Установить обновление'));
-    state.core_offer=true;await ticks[10]();assert(get('Установить обновление'));
+    // All install paths must work with native browser dialogs disabled.
+    global.confirm=()=>false;
+    state.github={available:true,digest:'a'.repeat(64),version:'example'};
+    state.core_offer=true;state.dat_check='available';state.busy=true;
+    await ticks[10]();assert(get('Установить обновление').disabled);
+    state.busy=false;await ticks[10]();
+    const updateRows=visible(root).filter(n=>n.class==='xs-update');
+    const before=calls.length;
+    for(const row of updateRows){
+        const buttons=visible(row).filter(n=>n.tag==='button');
+        await click(buttons[0]);
+        await click(buttons[1]);await click(get('Отмена'));
+        await click(buttons[1]);
+        const accept=visible(modal).find(n=>n.tag==='button'&&allText(n)==='Установить');
+        await click(accept);
+    }
+    assert.deepEqual(calls.slice(before).filter(c=>['upgrade','control'].includes(c[0])),[
+        ['control','manager-check'],['upgrade',state.github.digest],['control','core-check'],
+        ['control','core-update'],['control','dat-check'],['control','update-geo']]);
+    await click(get('Установить обновление'));
+    state.github.digest='b'.repeat(64);await ticks[10]();
+    await click(visible(modal).find(n=>n.tag==='button'&&allText(n)==='Установить'));
+    assert.equal(calls.filter(c=>c[0]==='upgrade').length,1);
+    global.confirm=()=>true;
     await click(get('Главное'));await click(find('xs-power'));
     assert(calls.some(c=>c[0]==='control'&&c[1]==='disable'));
     console.log('Dashboard actions OK');

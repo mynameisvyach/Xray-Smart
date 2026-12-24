@@ -80,7 +80,7 @@ fi
 if [ "$sequence" -eq "$current" ]; then report false 'Установлена актуальная версия Xray Smart.';exit 0; fi
 if [ "$mode" != install ]; then report true "Доступна версия $version"; exit 0; fi
 if [ "$pin" != "$digest" ] || [ "$(jq -r .sequence "$offer")" != "$sequence" ] || [ "$(jq -r .version "$offer")" != "$version" ];then
-    report false 'Выпуск изменился. Следующая проверка в 00:00.'
+    report false 'Выпуск изменился. Нажми «Проверить» ещё раз.'
     exit 1
 fi
 smart_storage_ready
