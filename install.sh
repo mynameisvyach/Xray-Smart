@@ -1019,6 +1019,11 @@ done
 if [ "$good" -gt 0 ] && [ "$active" = 0 ];then warn 'Есть ответы HTTPS без активного ключа. Проверь паузы, API и применение nft.';fi
 fi
 fi
+if [ -s "$ROOT/config.json" ];then
+    echo 'Конфигурация Xray (сводка без адресов и ключей)'
+    jq -c '{inbounds:(.inbounds|length),outbounds:([.outbounds[]? | .protocol | if .=="vless" or .=="dns" or .=="freedom" or .=="blackhole" then . else "other" end]|group_by(.)|map({protocol:.[0],count:length})),
+        routing:{rules:(.routing.rules|length),balancers:(.routing.balancers|length),domainRules:([.routing.rules[]?|select(.domain)]|length),ipRules:([.routing.rules[]?|select(.ip)]|length)}}' "$ROOT/config.json" || warn 'Не удалось прочитать конфигурацию Xray.'
+fi
 } > "$work/body" 2>/dev/null
 { echo "Замечаний: $issues";cat "$work/problems" "$work/body"; } > "$work/final"
 mv "$work/final" /tmp/xray-smart-diagnostic.txt || exit 1
@@ -2305,11 +2310,17 @@ ucode "$SYSTEM/routes.uc" categories "$TEMP/routes.json" "$TEMP/categories.json"
 # Retain categories used by the running and parked profiles across nightly updates.
 (
     set -- /dev/null
-    for f in "$ROOT/profile.json" "$ROOT/saved-subscription.json" "${XRAY_DAT_PROFILE:-/dev/null}/rules";do
+    for f in "$ROOT/profile.json" "$ROOT/saved-subscription.json" "${XRAY_DAT_PROFILE:-/dev/null}/rules" "${XRAY_DAT_PROFILE:-/dev/null}/saved-rules";do
         [ ! -s "$f" ] || set -- "$@" "$f"
     done
     smart_profile_categories "$@"
 ) > "$TEMP/profile-categories" || problem 'Не удалось прочитать категории подписки.'
+# Keep the old selection usable if the import later rolls back.
+if [ -n "${XRAY_DAT_PROFILE:-}" ] && [ -d /tmp/xray-smart-restore.lock ] && [ -s "$ROOT/categories.json" ];then
+    jq -c --slurpfile old "$ROOT/categories.json" '
+        .geosite += ($old[0].geosite // []) | .geoip += ($old[0].geoip // [])' "$TEMP/profile-categories" > "$TEMP/combined"
+    mv "$TEMP/combined" "$TEMP/profile-categories"
+fi
 live=no
 smart_running && live=yes
 if [ "$live" = no ] && [ -f "$ROOT/enabled" ] && [ "${XRAY_DAT_CHECK:-0}" != 1 ];then problem 'Служба включена, но не отвечает.';fi
@@ -2971,20 +2982,22 @@ export_backup() {
     [ ! -s "$ROOT/manual-links.txt" ] || manualfile=$ROOT/manual-links.txt
     dnsfile=$ROOT/dns.json
     [ -s "$dnsfile" ] || dnsfile=/dev/null
-    jq -cn --slurpfile net "$dnsfile" --slurpfile profile "$profilefile" --slurpfile health "$ROOT/health-settings.json" --slurpfile exclusions "$ROOT/exclusions.json" --rawfile links "$ROOT/links.txt" --slurpfile routes "$backup_routes" \
+    seedfile=/dev/null
+    [ ! -s "$ROOT/import-seed" ] || seedfile=$ROOT/import-seed
+    jq -cn --rawfile seed "$seedfile" --slurpfile net "$dnsfile" --slurpfile profile "$profilefile" --slurpfile health "$ROOT/health-settings.json" --slurpfile exclusions "$ROOT/exclusions.json" --rawfile links "$ROOT/links.txt" --slurpfile routes "$backup_routes" \
         --slurpfile library "$jsonfile" --slurpfile sub "$metafile" --slurpfile saved "$savedfile" --rawfile manual "$manualfile" \
-        --arg date "$(date -Iseconds)" --argjson enabled "$enabled" --arg scope "${2:-public}" '
+        --arg date "$(date -Iseconds)" --argjson enabled "$enabled" '
         def links: split("\n")|map(select(length>0));
-        {format:"xray-smart-backup",version:2,profile:($profile[0] // []),created_at:$date,settings:{enabled:$enabled},links:($links|links),routes:$routes[0],exclusions:$exclusions[0],health_settings:$health[0],dns:($net[0] // {}),
+        {format:"xray-smart-backup",version:3,profile:($profile[0] // []),created_at:$date,settings:{enabled:$enabled},links:($links|links),routes:$routes[0],exclusions:$exclusions[0],health_settings:$health[0],dns:($net[0] // {}),
          subscription:($sub[0] // null),saved_subscription:($saved[0] // null),manual_links:($manual|links),manual_json:[($library[0] // [])[]|select(.profile!=$profile[0] or .links!=($links|links))]}
-        | if $scope=="internal" then . else del(.subscription.choices?,.saved_subscription.meta.choices?,.subscription.lanEntry?,.saved_subscription.meta.lanEntry?,.subscription.url?,.subscription.device?,.subscription.userAgent?,.saved_subscription.meta.url?,.saved_subscription.meta.device?,.saved_subscription.meta.userAgent?) end'
+        + (if $seed!="" then {import_seed:$seed} else {} end)'
 }
 restore_backup() {
     smart_storage_ready || return 1
     source=$1
-    limit=524288
+    limit=2097152
     [ -s "$source" ] && [ "$(wc -c < "$source")" -le "$limit" ] || { say 'Бэкап пустой или превышает допустимый размер.'; return 1; }
-    jq -e 'type=="object" and .format=="xray-smart-backup" and (.version==1 or .version==2) and
+    jq -e 'type=="object" and .format=="xray-smart-backup" and (.version==1 or .version==2 or .version==3) and
         (.settings.enabled|type=="boolean") and (.links|type=="array" and length>=1 and length<=64 and all(.[];
         type=="string" and length<=2048 and startswith("vless://") and (contains("\n")|not) and (contains("\r")|not)))' "$source" >/dev/null || return 1
     [ ! -d /tmp/xray-smart-update.lock ] && [ ! -d /tmp/xray-smart-core.lock ] || { say 'Дождись текущего обновления.'; return 1; }
@@ -2996,11 +3009,17 @@ restore_backup() {
         trap - EXIT HUP INT TERM
         if [ "$changed" = yes ] && [ "$success" != yes ]; then
             smart_detach
-            for name in profile.json subscription.json saved-subscription.json manual-links.txt manual-json.json dns.json health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
+            for name in import-seed profile.json subscription.json saved-subscription.json manual-links.txt manual-json.json dns.json health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
                 if [ -f "$work/old/$name" ]; then cp -p "$work/old/$name" "$ROOT/$name"; else rm -f "$ROOT/$name"; fi
             done
             if [ -f "$work/config.json" ]; then cp -p "$work/config.json" "$CONF"; else rm -f "$CONF"; fi
-            XS_RELOAD=1 /etc/init.d/xray-smart restart >/dev/null 2>&1 || true
+            if [ -f "$ROOT/enabled" ];then
+                /etc/init.d/xray-smart enable || true
+                XS_RELOAD=1 /etc/init.d/xray-smart restart >/dev/null 2>&1 || true
+            else
+                /etc/init.d/xray-smart stop || true
+                /etc/init.d/xray-smart disable || true
+            fi
             if [ -f "$ROOT/enabled" ] && smart_wait && sh "$SYSTEM/installer.sh" check-nodes; then
                 rm -f "$ROOT/degraded"; sh "$ROOT/firewall.sh" || true
             fi
@@ -3022,33 +3041,36 @@ restore_backup() {
     ucode "$SYSTEM/health-settings.uc" validate "$work/health-input.json" "$work/health-settings.json"
     enabled=$(jq -r '.settings.enabled' "$source")
     mkdir -p "$work/old" "$ROOT/geo"
-    for name in profile.json subscription.json saved-subscription.json manual-links.txt manual-json.json dns.json health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
+    for name in import-seed profile.json subscription.json saved-subscription.json manual-links.txt manual-json.json dns.json health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
         [ ! -f "$ROOT/$name" ] || cp -p "$ROOT/$name" "$work/old/$name"
     done
     [ ! -f "$CONF" ] || cp -p "$CONF" "$work/config.json"
-    # Local validation only. Missing DAT must not prevent importing settings.
-    pending=no
+    # Validate all sources before acquiring missing assets or changing service state.
     mixed=''
     if jq -e '.profile[0].manualJSON==true' "$source" >/dev/null;then mixed=mixed;fi
     ucode "$SYSTEM/routes.uc" categories "$work/routes.json" "$work/categories.json" "$mixed"
-    for kind in geosite geoip; do
-        jq -c --arg k "$kind" '[.[$k][] | ascii_upcase]' "$work/categories.json" > "$work/wanted.json"
-        if [ "$(jq 'length' "$work/wanted.json")" -gt 0 ]; then
-            if [ ! -f "$ROOT/geo/$kind.dat" ] || ! ucode "$SYSTEM/geo-compact.uc" "$ROOT/geo/$kind.dat" /dev/null "$work/wanted.json" "$work/catalog.json" >/dev/null 2>&1; then
-                pending=yes
-            fi
-        fi
-    done
     jq -c 'if .subscription!=null and ((.profile // [])==[]) then [{defaultSlot:1,strategy:"AsIs"}] else .profile // [] end' "$source" > "$work/profile.json"
-    XRAY_PROFILE_FILE=$work/profile.json sh "$SYSTEM/installer.sh" candidate "$work/links.txt" "$work/routes.json" "$ROOT/geo/" "$work/bootstrap.json" "$pending"
-    XRAY_LOCATION_ASSET="$ROOT/geo" /usr/bin/xray run -test -c "$work/bootstrap.json"
-    scope=public
-    [ "$source" != "$ROOT/backup/before-manager-update.json" ] || scope=internal
-    jq -ce --arg scope "$scope" '
+    XRAY_PROFILE_FILE=$work/profile.json sh "$SYSTEM/installer.sh" candidate "$work/links.txt" "$work/routes.json" "$ROOT/geo/" "$work/bootstrap.json" no
+    jq -ce '
+        def clean: type=="string" and (explode|all(.[];.>=32 and .!=127));
+        def field: clean and length<=80 and (explode|all(.[];.<=126 and .!=34 and .!=92));
         def meta:
             if type!="object" then error("subscription metadata")
-            else {name:(.name // "Из бэкапа"),hwid:($scope=="internal" and .hwid==true)} +
-                (if $scope=="internal" and (.url|type=="string" and startswith("https://")) then ({url,userAgent:(.userAgent // ""),choices:(.choices // [])} + (if .lanEntry then {lanEntry} else {} end) + (if .device then {device} else {} end)) else {} end)
+            elif .url==null or .url=="" then {name:(.name // "Из бэкапа"),hwid:false}
+            else
+                select((.url|type=="string" and startswith("https://") and length<=4096 and
+                        (explode|all(.[];.>=33 and .<=126 and .!=34 and .!=92 and .!=35)) and
+                        (split("/")[2]|length>0 and (contains("@")|not))) and
+                    ((.userAgent // "")|clean and length<=256 and (explode|all(.[];.<=126))) and
+                    ((.choices // [])|type=="array") and
+                    (.device==null or (.device|type=="object" and
+                        (.id=="" or (.id|type=="string" and length>=10 and length<=64 and
+                        (explode|all(.[];(.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122) or .==45 or .==61)))) and
+                        ((.model // "")|field) and ((.os // "")|field) and ((.version // "")|field)))) |
+                {name,url,userAgent:(.userAgent // ""),choices:(.choices // []),hwid:(.hwid==true)}
+                + (if .device then {device} else {} end)
+                + (if .lanEntry then {lanEntry} else {} end)
+                + (if .skipped then {skipped} else {} end)
             end;
         (.saved_subscription // null) as $saved |
         {active:(if .subscription!=null then (.subscription|meta) else null end),
@@ -3062,11 +3084,13 @@ restore_backup() {
     if jq -e '.active!=null' "$work/sources" >/dev/null;then
         jq -c '.active' "$work/sources" > "$work/subscription.json"
     fi
+    saved_rules=/dev/null
     if jq -e '.saved!=null' "$work/sources" >/dev/null;then
         jq -c '.saved' "$work/sources" > "$work/saved-subscription.json"
         jq -r '.saved.links[]' "$work/sources" > "$work/saved-links"
         jq -c '.saved.profile' "$work/sources" > "$work/saved-rules"
-        XRAY_PROFILE_FILE=$work/saved-rules sh "$SYSTEM/installer.sh" candidate "$work/saved-links" "$work/routes.json" "$ROOT/geo/" "$work/saved-config" "$pending"
+        saved_rules=$work/saved-rules
+        XRAY_PROFILE_FILE=$work/saved-rules sh "$SYSTEM/installer.sh" candidate "$work/saved-links" "$work/routes.json" "$ROOT/geo/" "$work/saved-config" no
     fi
     jq -ce '. as $backup | (.manual_json // []) |
         if $backup.profile[0].manualJSON==true then
@@ -3077,28 +3101,46 @@ restore_backup() {
         (.links|type=="array" and length>0 and length<=64 and all(.[];type=="string" and length<=2048 and startswith("vless://") and (contains("\n")|not) and (contains("\r")|not))) and
         (.name==.profile[0].name and (.profile|type=="array" and .[0].manualJSON==true))))' "$source" > "$work/manual-json.json"
     [ "$(wc -c < "$work/manual-json.json")" -le 98304 ] || return 1
+    if jq -e 'has("import_seed")' "$source" >/dev/null;then
+        jq -jer '.import_seed | select(type=="string" and (rtrimstr("\n")|length==36) and
+            (rtrimstr("\n")|explode|all(.[];(.>=48 and .<=57) or (.>=97 and .<=102) or .==45)))' "$source" > "$work/import-seed"
+    fi
+    smart_profile_categories "$work/profile.json" "$saved_rules" > "$work/needed"
+    for kind in geosite geoip; do
+        jq -c --arg k "$kind" --slurpfile p "$work/needed" '[(.[$k][],$p[0][$k][])|ascii_upcase]|unique' "$work/categories.json" > "$work/wanted.json"
+        [ "$(jq length "$work/wanted.json")" -gt 0 ] || continue
+        if [ -s "$ROOT/geo/$kind.dat" ] && ucode "$SYSTEM/geo-compact.uc" "$ROOT/geo/$kind.dat" /dev/null "$work/wanted.json" "$work/catalog.json" >/dev/null 2>&1;then continue;fi
+        cp "$work/profile.json" "$work/rules"
+        cp "$work/links.txt" "$work/links"
+        XRAY_DAT_BUTTON=1 XRAY_DAT_PROFILE="$work" sh "$SYSTEM/geo-update.sh" "$work/routes.json" || {
+            say 'Не удалось подготовить DAT для импорта. Проверь доступ к базам и повтори импорт.'
+            return 1
+        }
+        break
+    done
+    XRAY_LOCATION_ASSET="$ROOT/geo" /usr/bin/xray run -test -c "$work/bootstrap.json"
     changed=yes
     smart_detach
     cp "$work/dns.json" "$ROOT/dns.json"
     cp "$work/health-settings.json" "$ROOT/health-settings.json"
     cp "$work/exclusions.json" "$ROOT/exclusions.json"
     cp "$work/profile.json" "$ROOT/profile.json"
-    for file in subscription.json saved-subscription.json manual-links.txt manual-json.json; do
+    for file in import-seed subscription.json saved-subscription.json manual-links.txt manual-json.json; do
         rm -f "$ROOT/$file"
         [ ! -s "$work/$file" ] || cp "$work/$file" "$ROOT/$file"
     done
     rm -f /tmp/xray-smart-sub-list /tmp/xray-smart-sub-status /tmp/xray-smart-sub-preview /tmp/xray-smart-sub-report
+    rm -f /tmp/xray-smart-pauses /tmp/xray-smart-miss
     cp "$work/links.txt" "$ROOT/links.txt"
     cp "$work/routes.json" "$ROOT/routes.json"
     cp "$work/categories.json" "$ROOT/categories.json"
     rm -f "$ROOT/pending-routes.json" "/tmp/xray-smart-healthy" /tmp/xray-smart-node-probe-*
-    if [ "$pending" = yes ]; then cp "$work/routes.json" "$ROOT/pending-routes.json"; fi
     cp "$work/bootstrap.json" "$CONF"
     if [ "$enabled" = true ]; then
         touch "$ROOT/enabled" "$ROOT/degraded"
         /etc/init.d/xray-smart enable
         XS_RELOAD=1 /etc/init.d/xray-smart restart
-        # Health checks run independently; offline nodes do not roll back an import.
+        smart_wait || return 1
     else
         rm -f "$ROOT/enabled" "$ROOT/degraded"
         /etc/init.d/xray-smart stop
@@ -3106,11 +3148,10 @@ restore_backup() {
     fi
     success=yes
     echo 'Бэкап восстановлен: ключи, три группы маршрутов и состояние сервиса.' > "$ROOT/restore-status"
-    say 'Бэкап восстановлен без проверки подключения и скачивания DAT.'
-    if [ "$pending" = yes ]; then say 'Категории сохранены и ожидают DAT. Сейчас применены явные домены/IP; обнови DAT отдельно.'; fi
+    say 'Копия Xray Smart восстановлена.'
 }
 case "${1:-}" in
-    export) export_backup "${2:--}" "${3:-public}" ;;
+    export) export_backup "${2:--}" ;;
     restore) [ "$#" -eq 2 ] || exit 2; restore_backup "$2" ;;
     *) exit 2 ;;
 esac
@@ -3504,7 +3545,7 @@ function savePart(p,token,data){
 }
 function loadPart(p,token){
     let st=stat(p);
-    if (!st || time()-st.mtime>120 || length(token)!=36 || st.size>524324) return null;
+    if (!st || time()-st.mtime>120 || length(token)!=36 || st.size>2097188) return null;
     let data=readfile(p);
     return data && substr(data,0,36)==token ? substr(data,36) : null;
 }
@@ -3639,8 +3680,9 @@ return {
     exportBackup:{args:{offset:0,token:''},call:function(req) {
         let a=req.args, p='/tmp/xray-smart-copy-out', data, token=a.token;
         if (!a.offset) {
+            if (access('/tmp/xray-smart-web-job.lock')) return {ok:false,message:'Дождись завершения текущей операции.'};
             data=command('/bin/sh /usr/libexec/xray-smart/backup.sh export -');
-            if (!data || length(data)>524288) return {ok:false,message:'Не удалось собрать копию до 512 КиБ.'};
+            if (!data || length(data)>2097152) return {ok:false,message:'Не удалось собрать копию до 2 МиБ.'};
             token=trim(readfile('/proc/sys/kernel/random/uuid')||'');
             if (length(data)>24576 && !savePart(p,token,data)) return copyError();
         } else {
@@ -3661,14 +3703,14 @@ return {
             if (!prev || length(prev)!=a.offset) return copyError();
             value=prev+value;
         } else token=trim(readfile('/proc/sys/kernel/random/uuid')||'');
-        if (length(value)>524288) return copyError();
+        if (length(value)>2097152) return copyError();
         if (a.more) {
             if (!savePart(p,token,value)) return copyError();
             return {ok:true,token:token,offset:length(value)};
         }
         unlink(p);
         let b=parse(value,null);
-        if (type(b)!='object'||b.format!='xray-smart-backup'||(b.version!=1&&b.version!=2)) return {ok:false,message:'Неверный формат бэкапа.'};
+        if (type(b)!='object'||b.format!='xray-smart-backup'||(b.version!=1&&b.version!=2&&b.version!=3)) return {ok:false,message:'Неверный формат бэкапа.'};
         return queued('import-backup',value,null);
     }}
  }
@@ -3684,7 +3726,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261224-v62';
+var UI_VERSION='20261224-v63';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index','expected']);
@@ -4394,15 +4436,38 @@ return view.extend({
     var save=E('button',{class:'btn cbi-button-action',style:'margin:12px 0',click:function(){
         try{result(saveRoutes(JSON.stringify(collect())),'routes');}catch(e){notify({ok:false,message:e.message});}
     }},'Сохранить маршруты');
-    var configButton=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){configCall().then(function(r){if(!r.ok){notify(r);return;}var text=JSON.stringify({awaiting_dat:r.pending,configured_categories:r.configured_categories,xray:r.configuration},null,2);ui.showModal('Конфигурация Xray Smart',[E('p',{},'Сохранённый конфиг и выбранные категории. Данные доступа скрыты. Сохранённый выбор может включать пропущенный блок.'),E('textarea',{readonly:true,rows:24,style:'width:100%;font-family:monospace'},text),E('button',{class:'btn',click:function(){download('xray-smart-config-redacted.json',text);}},'Скачать JSON'),E('button',{class:'btn',click:ui.hideModal},'Закрыть')]);}).catch(function(e){notify({ok:false,message:String(e)});});}},'Показать конфигурацию');
     var upload=E('input',{type:'file',accept:'.json,application/json',style:'display:none',change:function(){
         var f=upload.files&&upload.files[0];if(!f)return;
-        if(!window.confirm('Заменить текущие настройки данными из файла? Автоматическая копия на роутере не создаётся.')){upload.value='';return;}
-        if(!f.size||f.size>524288){notify({ok:false,message:'Выбери непустую копию до 512 КиБ.'});upload.value='';return;}
+        if(!window.confirm('Используй только свою копию. Заменить настройки, ключи и подписку и восстановить состояние службы? Недостающие DAT загрузятся из сети. Сначала сохрани текущие настройки.')){upload.value='';return;}
+        if(!f.size||f.size>2097152){notify({ok:false,message:'Выбери непустую копию до 2 МиБ.'});upload.value='';return;}
         afterAction='import-backup';
         result(f.arrayBuffer().then(importBackup),true);upload.value='';
     }});
-    function showReport(){diagnosticReport().then(function(r){if(!r.ok){notify(r);return;}ui.showModal('Диагностика · отчёт для ИИ',[E('textarea',{readonly:true,rows:24,style:'width:100%;font-family:monospace'},r.report),E('button',{class:'btn',click:function(){download('xray-smart-diagnostic.log',r.report);}},'Скачать отчёт для ИИ'),E('button',{class:'btn',click:ui.hideModal},'Закрыть')]);}).catch(function(e){notify({ok:false,message:String(e)});});}
+    async function showReport(){
+        try {
+            var r=await diagnosticReport();
+            if(!r.ok){notify(r);return;}
+            var config=E('details',{},[E('summary',{},'Конфигурация Xray')]);
+            var loaded=false;
+            config.addEventListener('toggle',async function(){
+                if(!config.open||loaded)return;
+                loaded=true;
+                var box=E('p',{},'Загрузка…');
+                config.appendChild(box);
+                try {
+                    var c=await configCall();
+                    if(!c.ok){box.textContent=c.message;return;}
+                    var text=JSON.stringify({awaiting_dat:c.pending,configured_categories:c.configured_categories,xray:c.configuration},null,2);
+                    box.textContent='Локальный просмотр. Здесь могут быть адреса серверов и правила. Полный текст в отчёт не включается.';
+                    config.appendChild(E('textarea',{readonly:true,rows:16,style:'width:100%;font-family:monospace'},text));
+                    config.appendChild(E('button',{class:'btn',click:function(){download('xray-smart-config-redacted.json',text);}},'Скачать JSON'));
+                } catch(e){box.textContent='Не удалось загрузить конфигурацию.';}
+            });
+            ui.showModal('Данные для диагностики',[E('textarea',{readonly:true,rows:18,style:'width:100%;font-family:monospace'},r.report),config,
+                E('button',{class:'btn',click:function(){download('xray-smart-diagnostic.log',r.report);}},'Скачать отчёт для ИИ'),
+                E('button',{class:'btn',click:ui.hideModal},'Закрыть')]);
+        }catch(e){notify({ok:false,message:String(e)});}
+    }
     var deviceBox=E('div');
     function normalizeDevice(id){
         if(/^vless:\/\//i.test(id)){
@@ -4443,7 +4508,7 @@ return view.extend({
     }).catch(function(e){notify({ok:false,message:String(e)});});}
 
 
-    var backupDownload=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){if(!window.confirm('Бэкап содержит открытые Ручные ключи. Сохранить его на это устройство?'))return;exportBackup().catch(function(e){return {ok:false,message:String(e)};}).then(function(r){if(r.ok)download('xray-smart-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json',r.backup);else notify(r);});}},'Экспорт копии');
+    var backupDownload=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){if(!window.confirm('Копия содержит открытые ключи, ссылку подписки, User-Agent и данные устройства. Никому её не отправляй. Сохранить на этом устройстве?'))return;exportBackup().catch(function(e){return {ok:false,message:String(e)};}).then(function(r){if(r.ok)download('xray-smart-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json',r.backup);else notify(r);});}},'Экспорт копии');
     var backupUpload=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){upload.click();}},'Импорт копии');
 
     var css=E('style',{},`
@@ -4666,14 +4731,13 @@ return view.extend({
     }
     var service=E('section',{},[E('h3',{},'Служба и диагностика'),
         row('Перезапуск службы','Связь может ненадолго прерваться',button('Перезапустить','restart')),
-        row('Конфигурация Xray','Данные доступа скрыты',configButton),
-        row('Проверка службы','Получить отчёт для анализа',button('Диагностика','diagnose')),
+        row('Проверка службы','Отчёт и конфигурация Xray',button('Данные для диагностики','diagnose')),
         row('Журналы','Подключения, ошибки ядра и управление',logs)]);
     var updates=E('section',{},[E('h3',{},'Обновления'),updateRow('Xray Smart',0,githubText,installUpdate),
         updateRow('Ядро Xray',1,coreInfo,coreInstall),updateRow('Базы DAT',2,datInfo,datInstall),
         E('small',{},'Проверка в 00:00. Автоматически обновляются только базы DAT.')]);
     var backups=E('section',{},[E('h3',{},'Резервные копии'),
-        row('Экспорт копии','Сохранить настройки и ключи на ПК',backupDownload),
+        row('Экспорт копии','Все настройки, ключи и подписка на ПК',backupDownload),
         row('Импорт копии','Восстановить настройки из файла на ПК',backupUpload),upload]);
     var danger=E('section',{class:'xs-danger'},[E('h3',{},'Сброс и удаление'),
         row('Сброс настроек','Удалить ключи, маршруты и исключения',button('Сбросить все настройки','reset-settings','Выключить службу, удалить ключи и подписку, сбросить маршруты, исключения и проверки? Сначала сделай экспорт копии. LAN пойдёт напрямую.')),
@@ -4777,8 +4841,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
-    printf '%s\n' '20261224-v62' > "$ROOT/version"
-    echo 2026122462 > "$ROOT/release-sequence"
+    printf '%s\n' '20261224-v63' > "$ROOT/version"
+    echo 2026122463 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -5101,7 +5165,10 @@ case "${1:-}" in
     switch-link) XRAY_MANUAL=1 sh "$SYSTEM/health.sh" ;;
     manager-check) sh "$SYSTEM/github-update.sh" manual ;;
     dat-check) XRAY_DAT_CHECK=1 XRAY_DAT_BUTTON=1 sh "$SYSTEM/geo-update.sh" ;;
-    import-backup) [ "$#" -eq 2 ] || exit 2; sh "$SYSTEM/backup.sh" restore "$2" ;;
+    import-backup) [ "$#" -eq 2 ] || exit 2; sh "$SYSTEM/backup.sh" restore "$2"
+        if [ -f "$ROOT/enabled" ];then
+            XRAY_HEALTH_FORCE=1 sh "$INSTALLER" check-nodes || echo 'Проверка узлов будет повторена в фоне.'
+        fi ;;
     enable) enable ;;
     disable) disable ;;
     restart) restart ;;
@@ -5226,12 +5293,12 @@ snapshot_settings() (
     rm -f "$dest.new"
     sh "$SYSTEM/backup.sh" export - internal > "$tmp/settings"
     jq -ce --arg version "$(cat "$ROOT/version")" '
-      select(.format=="xray-smart-backup" and (.version==1 or .version==2)
+      select(.format=="xray-smart-backup" and (.version==1 or .version==2 or .version==3)
         and (.links|type=="array" and length>0 and length<=64)
         and ((.routes // .categories)|type=="object")
         and (.settings.enabled|type=="boolean")) |
       .source_version=$version' "$tmp/settings" > "$dest.new"
-    [ "$(wc -c < "$dest.new")" -le 524288 ] || exit 1
+    [ "$(wc -c < "$dest.new")" -le 2097152 ] || exit 1
     jq -e '.format=="xray-smart-backup"' "$dest.new" >/dev/null
     chmod 600 "$dest.new"
     mv -f "$dest.new" "$dest"

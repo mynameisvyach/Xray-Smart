@@ -519,8 +519,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
-    printf '%s\n' '20261224-v62' > "$ROOT/version"
-    echo 2026122462 > "$ROOT/release-sequence"
+    printf '%s\n' '20261224-v63' > "$ROOT/version"
+    echo 2026122463 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -655,12 +655,12 @@ snapshot_settings() (
     rm -f "$dest.new"
     sh "$SYSTEM/backup.sh" export - internal > "$tmp/settings"
     jq -ce --arg version "$(cat "$ROOT/version")" '
-      select(.format=="xray-smart-backup" and (.version==1 or .version==2)
+      select(.format=="xray-smart-backup" and (.version==1 or .version==2 or .version==3)
         and (.links|type=="array" and length>0 and length<=64)
         and ((.routes // .categories)|type=="object")
         and (.settings.enabled|type=="boolean")) |
       .source_version=$version' "$tmp/settings" > "$dest.new"
-    [ "$(wc -c < "$dest.new")" -le 524288 ] || exit 1
+    [ "$(wc -c < "$dest.new")" -le 2097152 ] || exit 1
     jq -e '.format=="xray-smart-backup"' "$dest.new" >/dev/null
     chmod 600 "$dest.new"
     mv -f "$dest.new" "$dest"

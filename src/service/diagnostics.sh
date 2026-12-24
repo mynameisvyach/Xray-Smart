@@ -106,6 +106,11 @@ done
 if [ "$good" -gt 0 ] && [ "$active" = 0 ];then warn 'Есть ответы HTTPS без активного ключа. Проверь паузы, API и применение nft.';fi
 fi
 fi
+if [ -s "$ROOT/config.json" ];then
+    echo 'Конфигурация Xray (сводка без адресов и ключей)'
+    jq -c '{inbounds:(.inbounds|length),outbounds:([.outbounds[]? | .protocol | if .=="vless" or .=="dns" or .=="freedom" or .=="blackhole" then . else "other" end]|group_by(.)|map({protocol:.[0],count:length})),
+        routing:{rules:(.routing.rules|length),balancers:(.routing.balancers|length),domainRules:([.routing.rules[]?|select(.domain)]|length),ipRules:([.routing.rules[]?|select(.ip)]|length)}}' "$ROOT/config.json" || warn 'Не удалось прочитать конфигурацию Xray.'
+fi
 } > "$work/body" 2>/dev/null
 { echo "Замечаний: $issues";cat "$work/problems" "$work/body"; } > "$work/final"
 mv "$work/final" /tmp/xray-smart-diagnostic.txt || exit 1

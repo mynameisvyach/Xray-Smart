@@ -98,11 +98,17 @@ ucode "$SYSTEM/routes.uc" categories "$TEMP/routes.json" "$TEMP/categories.json"
 # Retain categories used by the running and parked profiles across nightly updates.
 (
     set -- /dev/null
-    for f in "$ROOT/profile.json" "$ROOT/saved-subscription.json" "${XRAY_DAT_PROFILE:-/dev/null}/rules";do
+    for f in "$ROOT/profile.json" "$ROOT/saved-subscription.json" "${XRAY_DAT_PROFILE:-/dev/null}/rules" "${XRAY_DAT_PROFILE:-/dev/null}/saved-rules";do
         [ ! -s "$f" ] || set -- "$@" "$f"
     done
     smart_profile_categories "$@"
 ) > "$TEMP/profile-categories" || problem 'Не удалось прочитать категории подписки.'
+# Keep the old selection usable if the import later rolls back.
+if [ -n "${XRAY_DAT_PROFILE:-}" ] && [ -d /tmp/xray-smart-restore.lock ] && [ -s "$ROOT/categories.json" ];then
+    jq -c --slurpfile old "$ROOT/categories.json" '
+        .geosite += ($old[0].geosite // []) | .geoip += ($old[0].geoip // [])' "$TEMP/profile-categories" > "$TEMP/combined"
+    mv "$TEMP/combined" "$TEMP/profile-categories"
+fi
 live=no
 smart_running && live=yes
 if [ "$live" = no ] && [ -f "$ROOT/enabled" ] && [ "${XRAY_DAT_CHECK:-0}" != 1 ];then problem 'Служба включена, но не отвечает.';fi

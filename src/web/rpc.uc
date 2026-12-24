@@ -39,7 +39,7 @@ function savePart(p,token,data){
 }
 function loadPart(p,token){
     let st=stat(p);
-    if (!st || time()-st.mtime>120 || length(token)!=36 || st.size>524324) return null;
+    if (!st || time()-st.mtime>120 || length(token)!=36 || st.size>2097188) return null;
     let data=readfile(p);
     return data && substr(data,0,36)==token ? substr(data,36) : null;
 }
@@ -174,8 +174,9 @@ return {
     exportBackup:{args:{offset:0,token:''},call:function(req) {
         let a=req.args, p='/tmp/xray-smart-copy-out', data, token=a.token;
         if (!a.offset) {
+            if (access('/tmp/xray-smart-web-job.lock')) return {ok:false,message:'Дождись завершения текущей операции.'};
             data=command('/bin/sh /usr/libexec/xray-smart/backup.sh export -');
-            if (!data || length(data)>524288) return {ok:false,message:'Не удалось собрать копию до 512 КиБ.'};
+            if (!data || length(data)>2097152) return {ok:false,message:'Не удалось собрать копию до 2 МиБ.'};
             token=trim(readfile('/proc/sys/kernel/random/uuid')||'');
             if (length(data)>24576 && !savePart(p,token,data)) return copyError();
         } else {
@@ -196,14 +197,14 @@ return {
             if (!prev || length(prev)!=a.offset) return copyError();
             value=prev+value;
         } else token=trim(readfile('/proc/sys/kernel/random/uuid')||'');
-        if (length(value)>524288) return copyError();
+        if (length(value)>2097152) return copyError();
         if (a.more) {
             if (!savePart(p,token,value)) return copyError();
             return {ok:true,token:token,offset:length(value)};
         }
         unlink(p);
         let b=parse(value,null);
-        if (type(b)!='object'||b.format!='xray-smart-backup'||(b.version!=1&&b.version!=2)) return {ok:false,message:'Неверный формат бэкапа.'};
+        if (type(b)!='object'||b.format!='xray-smart-backup'||(b.version!=1&&b.version!=2&&b.version!=3)) return {ok:false,message:'Неверный формат бэкапа.'};
         return queued('import-backup',value,null);
     }}
  }

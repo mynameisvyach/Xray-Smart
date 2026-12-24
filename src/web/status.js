@@ -3,7 +3,7 @@
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261224-v62';
+var UI_VERSION='20261224-v63';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index','expected']);
@@ -713,15 +713,38 @@ return view.extend({
     var save=E('button',{class:'btn cbi-button-action',style:'margin:12px 0',click:function(){
         try{result(saveRoutes(JSON.stringify(collect())),'routes');}catch(e){notify({ok:false,message:e.message});}
     }},'Сохранить маршруты');
-    var configButton=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){configCall().then(function(r){if(!r.ok){notify(r);return;}var text=JSON.stringify({awaiting_dat:r.pending,configured_categories:r.configured_categories,xray:r.configuration},null,2);ui.showModal('Конфигурация Xray Smart',[E('p',{},'Сохранённый конфиг и выбранные категории. Данные доступа скрыты. Сохранённый выбор может включать пропущенный блок.'),E('textarea',{readonly:true,rows:24,style:'width:100%;font-family:monospace'},text),E('button',{class:'btn',click:function(){download('xray-smart-config-redacted.json',text);}},'Скачать JSON'),E('button',{class:'btn',click:ui.hideModal},'Закрыть')]);}).catch(function(e){notify({ok:false,message:String(e)});});}},'Показать конфигурацию');
     var upload=E('input',{type:'file',accept:'.json,application/json',style:'display:none',change:function(){
         var f=upload.files&&upload.files[0];if(!f)return;
-        if(!window.confirm('Заменить текущие настройки данными из файла? Автоматическая копия на роутере не создаётся.')){upload.value='';return;}
-        if(!f.size||f.size>524288){notify({ok:false,message:'Выбери непустую копию до 512 КиБ.'});upload.value='';return;}
+        if(!window.confirm('Используй только свою копию. Заменить настройки, ключи и подписку и восстановить состояние службы? Недостающие DAT загрузятся из сети. Сначала сохрани текущие настройки.')){upload.value='';return;}
+        if(!f.size||f.size>2097152){notify({ok:false,message:'Выбери непустую копию до 2 МиБ.'});upload.value='';return;}
         afterAction='import-backup';
         result(f.arrayBuffer().then(importBackup),true);upload.value='';
     }});
-    function showReport(){diagnosticReport().then(function(r){if(!r.ok){notify(r);return;}ui.showModal('Диагностика · отчёт для ИИ',[E('textarea',{readonly:true,rows:24,style:'width:100%;font-family:monospace'},r.report),E('button',{class:'btn',click:function(){download('xray-smart-diagnostic.log',r.report);}},'Скачать отчёт для ИИ'),E('button',{class:'btn',click:ui.hideModal},'Закрыть')]);}).catch(function(e){notify({ok:false,message:String(e)});});}
+    async function showReport(){
+        try {
+            var r=await diagnosticReport();
+            if(!r.ok){notify(r);return;}
+            var config=E('details',{},[E('summary',{},'Конфигурация Xray')]);
+            var loaded=false;
+            config.addEventListener('toggle',async function(){
+                if(!config.open||loaded)return;
+                loaded=true;
+                var box=E('p',{},'Загрузка…');
+                config.appendChild(box);
+                try {
+                    var c=await configCall();
+                    if(!c.ok){box.textContent=c.message;return;}
+                    var text=JSON.stringify({awaiting_dat:c.pending,configured_categories:c.configured_categories,xray:c.configuration},null,2);
+                    box.textContent='Локальный просмотр. Здесь могут быть адреса серверов и правила. Полный текст в отчёт не включается.';
+                    config.appendChild(E('textarea',{readonly:true,rows:16,style:'width:100%;font-family:monospace'},text));
+                    config.appendChild(E('button',{class:'btn',click:function(){download('xray-smart-config-redacted.json',text);}},'Скачать JSON'));
+                } catch(e){box.textContent='Не удалось загрузить конфигурацию.';}
+            });
+            ui.showModal('Данные для диагностики',[E('textarea',{readonly:true,rows:18,style:'width:100%;font-family:monospace'},r.report),config,
+                E('button',{class:'btn',click:function(){download('xray-smart-diagnostic.log',r.report);}},'Скачать отчёт для ИИ'),
+                E('button',{class:'btn',click:ui.hideModal},'Закрыть')]);
+        }catch(e){notify({ok:false,message:String(e)});}
+    }
     var deviceBox=E('div');
     function normalizeDevice(id){
         if(/^vless:\/\//i.test(id)){
@@ -762,7 +785,7 @@ return view.extend({
     }).catch(function(e){notify({ok:false,message:String(e)});});}
 
 
-    var backupDownload=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){if(!window.confirm('Бэкап содержит открытые Ручные ключи. Сохранить его на это устройство?'))return;exportBackup().catch(function(e){return {ok:false,message:String(e)};}).then(function(r){if(r.ok)download('xray-smart-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json',r.backup);else notify(r);});}},'Экспорт копии');
+    var backupDownload=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){if(!window.confirm('Копия содержит открытые ключи, ссылку подписки, User-Agent и данные устройства. Никому её не отправляй. Сохранить на этом устройстве?'))return;exportBackup().catch(function(e){return {ok:false,message:String(e)};}).then(function(r){if(r.ok)download('xray-smart-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json',r.backup);else notify(r);});}},'Экспорт копии');
     var backupUpload=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){upload.click();}},'Импорт копии');
 
     var css=E('style',{},`
@@ -985,14 +1008,13 @@ return view.extend({
     }
     var service=E('section',{},[E('h3',{},'Служба и диагностика'),
         row('Перезапуск службы','Связь может ненадолго прерваться',button('Перезапустить','restart')),
-        row('Конфигурация Xray','Данные доступа скрыты',configButton),
-        row('Проверка службы','Получить отчёт для анализа',button('Диагностика','diagnose')),
+        row('Проверка службы','Отчёт и конфигурация Xray',button('Данные для диагностики','diagnose')),
         row('Журналы','Подключения, ошибки ядра и управление',logs)]);
     var updates=E('section',{},[E('h3',{},'Обновления'),updateRow('Xray Smart',0,githubText,installUpdate),
         updateRow('Ядро Xray',1,coreInfo,coreInstall),updateRow('Базы DAT',2,datInfo,datInstall),
         E('small',{},'Проверка в 00:00. Автоматически обновляются только базы DAT.')]);
     var backups=E('section',{},[E('h3',{},'Резервные копии'),
-        row('Экспорт копии','Сохранить настройки и ключи на ПК',backupDownload),
+        row('Экспорт копии','Все настройки, ключи и подписка на ПК',backupDownload),
         row('Импорт копии','Восстановить настройки из файла на ПК',backupUpload),upload]);
     var danger=E('section',{class:'xs-danger'},[E('h3',{},'Сброс и удаление'),
         row('Сброс настроек','Удалить ключи, маршруты и исключения',button('Сбросить все настройки','reset-settings','Выключить службу, удалить ключи и подписку, сбросить маршруты, исключения и проверки? Сначала сделай экспорт копии. LAN пойдёт напрямую.')),

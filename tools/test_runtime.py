@@ -22,6 +22,53 @@ class RuntimeTests(unittest.TestCase):
         return subprocess.run(["sh", "-ec", ". ./runtime.sh\n" + script], cwd=self.root,
                               text=True, capture_output=True, check=True, timeout=8).stdout.strip()
 
+    def test_portable_backup(self):
+        # Replace router binaries only. Exercise the actual shell and jq in two clean targets.
+        script = (SRC / "service/backup.sh").read_text()
+        for name in ["/usr/libexec/xray-smart", "/etc/xray-smart"]:
+            script = script.replace(name, ".")
+        script = script.replace("/tmp/", "./").replace("/usr/bin/xray", "./xray").replace("/etc/init.d/xray-smart", "./init")
+        (self.root / "backup.sh").write_text(script)
+        (self.root / "installer.sh").write_text('if [ "$1" = candidate ]; then echo "{}" > "$5"; fi\n')
+        (self.root / "geo-update.sh").write_text('test -s "$XRAY_DAT_PROFILE/rules" && touch fetched\n')
+        for tool, cmd in {
+            "init": 'echo "$1" >> calls',
+            "xray": 'test ! -e reject',
+            "ucode": '''if [ "$2" = categories ];then echo '{"geosite":[],"geoip":[]}' > "$4";else cp "$3" "$4";fi'''
+        }.items():
+            f = self.root / tool
+            f.write_text("#!/bin/sh\n" + cmd + "\n")
+            f.chmod(0o700)
+        with (self.root / "runtime.sh").open("a") as f:
+            f.write('\nPATH="$PWD:$PATH"\nsmart_detach(){ :; }\nsmart_wait(){ :; }\nsmart_storage_ready(){ :; }\n')
+        meta = dict(name="Выбор", url="https://example.invalid/path", choices=[dict(name="Выбор")],
+                    lanEntry="lan", hwid=True, userAgent="Synthetic/1",
+                    device=dict(id="example-id-01", model="Test", os="Test", version="1"))
+        files = {"subscription.json":meta, "dns.json":{"mode":"profile"}, "health-settings.json":{},
+                 "exclusions.json":[], "routes.json":{"version":1}, "profile.json":[{"domain":["geosite:example"]}]}
+        for name, value in files.items():
+            (self.root / name).write_text(json.dumps(value))
+        link = "vless://" + "test.invalid"
+        (self.root / "links.txt").write_text(link+"\n")
+        (self.root / "manual-links.txt").write_text(link+"#other\n")
+        (self.root / "import-seed").write_text("a"*36+"\n")
+        (self.root / "enabled").touch()
+        self.shell("sh backup.sh export - > copy")
+        copy = json.loads((self.root / "copy").read_text())
+        self.assertEqual(copy["version"], 3)
+        for _ in range(2):
+            self.shell("rm -f *.json *.txt enabled import-seed fetched; sh backup.sh restore copy; test -f enabled; test -f fetched; sh backup.sh export - > next")
+            after = json.loads((self.root / "next").read_text())
+            self.assertEqual({**after, "created_at":None}, {**copy, "created_at":None})
+        copy["subscription"]["userAgent"] = "bad\nheader"
+        (self.root / "bad").write_text(json.dumps(copy))
+        self.shell("if sh backup.sh restore bad; then exit 1; fi")
+        self.assertEqual(json.loads((self.root / "subscription.json").read_text()), meta)
+        copy.update(version=2, subscription={"name":"Old"}, settings={"enabled":False})
+        (self.root / "old").write_text(json.dumps(copy))
+        self.shell("sh backup.sh restore old; test ! -f enabled")
+        self.assertNotIn("url", json.loads((self.root / "subscription.json").read_text()))
+
     def test_interrupted_dat_boot(self):
         init = (SRC / "service/init.sh").read_text().replace("/etc/xray-smart", ".").replace("/usr/libexec/xray-smart", ".").replace("/tmp/", "./")
         (self.root / "init").write_text(init)

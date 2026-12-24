@@ -293,7 +293,10 @@ case "${1:-}" in
     switch-link) XRAY_MANUAL=1 sh "$SYSTEM/health.sh" ;;
     manager-check) sh "$SYSTEM/github-update.sh" manual ;;
     dat-check) XRAY_DAT_CHECK=1 XRAY_DAT_BUTTON=1 sh "$SYSTEM/geo-update.sh" ;;
-    import-backup) [ "$#" -eq 2 ] || exit 2; sh "$SYSTEM/backup.sh" restore "$2" ;;
+    import-backup) [ "$#" -eq 2 ] || exit 2; sh "$SYSTEM/backup.sh" restore "$2"
+        if [ -f "$ROOT/enabled" ];then
+            XRAY_HEALTH_FORCE=1 sh "$INSTALLER" check-nodes || echo 'Проверка узлов будет повторена в фоне.'
+        fi ;;
     enable) enable ;;
     disable) disable ;;
     restart) restart ;;
