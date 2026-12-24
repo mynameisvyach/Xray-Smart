@@ -9,6 +9,7 @@ function command(cmd) {
     return code == 0 ? out : null;
 }
 function queued(action, data, index) {
+    if (access(root+'.restore-pending')) return {ok:false,message:'Ожидается восстановление настроек. Проверь свободное место и повтори через минуту.'};
     if (access('/tmp/xray-smart-update.lock') || access('/tmp/xray-smart-restore.lock') || access('/tmp/xray-smart-core.lock') || access('/tmp/xray-smart-manager-update.lock'))
         return {ok:false,message:'Дождись текущего обновления или восстановления.'};
     if (!mkdir('/tmp/xray-smart-web-job.lock',0o700)) return {ok:false,message:'Другая операция ещё выполняется.'};

@@ -68,6 +68,85 @@ class RuntimeTests(unittest.TestCase):
         (self.root / "old").write_text(json.dumps(copy))
         self.shell("sh backup.sh restore old; test ! -f enabled")
         self.assertNotIn("url", json.loads((self.root / "subscription.json").read_text()))
+        (self.root / "profile.jq").write_text((SRC / "routing/profile.jq").read_text())
+        self.shell("""
+rm -f subscription.json manual-links.txt profile.json manual-json.json
+: > links.txt
+echo '{"mode":"default"}' > dns.json
+sh backup.sh export - > empty
+echo stale > config.json
+sh backup.sh restore empty
+test ! -e config.json
+test ! -e enabled
+test ! -s links.txt
+""")
+        self.assertEqual(json.loads((self.root / "dns.json").read_text()), {"mode":"default"})
+
+    def test_interrupted_import(self):
+        self.shell("""
+mkdir .restore-pending
+echo previous > .restore-pending/config.json
+echo before > .restore-pending/links.txt
+touch .restore-pending/enabled .restore-pending/ready
+echo current > config.json
+echo new > subscription.json
+smart_import_recover
+smart_import_recover
+test "$(cat config.json)" = previous
+test "$(cat links.txt)" = before
+test -f enabled
+test ! -f subscription.json
+test ! -d .restore-pending
+test ! -d .restore-done
+""")
+
+    def test_expired_operation(self):
+        # Simulated /proc contains a live process, a child and an unrelated PID.
+        rt = (self.root / "runtime.sh").read_text().replace("/proc/","./proc/")
+        (self.root / "runtime.sh").write_text(rt)
+        self.shell("""
+mkdir -p proc/123 xray-smart-web-job.lock xray-smart-core.lock
+touch xray-smart-web-job.lock/owner.123 xray-smart-core.lock/owner.987
+echo 'sh ./core.sh ' > proc/123/cmdline
+smart_reap_jobs
+test -d xray-smart-core.lock
+echo other > proc/123/cmdline
+smart_reap_jobs
+test ! -d xray-smart-core.lock
+test -d xray-smart-web-job.lock
+rm -rf proc/123
+smart_reap_jobs
+test ! -d xray-smart-web-job.lock
+""")
+
+    def test_failed_release_check(self):
+        script = (SRC / "web/status.sh").read_text().replace("/tmp/", "./").replace(
+            "/etc/xray-smart", ".").replace("/usr/libexec/xray-smart", ".").replace("/usr/bin/xray","./missing")
+        (self.root / "status").write_text(script)
+        (self.root / "github-offer.json").write_text(json.dumps(dict(
+            sequence=2, digest="a"*64, available=True)))
+        self.shell("echo 1 > release-sequence; touch links.txt")
+        self.assertTrue(json.loads(self.shell("sh status brief"))["github"]["available"])
+        (self.root / "xray-smart-github.json").write_text('{"available":false,"message":"offline"}')
+        status = json.loads(self.shell("sh status brief"))
+        self.assertEqual(status["github"], dict(available=False,message="offline"))
+
+    def test_reset_removes_personal_copy(self):
+        code = (SRC / "service/actions.sh").read_text().replace("/tmp/", "./").replace(
+            "/etc/xray-smart", ".").replace("/usr/libexec/xray-smart", ".").replace("/etc/init.d/xray-smart","./mock")
+        (self.root / "actions").write_text(code)
+        with (self.root / "runtime.sh").open("a") as out:
+            out.write("\nsmart_storage_ready(){ :; }\nsmart_detach(){ :; }\nucode(){ echo '{}'; }\n")
+        self.shell("""
+mkdir backup
+touch backup/before-manager-update.json backup/config.json subscription.json enabled
+echo '{}' > default-routes.json
+sh actions reset-settings
+test ! -e backup/before-manager-update.json
+test ! -e enabled
+test ! -e subscription.json
+test -f backup/config.json
+""")
 
     def test_interrupted_dat_boot(self):
         init = (SRC / "service/init.sh").read_text().replace("/etc/xray-smart", ".").replace("/usr/libexec/xray-smart", ".").replace("/tmp/", "./")

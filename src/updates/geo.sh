@@ -70,12 +70,13 @@ cleanup() {
     fi
     rm -f "$ASSET/geosite.dat.new" "$ASSET/geoip.dat.new" "$ROOT/routes.json.new"
     rm -rf "$TEMP"
-    rmdir "$LOCK" 2>/dev/null || true
+    rm -f "$LOCK/owner.$$"; rmdir "$LOCK" 2>/dev/null || true
     exit "$result"
 }
 [ ! -d /tmp/xray-smart-core.lock ] || { log 'Дождись обновления ядра.'; exit 1; }
 [ -d /tmp/xray-smart-restore.lock ] && [ "$#" -eq 0 ] && { log 'Выполняется восстановление бэкапа.'; exit 1; }
 mkdir "$LOCK" 2>/dev/null || { log 'Обновление уже идёт.'; exit 1; }
+touch "$LOCK/owner.$$" || { rmdir "$LOCK"; exit 1; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 progress 'Подготовка'

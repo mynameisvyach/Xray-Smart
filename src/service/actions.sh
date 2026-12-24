@@ -228,6 +228,8 @@ reset_settings() {
     rm -f /tmp/xray-smart-dat-comparison /tmp/xray-smart-dat-phase /tmp/xray-smart-dat-memory /tmp/xray-smart-dat-check /tmp/xray-smart-dat-offer /tmp/xray-smart-active-node
     rm -f "$ROOT/dns.json" "$ROOT"/import-seed "$ROOT"/subscription.json "$ROOT"/saved-subscription.json "$ROOT"/manual-links.txt "$ROOT"/manual-json.json "$ROOT"/profile.json "$ROOT"/pending-routes.json "$ROOT"/categories.json "$CONF" /tmp/xray-smart-pauses /tmp/xray-smart-sub-* /tmp/xray-smart-node-probe-* /tmp/xray-smart-miss
     smart_detach
+    rm -f "$ROOT/backup/before-manager-update.json" "$ROOT/backup/before-manager-update.json.new" "$ROOT/restore-status" /tmp/xray-smart-copy-in /tmp/xray-smart-copy-out /tmp/xray-smart-diagnostic.txt
+    rm -rf "$ROOT/.restore-done" "$ROOT/.restore-prep"
     echo 'Настройки сброшены.'
 }
 

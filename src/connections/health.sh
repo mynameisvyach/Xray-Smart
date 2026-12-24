@@ -5,6 +5,22 @@ umask 077
 
 . /usr/libexec/xray-smart/runtime.sh
 if [ "${1:-}" = watchdog ];then
+ smart_reap_jobs
+ [ -f "$ROOT/enabled" ] || smart_rotate_logs
+ if [ ! -d /tmp/xray-smart-restore.lock ] && [ ! -d /tmp/xray-smart-web-job.lock ];then
+    if [ -d "$ROOT/.restore-pending" ];then
+        smart_import_recover || exit 1
+        if [ -f "$ROOT/enabled" ];then
+            /etc/init.d/xray-smart enable
+            XS_RELOAD=1 /etc/init.d/xray-smart restart
+        else
+            /etc/init.d/xray-smart stop
+            /etc/init.d/xray-smart disable
+        fi
+    elif [ -d "$ROOT/.restore-prep" ] || [ -d "$ROOT/.restore-done" ];then
+        rm -rf "$ROOT/.restore-prep" "$ROOT/.restore-done"
+    fi
+ fi
  smart_watchdog || true
  stamp=$(date +%s)
  for f in /tmp/xray-smart-copy-in /tmp/xray-smart-copy-out /tmp/xray-smart-sub-preview;do

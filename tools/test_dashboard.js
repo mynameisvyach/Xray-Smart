@@ -14,6 +14,8 @@ class Element {
     get childElementCount(){return this.children.length;}
     scrollIntoView(){}
     focus(){}
+    remove(){this.hidden=true;}
+    showModal(){this.open=true;}
 }
 global.document={createTextNode:v=>v,createElement:n=>new Element(n),body:new Element('body')};
 global.E=(tag,attrs,children)=>{
@@ -84,7 +86,9 @@ async function run(){
     assert.equal(JSON.parse(calls.find(c=>c[0]==='setExclusions')[1])[0].id,'192.0.2.0/24');
     ui.hideModal();
     await click(get('Ручные ключи'));
-    await click(get('Удалить'));
+    await click(get('Удалить'));await click(get('Отмена'));
+    assert(!calls.some(c=>c[0]==='deleteLink'));
+    await click(get('Удалить'));await click(get('Подтвердить'));
     assert.deepEqual(calls.find(c=>c[0]==='deleteLink'),['deleteLink',1,'list1']);
     await click(find('xs-more'));
     assert(calls.some(c=>c[0]==='healthSettings'));ui.hideModal();
@@ -132,7 +136,7 @@ async function run(){
     await click(visible(modal).find(n=>n.tag==='button'&&allText(n)==='Установить'));
     assert.equal(calls.filter(c=>c[0]==='upgrade').length,1);
     global.confirm=()=>true;
-    await click(get('Главное'));await click(find('xs-power'));
+    await click(get('Главное'));await click(find('xs-power'));await click(get('Подтвердить'));
     assert(calls.some(c=>c[0]==='control'&&c[1]==='disable'));
     console.log('Dashboard actions OK');
 }

@@ -8,7 +8,8 @@ CONF=/etc/xray-smart/config.json
 say() { printf '%s\n' "$*"; printf '%s backup: %s\n' "$(date '+%F %T')" "$*" >> "$ROOT/manager.log"; }
 export_backup() {
     output=${1:--}
-    [ -s "$ROOT/links.txt" ] || return 1
+    [ -f "$ROOT/links.txt" ] || return 1
+    [ -s "$ROOT/links.txt" ] || [ ! -f "$ROOT/enabled" ] || return 1
     [ ! -d /tmp/xray-smart-restore.lock ] && [ ! -d /tmp/xray-smart-update.lock ] || { say 'Дождись завершения операции.' >&2; return 1; }
     [ "$output" = - ] || { echo 'Экспорт доступен только в стандартный вывод. Сохрани файл на ПК.' >&2; return 2; }
     enabled=false
@@ -45,7 +46,8 @@ restore_backup() {
     limit=2097152
     [ -s "$source" ] && [ "$(wc -c < "$source")" -le "$limit" ] || { say 'Бэкап пустой или превышает допустимый размер.'; return 1; }
     jq -e 'type=="object" and .format=="xray-smart-backup" and (.version==1 or .version==2 or .version==3) and
-        (.settings.enabled|type=="boolean") and (.links|type=="array" and length>=1 and length<=64 and all(.[];
+        (.settings.enabled|type=="boolean") and ((.links|length)>0 or (.settings.enabled==false and (.profile // [])==[] and .subscription==null and .saved_subscription==null and (.manual_links // [])==[] and (.manual_json // [])==[])) and
+        (.links|type=="array" and length<=64 and all(.[];
         type=="string" and length<=2048 and startswith("vless://") and (contains("\n")|not) and (contains("\r")|not)))' "$source" >/dev/null || return 1
     [ ! -d /tmp/xray-smart-update.lock ] && [ ! -d /tmp/xray-smart-core.lock ] || { say 'Дождись текущего обновления.'; return 1; }
     mkdir /tmp/xray-smart-restore.lock 2>/dev/null || { say 'Восстановление уже идёт.'; return 1; }
@@ -54,28 +56,31 @@ restore_backup() {
     finish() {
         result=$?
         trap - EXIT HUP INT TERM
-        if [ "$changed" = yes ] && [ "$success" != yes ]; then
+        set +e
+        recover=no
+        if [ "$changed" = yes ] && [ "$success" != yes ];then
             smart_detach
-            for name in import-seed profile.json subscription.json saved-subscription.json manual-links.txt manual-json.json dns.json health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
-                if [ -f "$work/old/$name" ]; then cp -p "$work/old/$name" "$ROOT/$name"; else rm -f "$ROOT/$name"; fi
-            done
-            if [ -f "$work/config.json" ]; then cp -p "$work/config.json" "$CONF"; else rm -f "$CONF"; fi
-            if [ -f "$ROOT/enabled" ];then
-                /etc/init.d/xray-smart enable || true
-                XS_RELOAD=1 /etc/init.d/xray-smart restart >/dev/null 2>&1 || true
+            if smart_import_recover;then
+                if [ -f "$ROOT/enabled" ];then
+                    /etc/init.d/xray-smart enable
+                    XS_RELOAD=1 /etc/init.d/xray-smart restart && smart_wait && recover=yes
+                else
+                    /etc/init.d/xray-smart stop
+                    /etc/init.d/xray-smart disable
+                fi
             else
-                /etc/init.d/xray-smart stop || true
-                /etc/init.d/xray-smart disable || true
+                echo 'Откат импорта не завершён. Проверь свободное место.' > "$ROOT/restore-status"
             fi
-            if [ -f "$ROOT/enabled" ] && smart_wait && sh "$SYSTEM/installer.sh" check-nodes; then
-                rm -f "$ROOT/degraded"; sh "$ROOT/firewall.sh" || true
-            fi
-            echo 'Восстановление не завершилось. Прежние настройки возвращены.' > "$ROOT/restore-status"
         fi
-        rm -rf "$work"; rmdir /tmp/xray-smart-restore.lock 2>/dev/null || true
+        rm -rf "$work" "$ROOT/.restore-prep"
+        rm -f /tmp/xray-smart-restore.lock/owner.$$
+        rmdir /tmp/xray-smart-restore.lock 2>/dev/null
+        if [ "$recover" = yes ];then sh "$SYSTEM/installer.sh" check-nodes;fi
         exit "$result"
     }
     trap finish EXIT
+    touch /tmp/xray-smart-restore.lock/owner.$$
+    [ ! -d "$ROOT/.restore-pending" ] || return 1
     trap 'exit 1' HUP INT TERM
     jq -ce '.dns // {} | select(type=="object" and (tostring|length)<=6144)' "$source" > "$work/dns.json"
     export XRAY_DNS_FILE="$work/dns.json"
@@ -87,17 +92,17 @@ restore_backup() {
     jq '.health_settings // {}' "$source" > "$work/health-input.json"
     ucode "$SYSTEM/health-settings.uc" validate "$work/health-input.json" "$work/health-settings.json"
     enabled=$(jq -r '.settings.enabled' "$source")
-    mkdir -p "$work/old" "$ROOT/geo"
-    for name in import-seed profile.json subscription.json saved-subscription.json manual-links.txt manual-json.json dns.json health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy; do
-        [ ! -f "$ROOT/$name" ] || cp -p "$ROOT/$name" "$work/old/$name"
-    done
-    [ ! -f "$CONF" ] || cp -p "$CONF" "$work/config.json"
+    mkdir -p "$ROOT/geo"
     # Validate all sources before acquiring missing assets or changing service state.
     mixed=''
     if jq -e '.profile[0].manualJSON==true' "$source" >/dev/null;then mixed=mixed;fi
     ucode "$SYSTEM/routes.uc" categories "$work/routes.json" "$work/categories.json" "$mixed"
     jq -c 'if .subscription!=null and ((.profile // [])==[]) then [{defaultSlot:1,strategy:"AsIs"}] else .profile // [] end' "$source" > "$work/profile.json"
-    XRAY_PROFILE_FILE=$work/profile.json sh "$SYSTEM/installer.sh" candidate "$work/links.txt" "$work/routes.json" "$ROOT/geo/" "$work/bootstrap.json" no
+    if [ -s "$work/links.txt" ];then
+        XRAY_PROFILE_FILE=$work/profile.json sh "$SYSTEM/installer.sh" candidate "$work/links.txt" "$work/routes.json" "$ROOT/geo/" "$work/bootstrap.json" no
+    else
+        XS_DNS="$(cat "$work/dns.json")" jq -n --argjson profile '[[]]' --argjson count 0 -f "$SYSTEM/profile.jq" >/dev/null
+    fi
     jq -ce '
         def clean: type=="string" and (explode|all(.[];.>=32 and .!=127));
         def field: clean and length<=80 and (explode|all(.[];.<=126 and .!=34 and .!=92));
@@ -154,6 +159,7 @@ restore_backup() {
     fi
     smart_profile_categories "$work/profile.json" "$saved_rules" > "$work/needed"
     for kind in geosite geoip; do
+        [ -s "$work/links.txt" ] || break
         jq -c --arg k "$kind" --slurpfile p "$work/needed" '[(.[$k][],$p[0][$k][])|ascii_upcase]|unique' "$work/categories.json" > "$work/wanted.json"
         [ "$(jq length "$work/wanted.json")" -gt 0 ] || continue
         if [ -s "$ROOT/geo/$kind.dat" ] && ucode "$SYSTEM/geo-compact.uc" "$ROOT/geo/$kind.dat" /dev/null "$work/wanted.json" "$work/catalog.json" >/dev/null 2>&1;then continue;fi
@@ -165,7 +171,24 @@ restore_backup() {
         }
         break
     done
-    XRAY_LOCATION_ASSET="$ROOT/geo" /usr/bin/xray run -test -c "$work/bootstrap.json"
+    if [ -s "$work/links.txt" ];then
+        XRAY_LOCATION_ASSET="$ROOT/geo" /usr/bin/xray run -test -c "$work/bootstrap.json"
+    fi
+    rm -rf "$ROOT/.restore-prep" "$ROOT/.restore-done"
+    mkdir -m 700 "$ROOT/.restore-prep"
+    for name in $smart_import_files;do
+        [ ! -f "$ROOT/$name" ] || cp -p "$ROOT/$name" "$ROOT/.restore-prep/$name"
+    done
+    # Keep room to replay the largest old file, even if a later write fails.
+    available=$(df -Pk "$ROOT" | awk 'END{print $4+0}')
+    reserve=$(du -sk "$ROOT/.restore-prep" | awk '{print $1+0}')
+    required=$(du -sk "$work" | awk '{print $1+0}')
+    [ "$available" -gt $((reserve+required+128)) ] || { say 'Не хватает места для импорта с откатом.';return 1; }
+    touch "$ROOT/.restore-prep/ready"
+    smart_storage_ready || return 1
+    sync
+    mv "$ROOT/.restore-prep" "$ROOT/.restore-pending"
+    sync
     changed=yes
     smart_detach
     cp "$work/dns.json" "$ROOT/dns.json"
@@ -182,7 +205,7 @@ restore_backup() {
     cp "$work/routes.json" "$ROOT/routes.json"
     cp "$work/categories.json" "$ROOT/categories.json"
     rm -f "$ROOT/pending-routes.json" "/tmp/xray-smart-healthy" /tmp/xray-smart-node-probe-*
-    cp "$work/bootstrap.json" "$CONF"
+    if [ -s "$work/links.txt" ];then cp "$work/bootstrap.json" "$CONF";else rm -f "$CONF";fi
     if [ "$enabled" = true ]; then
         touch "$ROOT/enabled" "$ROOT/degraded"
         /etc/init.d/xray-smart enable
@@ -193,6 +216,7 @@ restore_backup() {
         /etc/init.d/xray-smart stop
         /etc/init.d/xray-smart disable
     fi
+    smart_import_commit || return 1
     success=yes
     echo 'Бэкап восстановлен: ключи, три группы маршрутов и состояние сервиса.' > "$ROOT/restore-status"
     say 'Копия Xray Smart восстановлена.'

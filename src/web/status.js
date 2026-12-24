@@ -3,7 +3,7 @@
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='20261224-v64';
+var UI_VERSION='v1.0.0';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index','expected']);
@@ -80,7 +80,7 @@ return view.extend({
             if(btn.disabled||btn.hidden||latest.busy||updatePending)return;
             var gh=latest.github||{},digest=gh.digest;
             var note=['Установить '+gh.version+'? Сохраним копию настроек и сверим SHA-256. Может потребоваться повторный вход в LuCI.',
-                'Обновить ядро Xray из репозиториев OpenWrt? Служба перезапустится.',
+                latest.core_repair?'Установить доступную версию xray-core через apk? При отсутствии обновления будет запрошена переустановка. Служба может перезапуститься.':'Обновить ядро Xray из репозиториев OpenWrt? Служба перезапустится.',
                 'Применить новые базы DAT? Служба может перезапуститься.'][i];
             var accept=E('button',{type:'button',class:'btn cbi-button-action',click:function(){
                 if(accept.disabled)return;
@@ -149,8 +149,8 @@ return view.extend({
             E('button',{class:'btn',click:function(){reset(0);}},'Показать с начала'),
             E('button',{class:'btn',click:function(){box.scrollTop=box.scrollHeight;}},'К последним строкам'),
             E('button',{class:'btn',click:function(){download('xray-'+kind+'.log',box.textContent);}},'Скачать показанное'),
-            E('button',{class:'btn cbi-button-negative',click:function(){
-                if(!window.confirm('Удалить содержимое журнала «'+title+'»?'))return;
+            E('button',{class:'btn cbi-button-negative',click:async function(){
+                if(!await ask('Удалить содержимое журнала «'+title+'»?'))return;
                 var wasPaused=paused;paused=true;epoch++;
                 clearLog(kind).then(function(r){if(r.ok)reset(0);else notify(r);}).finally(function(){paused=wasPaused;});
             }},'Очистить журнал'),
@@ -158,9 +158,25 @@ return view.extend({
         ])]);
         tick();
     }
+    // A native dialog preserves an already open LuCI log or key editor underneath it.
+    function ask(text){
+        return new Promise(function(resolve){
+            var box=E('dialog',{class:'xs xs-dialog',style:'width:min(420px,92vw);border:1px solid #405064;margin:auto;max-height:85vh;overflow:auto'});
+            function finish(ok){box.remove();resolve(ok);}
+            box.append(E('strong',{},'Подтверждение'),E('p',{},document.createTextNode(text)),
+                E('div',{class:'xs-row'},[
+                    E('button',{type:'button',class:'btn',click:function(){finish(false);}},'Отмена'),
+                    E('button',{type:'button',class:'btn cbi-button-action',click:function(){finish(true);}},'Подтвердить')
+                ]));
+            box.addEventListener('cancel',function(e){e.preventDefault();finish(false);});
+            document.body.appendChild(box);
+            if(typeof box.showModal==='function')box.showModal();
+            else{box.setAttribute('open','');box.setAttribute('style','position:fixed;inset:0;z-index:100000;margin:auto;width:min(420px,92vw);height:fit-content');}
+        });
+    }
     function logButton(kind,title){return E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){openLog(kind,title);}},title);}
     function result(p,refreshData){return p.then(function(r){if(!r.ok)notify(r);if(r.ok){reloadAfter=refreshData;wasBusy=true;}else{afterAction=null;}return refresh();}).catch(function(e){notify({ok:false,message:String(e)});});}
-    function button(label,action,confirmation){return E('button',{class:'btn cbi-button',click:function(){if(latest.busy)return;if(!confirmation||window.confirm(confirmation)){afterAction=action;result(controlCall(action),action==='reset-settings');}}},label);}
+    function button(label,action,confirmation){return E('button',{class:'btn cbi-button',click:async function(){if(latest.busy)return;if(!confirmation||await ask(confirmation)){afterAction=action;result(controlCall(action),action==='reset-settings');}}},label);}
     function setStatus(s){
         latest=s;statusOffline=false;
         switcher.hidden=!!s.subscription||!!s.manualJSON;
@@ -178,7 +194,8 @@ return view.extend({
         githubText.textContent=(gh.message||'Проверка GitHub в 03:00 МСК')+(gh.checked?' · '+new Date(gh.checked).toLocaleString('ru-RU'):'');
         versions.textContent='Smart '+UI_VERSION+'   ·   '+((s.core||'Xray').split(' (')[0]);
         updateControls(s);
-        coreInfo.textContent=s.core_offer?'Есть обновление':s.core_checked?'Обновлений нет':'Проверка в 03:00 МСК';
+        coreInstall.textContent=s.core_repair?'Восстановить пакет':'Установить обновление';
+        coreInfo.textContent=s.core_repair?'После отката требуется сверка с apk':s.core_offer?'Есть обновление':s.core_checked?'Обновлений нет':'Проверка в 03:00 МСК';
         datInfo.textContent=s.dat_phase || (s.dat_check==='available'?((s.nodes||[]).length?'Есть изменения':'Добавь ключ для установки'):s.dat_check==='current'?'Базы актуальны':'Автообновление в 03:00 МСК')+(s.last_update?' · '+s.last_update:'');
         overview(s);dnsLabel();
         Object.keys(selectButtons).forEach(function(k){
@@ -293,16 +310,16 @@ return view.extend({
                 replace.hidden=input.hidden;
             }},'Показать ключ');
             var replace=E('button',{class:'btn cbi-button-action',hidden:true,click:function(){result(setLink(i+1,input.value),'links');}},'Заменить');
-            selectButtons[i+1]=E('button',{class:'btn cbi-button-action',style:'margin:0 8px 6px 0',click:function(){
+            selectButtons[i+1]=E('button',{class:'btn cbi-button-action',style:'margin:0 8px 6px 0',click:async function(){
                 if(selectButtons[i+1].disabled)return;
                 if(!input.hidden&&input.value!==v){notify({ok:false,message:'Сначала сохрани изменение ключа.'});return;}
                 if(parked){sendJSON({action:'sub-manual',target:i+1});return;}
                 var node=(latest.nodes||[]).find(function(n){return n.index===i+1;});
-                if(node&&node.pause&&!window.confirm('Проверить ключ №'+(i+1)+' и снять паузу после успешного переключения?'))return;
+                if(node&&node.pause&&!await ask('Проверить ключ №'+(i+1)+' и снять паузу после успешного переключения?'))return;
                 selectButtons[i+1].disabled=true;afterAction='select-link';result(selectLink(i+1));
             }},'Включить этот ключ');
-            metrics[i+1]=E('div',{},parked?'Сохранён':'Ожидаю статистику…');
-            var remove=E('button',{class:'btn cbi-button-negative',click:function(){if(latest.busy||remove.disabled||!window.confirm('Удалить ключ '+(i+1)+'?'))return;
+            metrics[i+1]=E('div',{},parked?'Сохранён':'Ожидаю проверку…');
+            var remove=E('button',{class:'btn cbi-button-negative',click:async function(){if(latest.busy||remove.disabled||!await ask('Удалить ключ '+(i+1)+'?'))return;
                 remove.disabled=true;
                 result(deleteLink(i+1,revision),'links').finally(function(){remove.disabled=false;});}},'Удалить');
             remove.disabled=!parked&&values.length<=1;
@@ -322,7 +339,7 @@ return view.extend({
                 E('button',{class:'btn',click:function(){renameJSON(item);}},'Переименовать'),
                 E('div',{},'Узлов VLESS · '+item.count),
                 E('button',{class:'btn cbi-button-action',disabled:active,click:function(){sendJSON({action:'sub-json-use',name:item.name});}},active?'Активный ключ':'Включить этот ключ'),
-                E('button',{class:'btn cbi-button-negative',disabled:active,click:function(){if(window.confirm('Удалить ключ «'+item.name+'»?'))sendJSON({action:'sub-json-delete',name:item.name});}},'Удалить')
+                E('button',{class:'btn cbi-button-negative',disabled:active,click:async function(){if(await ask('Удалить ключ «'+item.name+'»?'))sendJSON({action:'sub-json-delete',name:item.name});}},'Удалить')
             ]));
         });
     }
@@ -330,7 +347,7 @@ return view.extend({
     var subRead=call('subscription'),subSend=call('subscriptionAction',['data']);
     var subPane=E('section'),subURL=E('input',{type:'url',autocomplete:'off',autocapitalize:'off',autocorrect:'off','data-lpignore':'true','data-1p-ignore':'true','data-bwignore':'true',spellcheck:false,placeholder:'https://…',style:'flex:1 1 240px'}),
         subSelect=E('select',{style:'width:100%'}),subMessage=E('p'),subActions=E('div'),subChoice=E('div'),hasManual=false,subActive=false,linked=false,sourceURL='';
-    function subRun(action){
+    async function subRun(action){
         if(latest.busy)return;
         var payload={action:action};
         if(action==='sub-list'||action==='sub-apply'||action==='sub-import'){
@@ -373,14 +390,14 @@ return view.extend({
                 if(sourceURL!==payload.url||!subSelect.value){notify({ok:false,message:'Загрузите список заново и выберите подключение.'});return;}
                 var chosen=subSelect.options&&subSelect.options[subSelect.selectedIndex];
                 if(chosen&&chosen.problem){describeChoice();return;}
-                if(extracting&&chosen&&chosen.skipped&&!window.confirm('Несовместимых узлов '+chosen.skipped+'. Продолжить только с доступными VLESS?'))return;
+                if(extracting&&chosen&&chosen.skipped&&!await ask('Несовместимых узлов '+chosen.skipped+'. Продолжить только с доступными VLESS?'))return;
                 if(!extracting&&chosen&&chosen.entries.length){
                     if(!lanEntry.value){notify({ok:false,message:'Выбери вход профиля для LAN.'});return;}
                     payload.lanEntry=lanEntry.value;
                 }
                 payload.name=subSelect.value;
 
-                if(action==='sub-import'&&(subActive||jsonActive?hasManual:(latest.nodes||[]).length)&&!window.confirm('Заменить ручной список всеми ключами выбранного подключения?'))return;
+                if(action==='sub-import'&&(subActive||jsonActive?hasManual:(latest.nodes||[]).length)&&!await ask('Заменить ручной список всеми ключами выбранного подключения?'))return;
 
             }
         }
@@ -388,8 +405,8 @@ return view.extend({
             if(!jsonActive)sendJSON({action:'sub-json-use',name:jsonKeys[0].name});
             return;
         }
-        if(action==='sub-manual'&&!hasManual&&!window.confirm('Ручной список пуст. Скопировать в него текущие узлы без правил профиля?'))return;
-        if(action==='sub-forget'&&!window.confirm('Удалить сохранённую подписку?'))return;
+        if(action==='sub-manual'&&!hasManual&&!await ask('Ручной список пуст. Скопировать в него текущие узлы без правил профиля?'))return;
+        if(action==='sub-forget'&&!await ask('Удалить сохранённую подписку?'))return;
         afterAction=action;subMessage.textContent='Выполняется…';result(subSend(JSON.stringify(payload)));
     }
     function subBtn(text,action){return E('button',{class:'btn',click:function(){subRun(action);}},text);}
@@ -604,11 +621,11 @@ return view.extend({
             var text=connectionName(x.name,'Профиль'),match=text.match(/^[\u{1F1E6}-\u{1F1FF}]{2}/u);
             var icon=match?match[0]:'✧';
             if(match&&text.slice(icon.length).trim())text=text.slice(icon.length).trim();
-            var pick=E('button',{class:'xs-profile','aria-pressed':String(active),click:function(){
+            var pick=E('button',{class:'xs-profile','aria-pressed':String(active),click:async function(){
                 if(latest.busy)return;
                 if(!linked){notify({ok:false,message:'Для переключения добавь ссылку подписки.'});return;}
                 if(subURL.value.trim()||agentEdited||Object.keys(deviceInputs).some(function(k){return deviceInputs[k].edited;})){
-                    if(!window.confirm('Отменить правки и выбрать профиль сохранённой подписки?'))return;
+                    if(!await ask('Отменить правки и выбрать профиль сохранённой подписки?'))return;
                 }
                 showSource('subscription');
                 subSelect.value=x.name;describeChoice();
@@ -759,9 +776,9 @@ return view.extend({
     var save=E('button',{class:'btn cbi-button-action',style:'margin:12px 0',click:function(){
         try{result(saveRoutes(JSON.stringify(collect())),'routes');}catch(e){notify({ok:false,message:e.message});}
     }},'Сохранить маршруты');
-    var upload=E('input',{type:'file',accept:'.json,application/json',style:'display:none',change:function(){
+    var upload=E('input',{type:'file',accept:'.json,application/json',style:'display:none',change:async function(){
         var f=upload.files&&upload.files[0];if(!f)return;
-        if(!window.confirm('Используй только свою копию. Заменить настройки, ключи и подписку и восстановить состояние службы? Недостающие DAT загрузятся из сети. Сначала сохрани текущие настройки.')){upload.value='';return;}
+        if(!await ask('Используй только свою копию. Заменить настройки, ключи и подписку и восстановить состояние службы? Недостающие DAT загрузятся из сети. Сначала сохрани текущие настройки.')){upload.value='';return;}
         if(!f.size||f.size>2097152){notify({ok:false,message:'Выбери непустую копию до 2 МиБ.'});upload.value='';return;}
         afterAction='import-backup';
         result(f.arrayBuffer().then(importBackup),true);upload.value='';
@@ -831,7 +848,7 @@ return view.extend({
     }).catch(function(e){notify({ok:false,message:String(e)});});}
 
 
-    var backupDownload=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){if(!window.confirm('Копия содержит открытые ключи, ссылку подписки, User-Agent и данные устройства. Никому её не отправляй. Сохранить на этом устройстве?'))return;exportBackup().catch(function(e){return {ok:false,message:String(e)};}).then(function(r){if(r.ok)download('xray-smart-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json',r.backup);else notify(r);});}},'Экспорт копии');
+    var backupDownload=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:async function(){if(!await ask('Копия содержит открытые ключи, ссылку подписки, User-Agent и данные устройства. Никому её не отправляй. Сохранить на этом устройстве?'))return;exportBackup().catch(function(e){return {ok:false,message:String(e)};}).then(function(r){if(r.ok)download('xray-smart-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json',r.backup);else notify(r);});}},'Экспорт копии');
     var backupUpload=E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){upload.click();}},'Импорт копии');
 
     var css=E('style',{},`
@@ -975,10 +992,10 @@ return view.extend({
     var nav=E('div',{class:'xs-nav'}),body=E('div'),tabs=[],activeTab=0;
     var heading=E('strong'),sourceName=E('div',{class:'xs-muted'}),lanState=E('span'),clock=E('span'),routeName=E('strong');
     var nodeNames=[],clockStart=0,clockBase=0;
-    var power=E('button',{class:'xs-power',type:'button',click:function(){
+    var power=E('button',{class:'xs-power',type:'button',click:async function(){
         if(latest.busy||power.disabled)return;
         var action=latest.enabled?'disable':'enable';
-        if(action==='disable'&&!window.confirm('Отключить Xray Smart? Трафик LAN пойдёт напрямую.'))return;
+        if(action==='disable'&&!await ask('Отключить Xray Smart? Трафик LAN пойдёт напрямую.'))return;
         power.disabled=true;afterAction=action;result(controlCall(action));
     }},[E('span')]);
     var hero=E('section',{class:'xs-hero'},[
@@ -1063,7 +1080,7 @@ return view.extend({
         row('Экспорт копии','Все настройки, ключи и подписка на ПК',backupDownload),
         row('Импорт копии','Восстановить настройки из файла на ПК',backupUpload),upload]);
     var danger=E('section',{class:'xs-danger'},[E('h3',{},'Сброс и удаление'),
-        row('Сброс настроек','Удалить ключи, маршруты и исключения',button('Сбросить все настройки','reset-settings','Выключить службу, удалить ключи и подписку, сбросить маршруты, исключения и проверки? Сначала сделай экспорт копии. LAN пойдёт напрямую.')),
+        row('Сброс настроек','Удалить настройки и локальный автобэкап',button('Сбросить все настройки','reset-settings','Выключить службу, удалить ключи, автобэкап и подписку, сбросить маршруты, исключения и проверки? Сначала сделай экспорт копии. LAN пойдёт напрямую.')),
         row('Удаление панели','Удалить Xray Smart и его настройки',button('Удалить Xray Smart','uninstall','Удалить Xray Smart, настройки и локальный автобэкап? Сначала скачай бэкап на ПК.'))]);
     renderDevices();
     var pendingDNS;

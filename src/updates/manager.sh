@@ -33,8 +33,9 @@ if [ "$mode" = daily ]; then
 fi
 for other in update restore core; do [ ! -d "/tmp/xray-smart-$other.lock" ] || exit 1; done
 mkdir "$lock" 2>/dev/null || exit 1
+touch "$lock/owner.$$" || { rmdir "$lock"; exit 1; }
 work=''
-trap 'rm -rf "$work";rmdir "$lock" 2>/dev/null || true' EXIT
+trap 'rm -rf "$work";rm -f "$lock/owner.$$"; rmdir "$lock" 2>/dev/null || true' EXIT
 trap 'exit 1' INT TERM HUP
 work=$(mktemp -d /tmp/xray-smart-github.XXXXXX)
 digest=''

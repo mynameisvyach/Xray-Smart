@@ -7,8 +7,9 @@ case "$action" in
     sub-json|sub-json-use|sub-json-rename|sub-json-delete|sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use|set-dns|set-health-settings|set-exclusions|set-routes|import-backup|add-link|set-link|delete-link) ;;
     *) rmdir /tmp/xray-smart-web-job.lock 2>/dev/null; exit 2 ;;
 esac
-trap 'rm -f /tmp/xray-smart-web-payload; rmdir /tmp/xray-smart-web-job.lock 2>/dev/null || true' EXIT
+trap 'rm -f /tmp/xray-smart-web-payload /tmp/xray-smart-web-job.lock/owner.$$; rmdir /tmp/xray-smart-web-job.lock 2>/dev/null || true' EXIT
 trap 'exit 1' HUP INT TERM
+touch /tmp/xray-smart-web-job.lock/owner.$$ || exit 1
 printf '\n--- %s · %s ---\n' "$(date -Iseconds)" "$action"
 printf 'Выполняется: %s\n' "$action" > /tmp/xray-smart-job-status
 case "$action" in

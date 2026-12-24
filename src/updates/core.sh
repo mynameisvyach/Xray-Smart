@@ -10,7 +10,8 @@ LOCK=/tmp/xray-smart-core.lock
 log() { printf '%s\n' "$*" > "$ROOT/core-update-message"; printf '%s\n' "$*"; printf '%s core: %s\n' "$(date '+%F %T')" "$*" >> "$ROOT/manager.log"; }
 [ ! -d /tmp/xray-smart-update.lock ] && [ ! -d /tmp/xray-smart-restore.lock ] || { log 'Дождись операции с базами или бэкапом.'; exit 1; }
 mkdir "$LOCK" 2>/dev/null || { log 'Операция с ядром уже идёт.'; exit 1; }
-work=$(mktemp -d /tmp/xray-smart-core.XXXXXX) || { rmdir "$LOCK"; exit 1; }
+touch "$LOCK/owner.$$" || { rmdir "$LOCK"; exit 1; }
+work=$(mktemp -d /tmp/xray-smart-core.XXXXXX) || { rm -f "$LOCK/owner.$$"; rmdir "$LOCK"; exit 1; }
 changed=no; success=no
 cleanup() {
     code=$?
@@ -21,7 +22,9 @@ cleanup() {
         if cmp -s "$work/xray.old" /usr/bin/xray;then
             : # No replacement, keep the running process.
         elif cp -p "$work/xray.old" /usr/bin/xray.rollback && mv -f /usr/bin/xray.rollback /usr/bin/xray;then
-            log 'Обновление не завершено. Возвращён прежний бинарник. Версия в apk может отличаться.'
+            touch "$ROOT/core-repair"
+            log 'Ядро возвращено. Для согласования с apk нажми «Восстановить пакет».'
+
             if [ -f "$ROOT/enabled" ];then
                 XS_RELOAD=1 /etc/init.d/xray-smart restart >/dev/null 2>&1 && smart_wait ||
                     log 'Прежний бинарник восстановлен, запуск службы не подтверждён. Открой диагностику.'
@@ -31,7 +34,7 @@ cleanup() {
             log 'Ошибка отката ядра. Проверь свободное место и журнал управления.'
         fi
     fi
-    rm -rf "$work"; rmdir "$LOCK" 2>/dev/null || true
+    rm -rf "$work"; rm -f "$LOCK/owner.$$"; rmdir "$LOCK" 2>/dev/null || true
     if [ "$changed" = yes ] && [ -f "$ROOT/enabled" ] && smart_running; then XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh" >/dev/null 2>&1 || true; fi
     exit "$code"
 }
@@ -65,13 +68,21 @@ cat "$work/apk.log"
 read_status || { log 'Не удалось определить установленную и доступную версии Xray.';exit 1; }
 printf '%s\n' "$installed" "$policy"
 [ "${1:-check}" = update ] || exit 0
-[ "$available" = true ] || { log 'В подключённых репозиториях более новой версии нет.'; exit 0; }
+verb=upgrade
+if [ "$available" != true ];then
+    [ -f "$ROOT/core-repair" ] || { log 'В подключённых репозиториях более новой версии нет.'; exit 0; }
+    verb=fix
+fi
 progress '2/4 · Проверяю план обновления xray-core'
 set -- xray-core
-if apk upgrade --help 2>&1 | grep -q -- '--preupgrade\[';then set -- --no-preupgrade "$@";fi
-apk upgrade --simulate "$@" > "$work/apk.log" 2>&1 || apk_error 'apk отклонил план обновления ядра. Подробности в журнале управления.'
+if [ "$verb" = upgrade ] && apk upgrade --help 2>&1 | grep -q -- '--preupgrade\[';then set -- --no-preupgrade "$@";fi
+apk "$verb" --simulate "$@" > "$work/apk.log" 2>&1 || apk_error 'apk отклонил план обновления ядра. Подробности в журнале управления.'
 cat "$work/apk.log"
-if grep -E '^\([0-9]+/[0-9]+\)' "$work/apk.log" | grep -Ev ' Upgrading xray-core ' >/dev/null;then
+if [ "$verb" = fix ] && ! grep -Eq '^\([0-9]+/[0-9]+\) Reinstalling xray-core ' "$work/apk.log";then
+    log 'apk не подтвердил переустановку xray-core. Проверь доступность исходного пакета.'
+    exit 1
+fi
+if grep -E '^\([0-9]+/[0-9]+\)' "$work/apk.log" | grep -Ev ' (Upgrading|Reinstalling) xray-core ' >/dev/null;then
     log 'План apk затрагивает другие пакеты. Обновление остановлено до изменения системы.'
     exit 1
 fi
@@ -86,7 +97,7 @@ for via in $(smart_ports);do
         proxy=http://127.0.0.1:$via
         export HTTP_PROXY=$proxy HTTPS_PROXY=$proxy http_proxy=$proxy https_proxy=$proxy
     fi
-    if apk upgrade "$@" > "$work/apk.log" 2>&1;then done_apk=yes;break;fi
+    if apk "$verb" "$@" > "$work/apk.log" 2>&1;then done_apk=yes;break;fi
     grep -Eiq 'signature|untrusted|no space left|checksum|integrity' "$work/apk.log" && break
     grep -Eiq 'fetch|download|network|timeout|timed out|connect|temporary error|resolve|unreachable' "$work/apk.log" || break
     cmp -s "$work/xray.old" /usr/bin/xray || break
@@ -96,9 +107,11 @@ done
 [ "$done_apk" = yes ] || apk_error 'apk не смог обновить Xray. Подробности в журнале управления.'
 cat "$work/apk.log"
 if cmp -s "$work/xray.old" /usr/bin/xray;then
+    [ "$verb" != fix ] || { log 'После переустановки файл не изменился. Сверка пакета не подтверждена.';exit 1; }
     changed=no
     read_status || { log 'Не удалось подтвердить обновление в apk.';exit 1; }
     [ "$available" = false ] || { log 'apk оставил прежнее ядро. Проверь ограничения версии и приоритет репозиториев.';exit 1; }
+    rm -f "$ROOT/core-repair"
     log 'Обновлена ревизия пакета. Бинарник не изменился, перезапуск не нужен.'
     exit 0
 fi
@@ -111,5 +124,6 @@ if [ -f "$ROOT/enabled" ]; then
     smart_wait && sleep 1 && smart_running || { log 'Ядро не запустилось с текущим конфигом.'; exit 1; }
 fi
 success=yes
+rm -f "$ROOT/core-repair" "$ROOT/core-status.json"
 read_status || { log 'Ядро установлено. Нажми «Проверить» для повторного чтения версии.'; exit 0; }
 log "Обновление завершено: $installed"

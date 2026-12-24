@@ -3,8 +3,11 @@ START=99
 STOP=9
 USE_PROCD=1
 start_service() {
-    [ -f /etc/xray-smart/enabled ] || return 0
     . /usr/libexec/xray-smart/runtime.sh
+    if [ ! -d /tmp/xray-smart-restore.lock ] && [ -d /etc/xray-smart/.restore-pending ];then
+        smart_import_recover || { logger -t xray-smart 'Import rollback failed';return 1; }
+    fi
+    [ -f /etc/xray-smart/enabled ] || return 0
     if [ ! -d /tmp/xray-smart-update.lock ];then
         smart_geo_recover || { logger -t xray-smart 'DAT rollback failed';return 1; }
     fi

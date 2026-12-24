@@ -260,3 +260,73 @@ smart_profile_categories() {
         if any(.[];(.v|length>0 and length<=80 and (explode|all(.[];(.>=97 and .<=122) or (.>=48 and .<=57) or .==95 or .==33 or .==45))|not)) then error("invalid DAT name")
         else {geosite:([.[]|select(.k=="geosite")|.v]|unique),geoip:([.[]|select(.k=="geoip")|.v]|unique)} end' "$@"
 }
+
+# Only reclaim abandoned operations. An old directory alone is not proof of failure.
+smart_reap_jobs() (
+    for kind in manager-update core update restore web-job;do
+        dir=/tmp/xray-smart-$kind.lock
+        [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+        for marker in "$dir"/owner.*;do
+            if [ -f "$marker" ];then
+                pid=${marker##*.}
+                case "$pid" in ''|*[!0-9]*) continue 2;;esac
+                [ ! -d "/proc/$pid" ] || continue 2
+            else
+                # Older scripts have no PID. Allow for RPC startup and old installers.
+                born=$(stat -c %Y "$dir" 2>/dev/null) || continue 2
+                [ $(($(date +%s)-born)) -ge 180 ] || continue 2
+            fi
+            # A child may still be completing a write after its parent exits.
+            for process in /proc/[0-9]*/cmdline;do
+                if [ -r "${process%/*}/comm" ];then
+                    read -r command_name < "${process%/*}/comm" || continue
+                    case "$command_name" in sh|ash|busybox|dash|bash|*.sh|xray-smart*) ;; *) continue;;esac
+                fi
+                [ -r "$process" ] || continue
+                args=$(tr '\000' ' ' < "$process" 2>/dev/null) || continue
+                case "$args" in
+                    *'/usr/libexec/xray-smart/'*'.sh '*)
+                        case "$args" in *'/health.sh watchdog '*|*'/log-watch.sh '*|*'/status.sh '*) continue;;esac
+                        continue 3;;
+                    *'/tmp/xray-smart-runner.'*|*'/tmp/xray-smart-github.'*|*'/install.sh '*) continue 3;;
+                esac
+            done
+            [ ! -f "$marker" ] || rm "$marker" 2>/dev/null || continue 2
+            if [ "$kind" = web-job ];then rm -f /tmp/xray-smart-web-payload;fi
+            if rmdir "$dir" 2>/dev/null;then
+                echo "$(date -Iseconds) · снята прерванная операция $kind" >> /tmp/xray-smart-manager.log
+                if [ "$kind" = web-job ];then
+                    echo 'Ошибка: операция была прервана. Проверь состояние службы.' > /tmp/xray-smart-job-status
+                fi
+            fi
+            break
+        done
+    done
+)
+
+# Import rollback data resides on the same filesystem as the live settings.
+smart_import_files='import-seed profile.json subscription.json saved-subscription.json manual-links.txt manual-json.json dns.json health-settings.json exclusions.json links.txt routes.json pending-routes.json categories.json enabled degraded healthy config.json'
+smart_import_commit() (
+    root=/etc/xray-smart
+    sync
+    mv "$root/.restore-pending" "$root/.restore-done" || return 1
+    sync
+    rm -rf "$root/.restore-done" || true
+)
+smart_import_recover() (
+    root=/etc/xray-smart
+    old=$root/.restore-pending
+    [ ! -L "$old" ] || return 1
+    rm -rf "$root/.restore-done" "$root/.restore-prep" || return 1
+    [ -d "$old" ] || return 0
+    [ -f "$old/ready" ] || return 1
+    for name in $smart_import_files;do
+        if [ -f "$old/$name" ];then
+            cp -p "$old/$name" "$old/replay" && mv -f "$old/replay" "$root/$name" || return 1
+        else
+            rm -f "$root/$name" || return 1
+        fi
+    done
+    smart_import_commit || return 1
+    echo 'Импорт прерван. Возвращены прежние настройки.' > "$root/restore-status"
+)

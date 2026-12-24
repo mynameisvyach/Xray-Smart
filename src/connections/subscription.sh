@@ -39,10 +39,11 @@ finish(){
     fi
     release_health
     rm -rf "$work"
-    if [ "$mode" = daily ]; then rmdir /tmp/xray-smart-web-job.lock 2>/dev/null || true; fi
+    if [ "$mode" = daily ]; then rm -f /tmp/xray-smart-web-job.lock/owner.$$; rmdir /tmp/xray-smart-web-job.lock 2>/dev/null || true; fi
     exit "$rc"
 }
 trap finish EXIT
+if [ "$mode" = daily ];then touch /tmp/xray-smart-web-job.lock/owner.$$;fi
 trap 'exit 1' INT TERM HUP
 work=$(mktemp -d /tmp/xray-smart-sub.XXXXXX)
 note(){ printf '%s\n' "$1" > "$work/message"; mv "$work/message" "$state"; echo "$1"; }

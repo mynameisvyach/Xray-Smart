@@ -519,8 +519,8 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
-    printf '%s\n' '20261224-v64' > "$ROOT/version"
-    echo 2026122464 > "$ROOT/release-sequence"
+    printf '%s\n' 'v1.0.0' > "$ROOT/version"
+    echo 2026122465 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -646,7 +646,7 @@ snapshot_settings() (
     dest=$dir/before-manager-update.json
     [ ! -d "$dest" ] && [ ! -L "$dest" ] || exit 1
     [ -f "$ROOT/links.txt" ] || exit 1
-    if [ ! -s "$ROOT/links.txt" ] && [ ! -f "$ROOT/enabled" ]; then exit 0; fi
+    if [ ! -s "$ROOT/links.txt" ] && [ ! -f "$ROOT/enabled" ] && ! grep -q smart_import_files "$SYSTEM/backup.sh";then exit 0;fi
     tmp=$(mktemp -d /tmp/xray-smart-snapshot.XXXXXX)
     trap 'rm -rf "$tmp"; rm -f "$dest.new"' EXIT
     trap 'exit 1' HUP INT TERM
@@ -654,7 +654,7 @@ snapshot_settings() (
     sh "$SYSTEM/backup.sh" export - internal > "$tmp/settings"
     jq -ce --arg version "$(cat "$ROOT/version")" '
       select(.format=="xray-smart-backup" and (.version==1 or .version==2 or .version==3)
-        and (.links|type=="array" and length>0 and length<=64)
+        and (.links|type=="array" and length<=64) and (.settings.enabled==false or (.links|length)>0)
         and ((.routes // .categories)|type=="object")
         and (.settings.enabled|type=="boolean")) |
       .source_version=$version' "$tmp/settings" > "$dest.new"
@@ -783,7 +783,7 @@ uninstall() {
     # Keep a working DNS instead of restoring potentially broken old Podkop settings.
     /etc/init.d/firewall reload >/dev/null 2>&1 || true
     /etc/init.d/dnsmasq restart || true
-    rm -f /tmp/xray-smart-watchdog-*
+    rm -f /tmp/xray-smart-daily /tmp/xray-smart-watchdog-*
     rm -f /tmp/xray-smart-copy-in /tmp/xray-smart-copy-out /tmp/xray-smart-watch /tmp/xray-smart-scan /tmp/xray-smart-core-version /tmp/xray-smart-fw-time
     rm -f /tmp/xray-smart-diagnostic.txt /tmp/xray-smart-sub-preview /tmp/xray-smart-sub-report /tmp/xray-smart-sub-cooldown /tmp/xray-smart-sub-trace /tmp/xray-smart-dat-comparison /tmp/xray-smart-dat-phase /tmp/xray-smart-dat-memory /tmp/xray-smart-geo-message /tmp/xray-smart-github.json /tmp/xray-smart-pauses /tmp/xray-smart-sub-status /tmp/xray-smart-sub-list
     rm -rf "$ROOT" "$SYSTEM"
@@ -795,8 +795,9 @@ install_or_update() (
     [ "$(id -u)" = 0 ] && [ -f "$0" ] || fail 'Нужен сохранённый файл установщика и права root.'
     lock=/tmp/xray-smart-manager-update.lock
     mkdir "$lock" 2>/dev/null || fail 'Установка уже выполняется.'
+touch "$lock/owner.$$" || { rmdir "$lock"; exit 1; }
     work=''
-    trap 'rm -rf "$work"; rmdir "$lock" 2>/dev/null || true' EXIT
+    trap 'rm -rf "$work"; rm -f "$lock/owner.$$"; rmdir "$lock" 2>/dev/null || true' EXIT
     trap 'exit 1' INT TERM HUP
     for other in web-job update core restore; do
         [ ! -d "/tmp/xray-smart-$other.lock" ] || fail 'Дождись завершения текущей операции.'

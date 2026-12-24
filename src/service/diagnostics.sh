@@ -14,7 +14,7 @@ warn(){ issues=$((issues+1)); echo "• $*" >> "$work/problems"; }
 echo "Xray Smart · $(date -Iseconds) · https://github.com/mynameisvyach/Xray-Smart"
 echo "Сборка $(grep -E '^[0-9]+-v[0-9]+$' "$ROOT/version") · Xray $(/usr/bin/xray version 2>/dev/null | awk 'NR==1 && $2~/^[0-9.]+$/{print $2}') · $(uname -m)"
 echo "OpenWrt $(ubus call system board 2>/dev/null | jq -r '.release.version|select(type=="string" and length>0 and (explode|all(.[];(.>=48 and .<=57) or .==46)))')"
-echo 'Схема: LAN → исключения MAC/IP и серверы VLESS → TPROXY IPv4 → Block, Direct, Proxy, остаток. При полном отказе узлов LAN идёт напрямую.'
+echo 'Схема LAN → исключения MAC/IP и серверы VLESS → TPROXY IPv4 → правила активного источника. Для ручных VLESS при отказе всех узлов возможен прямой доступ.'
 echo 'Цель анализа: отделить ошибки DNS, узлов, API, перехвата и DAT. Укажи доказательства и недостающие данные. Проверки выполнены с роутера.'
 enabled=no; running=no; fw=no
 [ ! -f "$ROOT/enabled" ] || enabled=yes
@@ -75,9 +75,18 @@ if [ -s /tmp/xray-smart-dat-memory ]; then echo "Последняя провер
 echo "Последние 200 строк: переключения $(tail -200 "$ROOT/manager.log" 2>/dev/null|grep -c failover), сбои DAT $(tail -200 "$ROOT/manager.log" 2>/dev/null|grep -Ec 'Killed|geo: .*сохранены'), отказы Reality $(tail -200 /tmp/xray-smart-error.log 2>/dev/null|grep -ic 'reality verification failed')"
 count=$(awk 'NF{n++} END{print n+0}' "$ROOT/links.txt")
 case "$count" in [1-9]|[1-5][0-9]|6[0-4]) ;; *) warn 'Нет допустимого списка узлов.';count=0;;esac
+[ ! -f "$ROOT/core-repair" ] || warn 'Ядро было возвращено после ошибки. Требуется проверка пакета через LuCI.'
 source_mode=$(smart_source)
 if [ "$source_mode" != keys ]; then
 case "$source_mode" in json) echo "Ручной JSON. Узлов $count. Сначала действуют локальные правила.";; subscription) echo "Подписка. Узлов $count. Выход выбирают правила профиля.";; *) warn 'Ошибка профиля.';; esac
+if [ "$running" = yes ];then
+    ok=no
+    for url in https://cp.cloudflare.com/generate_204 https://www.gstatic.com/generate_204;do
+        reply=$(curl -q -fsS --proto '=https' --noproxy '' --socks5-hostname 127.0.0.1:10808 --connect-timeout 3 --max-time 7 -o /dev/null -w '%{http_code} %{time_total}' "$url" 2>/dev/null) || continue
+        case "$reply" in "204 "*) echo "HTTPS через правила профиля: $reply с. Возможен прямой маршрут.";ok=yes;break;;esac
+    done
+    [ "$ok" = yes ] || warn 'Нет HTTPS 204 через локальный SOCKS профиля. Возможен запрет контрольных адресов правилами.'
+fi
 else
 echo "Узлов $count. Проверка HTTPS 204 через SOCKS. Пауза в секундах."
 if [ "$running" = yes ];then
