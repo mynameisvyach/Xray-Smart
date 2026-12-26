@@ -239,18 +239,29 @@ for lock in /tmp/xray-smart-update.lock /tmp/xray-smart-restore.lock /tmp/xray-s
     [ ! -d "$lock" ] || { echo 'Дождись завершения текущей операции.'; exit 1; }
 done
 set_exclusions() {
-    smart_storage_ready || return 1
+    smart_storage_ready || { echo 'Не удалось проверить место или свободно менее 1 МиБ.';return 1; }
     tries=0
     while ! smart_health_lock;do
-        [ "$tries" -lt 30 ] || return 1
+        [ "$tries" -lt 30 ] || { echo 'Проверка узлов занята более 30 секунд.';return 1; }
         tries=$((tries+1));sleep 1
     done
     tmp=''
     trap 'rm -rf "$tmp";smart_health_unlock' EXIT
-    tmp=$(mktemp -d /tmp/xray-smart-exclusions.XXXXXX)
-    ucode "$SYSTEM/devices.uc" validate "$1" "$tmp/new"
-    cp "$ROOT/exclusions.json" "$tmp/old"
-    cp "$tmp/new" "$ROOT/exclusions.json.new" && mv -f "$ROOT/exclusions.json.new" "$ROOT/exclusions.json" || return 1
+    tmp=$(mktemp -d /tmp/xray-smart-exclusions.XXXXXX) || { echo 'Нет места в /tmp.';return 1; }
+    if ! ucode "$SYSTEM/devices.uc" validate "$1" "$tmp/new" 2>"$tmp/error";then
+        reason=$(grep -Eo 'Неверный список устройств|До 64 исключений|Неверное устройство|Проверь адрес VPN|Неверный срок|Нужен MAC, IPv4 или IPv4/CIDR|Неверный IP|Нет места|Имя содержит непечатаемые символы' "$tmp/error" | head -1)
+        echo "${reason:-Не удалось проверить список исключений в devices.uc.}"
+        return 1
+    fi
+    cp "$ROOT/exclusions.json" "$tmp/old" || { echo 'Не удалось прочитать старые исключения.';return 1; }
+    # Device changes need only the existing endpoint rules. VPN changes require fresh DNS.
+    devices_only=0
+    if jq -e --slurpfile old "$tmp/old" 'def vpn:map(select(.id|startswith("vpn:"))|[.id,.until])|sort; vpn==($old[0]|vpn)' "$tmp/new" >/dev/null;then
+        devices_only=1
+    fi
+    cp "$tmp/new" "$ROOT/exclusions.json.new" && mv -f "$ROOT/exclusions.json.new" "$ROOT/exclusions.json" || {
+        rm -f "$ROOT/exclusions.json.new";echo 'Не удалось записать список исключений.';return 1
+    }
     if [ ! -f "$ROOT/enabled" ];then
         echo 'Сохранено. Исключения применятся при включении службы.'
         return 0
@@ -260,10 +271,13 @@ set_exclusions() {
         echo 'Сохранено. Перехват сейчас выключен, правила применятся при его запуске.'
         return 0
     fi
-    if ! XRAY_APPLY_EXCLUSIONS=1 sh "$FW";then
-        cp "$tmp/old" "$ROOT/exclusions.json.new" && mv -f "$ROOT/exclusions.json.new" "$ROOT/exclusions.json" || return 1
+    if ! XRAY_EXCLUSIONS_ONLY=$devices_only XRAY_APPLY_EXCLUSIONS=1 sh "$FW" > "$tmp/fw" 2>&1;then
+        cp "$tmp/old" "$ROOT/exclusions.json.new" && mv -f "$ROOT/exclusions.json.new" "$ROOT/exclusions.json" || {
+            echo 'Ошибка применения и возврата списка. Проверь свободное место.';return 1
+        }
         rm -f /tmp/xray-smart-exclusions-active /tmp/xray-smart-sub-fw /tmp/xray-smart-health-next
-        echo 'Не удалось применить исключения. Прежний список восстановлен.' >&2
+        reason=$(sed -n 's/^XS_FW: //p' "$tmp/fw" | tail -1)
+        echo "${reason:-Ошибка настройки перехвата LAN.} Прежний список восстановлен."
         return 1
     fi
     echo 'Исключения применены. Переподключи уже открытые соединения.'

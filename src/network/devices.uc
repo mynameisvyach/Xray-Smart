@@ -2,7 +2,8 @@
 import {readfile,writefile} from 'fs';
 let op=ARGV[0];
 function clean_name(value){
- let name=substr(trim(value||''),0,80);
+ let text=trim(value||'');if(!length(text))return '';
+ let name=substr(text,0,80);
  if(match(name,/[[:cntrl:]]/))die('Имя содержит непечатаемые символы');
  return name;
 }
@@ -39,7 +40,7 @@ if(op=='validate'){
   let found={};for(let c in clients)if(c.mac==id||c.ip==id){found=c;break;}
   let label=clean_name(row.hostname||row.label||old.hostname||old.label||found.hostname||'');
   if(label==id)label=clean_name(found.hostname||'');
-  push(result,{id:id,label:label,hostname:label,ip:cidr?id:(found.ip||row.ip||old.ip||''),mac:cidr?'':(found.mac||row.mac||old.mac||''),until:until});
+  push(result,{id:id,label:label,hostname:label,ip:index(id,':')<0?id:(found.ip||row.ip||old.ip||''),mac:cidr?'':(found.mac||row.mac||old.mac||''),until:until});
  }
  if(writefile(ARGV[2],result)==null)die('Нет места');
 }else if(op=='rules'){

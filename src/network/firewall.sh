@@ -1,9 +1,10 @@
 #!/bin/sh
 # Safe to run repeatedly; keep firewall4 rules intact.
 . /usr/libexec/xray-smart/runtime.sh
+fw_error(){ echo "XS_FW: $1" >&2;exit 1; }
 [ -f /etc/xray-smart/enabled ] || exit 0
 if [ "${XRAY_APPLY_EXCLUSIONS:-0}" = 1 ];then
-    smart_running || exit 1
+    smart_running || fw_error "Не удалось подтвердить запуск Xray."
 else
     [ ! -f /etc/xray-smart/degraded ] || exit 0
     smart_running || exit 0
@@ -26,13 +27,13 @@ LAN_IF=$(ubus call network.interface.lan status 2>/dev/null | jq -r '.l3_device 
 [ -n "$LAN_IF" ] || LAN_IF=$(uci -q get network.lan.device || echo br-lan)
 case "$LAN_IF" in ''|*[!a-zA-Z0-9_.:-]*) exit 1 ;; esac
 
-if [ "${XRAY_EXCLUSIONS_ONLY:-0}" != 1 ] || [ ! -f /tmp/xray-smart-endpoints/4.nft ]; then
-    sh /usr/libexec/xray-smart/endpoints.sh || exit 1
+if [ "${XRAY_EXCLUSIONS_ONLY:-0}" != 1 ] || [ ! -f /tmp/xray-smart-endpoints/4.nft ] || [ ! -f /tmp/xray-smart-endpoints/6.nft ]; then
+    sh /usr/libexec/xray-smart/endpoints.sh || fw_error "Не удалось получить адреса серверов VPN."
 fi
 FW_CANDIDATE=$(mktemp /tmp/xray-smart-fw.XXXXXX) || exit 1
 trap 'rm -f "$FW_CANDIDATE" "$FW_CANDIDATE.4" "$FW_CANDIDATE.6"' EXIT
-ucode /usr/libexec/xray-smart/devices.uc rules 4 > "$FW_CANDIDATE.4" || exit 1
-ucode /usr/libexec/xray-smart/devices.uc rules 6 > "$FW_CANDIDATE.6" || exit 1
+ucode /usr/libexec/xray-smart/devices.uc rules 4 > "$FW_CANDIDATE.4" || fw_error "Не удалось собрать исключения IPv4."
+ucode /usr/libexec/xray-smart/devices.uc rules 6 > "$FW_CANDIDATE.6" || fw_error "Не удалось собрать исключения IPv6."
 {
  nft list table ip xray_smart >/dev/null 2>&1 && echo "delete table ip xray_smart" || true
  nft list table ip6 xray_smart >/dev/null 2>&1 && echo "delete table ip6 xray_smart" || true
@@ -64,5 +65,6 @@ $(cat /tmp/xray-smart-endpoints/6.nft)
 }
 NFT
 } > "$FW_CANDIDATE"
-nft -c -f "$FW_CANDIDATE" && nft -f "$FW_CANDIDATE" || exit 1
+nft -c -f "$FW_CANDIDATE" || fw_error "nftables отклонил правила при проверке."
+nft -f "$FW_CANDIDATE" || fw_error "nftables не применил правила."
 { cat "$FW_CANDIDATE.4" "$FW_CANDIDATE.6" /tmp/xray-smart-endpoints/4.nft /tmp/xray-smart-endpoints/6.nft; } | sha256sum | cut -d ' ' -f1 > /tmp/xray-smart-exclusions-active

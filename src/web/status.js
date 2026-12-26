@@ -3,7 +3,7 @@
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='v1.1.3';
+var UI_VERSION='v1.1.4';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), deleteLink=call('deleteLink',['index','expected']);
@@ -191,7 +191,7 @@ return view.extend({
                     else if(what==='links')loadManualLinks().then(function(v){renderLinks(v.links||[],v.revision);setStatus(latest);});
                 }
             }
-            if(deviceDirty){deviceDirty=false;renderDevices();}
+            if(deviceDirty){deviceDirty=false;if((s.job||'').startsWith('Готово:'))renderDevices();}
         }
         wasBusy=!!s.busy;
     }
@@ -794,14 +794,20 @@ return view.extend({
             if(!url.username||!url.port||!/^[a-z0-9][a-z0-9.-]{0,252}$/i.test(url.hostname)||+url.port<1)throw Error();
             return 'vpn:'+proto+':'+url.hostname.toLowerCase()+':'+url.port;
         }
+        if(/^\d+(?:\.\d+){3}(?:\/32)?$/.test(id)){
+            var octets=id.split('/')[0].split('.');
+            if(octets.some(function(x){return x.length>3||Number(x)>255;}))throw Error();
+            return octets.map(Number).join('.');
+        }
         if(id.includes('/')){
             var a=id.split('/'),ip=a[0].split('.'),n=Number(a[1]);
             if(a.length!==2||!/^\d+$/.test(a[1])||n>32||ip.length!==4||ip.some(function(v){return !/^\d{1,3}$/.test(v)||+v>255;}))throw Error();
             return ip.map(function(v,i){return Number(v)&(255<<Math.max(0,Math.min(8,8+8*i-n)));}).join('.')+'/'+n;
         }
+        if(!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(id))throw Error();
         return id.toLowerCase();
     }
-    var deviceDirty=false;function saveDevices(v){if(latest.busy)return;deviceDirty=true;return result(setExclusions(v));}
+    var deviceDirty=false;function saveDevices(v){if(latest.busy){notify({ok:false,message:'Дождись завершения текущей операции.'});return;}deviceDirty=true;return result(setExclusions(v));}
     var deviceRequest=0;
     function renderDevices(){var request=++deviceRequest;devicesCall().then(function(v){
         if(request!==deviceRequest)return;
@@ -822,7 +828,7 @@ return view.extend({
                     if(minutes.value!=='')row.until=n?now()+n*60:0;
                     row.hostname=row.label=label.value.trim();saveDevices(JSON.stringify(exclusions));
                 }},'Сохранить')]),E('button',{class:'btn',click:function(){saveDevices(JSON.stringify(exclusions.filter(function(x){return x!==row;})));}},'Снять')]);
-            table.appendChild(E('tr',{},[name,c.ip||row.ip||(row.id.indexOf(':')<0?row.id:'—'),c.mac||row.mac||(row.id.indexOf(':')>=0?row.id:'—'),remaining].map(function(t){return E('td',{style:'padding:10px;border-bottom:1px solid #8883'},document.createTextNode(String(t)));}).concat([actions])));
+            table.appendChild(E('tr',{},[name,row.id.indexOf(':')<0?row.id:c.ip||row.ip||'—',c.mac||row.mac||(row.id.indexOf(':')>=0?row.id:'—'),remaining].map(function(t){return E('td',{style:'padding:10px;border-bottom:1px solid #8883'},document.createTextNode(String(t)));}).concat([actions])));
         });deviceBox.appendChild(E('div',{style:'overflow:auto'},[table]));
         var select=E('select',{},[E('option',{value:''},'Выбери устройство')]);
         (v.clients||[]).forEach(function(c){select.appendChild(E('option',{value:c.mac},document.createTextNode((c.hostname||c.label||'Без имени')+' · '+c.ip+' · '+c.mac)));});
@@ -833,7 +839,7 @@ return view.extend({
         var term=E('select',{},[E('option',{value:'0'},'Постоянно'),E('option',{value:'1'},'На время')]),duration=E('input',{type:'number',min:1,max:525600,value:60,style:'width:90px'});
         select.addEventListener('change',function(){address.value='';var c=(v.clients||[]).find(function(x){return x.mac===select.value;});if(c)alias.value=c.hostname||c.label||'';});
         deviceBox.appendChild(E('p',{},'Для другого сервера вставь VLESS. Браузер передаст только адрес, порт и транспорт. Обход действует для всех соединений с этой целью.'));
-        deviceBox.appendChild(E('div',{style:'display:flex;flex-wrap:wrap;gap:8px;margin-top:14px'},[select,address,alias,term,duration,' минут ',E('button',{class:'btn',click:function(){var id=address.value.trim()||select.value;if(!id)return;try{id=normalizeDevice(id);}catch(e){notify({ok:false,message:'Проверь адрес или ссылку VLESS.'});return;}if(id.startsWith('vpn:')){address.value='';if(!alias.value.trim())alias.value='VLESS';}var n=term.value==='0'?0:Number(duration.value);if(!Number.isInteger(n)||(term.value!=='0'&&n<1)||n>525600)return;var rows=exclusions.filter(function(x){return x.id!==id;});rows.push({id:id,hostname:alias.value.trim(),label:alias.value.trim(),until:n?now()+n*60:0});saveDevices(JSON.stringify(rows));}},'Исключить')]));
+        deviceBox.appendChild(E('div',{style:'display:flex;flex-wrap:wrap;gap:8px;margin-top:14px'},[select,address,alias,term,duration,' минут ',E('button',{class:'btn',click:function(){var id=address.value.trim()||select.value;if(!id)return;try{id=normalizeDevice(id);}catch(e){notify({ok:false,message:'Проверь адрес или ссылку VLESS.'});return;}if(id.startsWith('vpn:')){address.value='';if(!alias.value.trim())alias.value='VLESS';}var n=term.value==='0'?0:Number(duration.value);if(!Number.isInteger(n)||(term.value!=='0'&&n<1)||n>525600)return;var rows=exclusions.filter(function(x){return x.id!==id&&x.id!==id+'/32';});rows.push({id:id,hostname:alias.value.trim(),label:alias.value.trim(),until:n?now()+n*60:0});saveDevices(JSON.stringify(rows));}},'Исключить')]));
     }).catch(function(e){notify({ok:false,message:String(e)});});}
 
 

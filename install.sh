@@ -556,9 +556,10 @@ install_fw() {
 #!/bin/sh
 # Safe to run repeatedly; keep firewall4 rules intact.
 . /usr/libexec/xray-smart/runtime.sh
+fw_error(){ echo "XS_FW: $1" >&2;exit 1; }
 [ -f /etc/xray-smart/enabled ] || exit 0
 if [ "${XRAY_APPLY_EXCLUSIONS:-0}" = 1 ];then
-    smart_running || exit 1
+    smart_running || fw_error "Не удалось подтвердить запуск Xray."
 else
     [ ! -f /etc/xray-smart/degraded ] || exit 0
     smart_running || exit 0
@@ -581,13 +582,13 @@ LAN_IF=$(ubus call network.interface.lan status 2>/dev/null | jq -r '.l3_device 
 [ -n "$LAN_IF" ] || LAN_IF=$(uci -q get network.lan.device || echo br-lan)
 case "$LAN_IF" in ''|*[!a-zA-Z0-9_.:-]*) exit 1 ;; esac
 
-if [ "${XRAY_EXCLUSIONS_ONLY:-0}" != 1 ] || [ ! -f /tmp/xray-smart-endpoints/4.nft ]; then
-    sh /usr/libexec/xray-smart/endpoints.sh || exit 1
+if [ "${XRAY_EXCLUSIONS_ONLY:-0}" != 1 ] || [ ! -f /tmp/xray-smart-endpoints/4.nft ] || [ ! -f /tmp/xray-smart-endpoints/6.nft ]; then
+    sh /usr/libexec/xray-smart/endpoints.sh || fw_error "Не удалось получить адреса серверов VPN."
 fi
 FW_CANDIDATE=$(mktemp /tmp/xray-smart-fw.XXXXXX) || exit 1
 trap 'rm -f "$FW_CANDIDATE" "$FW_CANDIDATE.4" "$FW_CANDIDATE.6"' EXIT
-ucode /usr/libexec/xray-smart/devices.uc rules 4 > "$FW_CANDIDATE.4" || exit 1
-ucode /usr/libexec/xray-smart/devices.uc rules 6 > "$FW_CANDIDATE.6" || exit 1
+ucode /usr/libexec/xray-smart/devices.uc rules 4 > "$FW_CANDIDATE.4" || fw_error "Не удалось собрать исключения IPv4."
+ucode /usr/libexec/xray-smart/devices.uc rules 6 > "$FW_CANDIDATE.6" || fw_error "Не удалось собрать исключения IPv6."
 {
  nft list table ip xray_smart >/dev/null 2>&1 && echo "delete table ip xray_smart" || true
  nft list table ip6 xray_smart >/dev/null 2>&1 && echo "delete table ip6 xray_smart" || true
@@ -619,7 +620,8 @@ $(cat /tmp/xray-smart-endpoints/6.nft)
 }
 NFT
 } > "$FW_CANDIDATE"
-nft -c -f "$FW_CANDIDATE" && nft -f "$FW_CANDIDATE" || exit 1
+nft -c -f "$FW_CANDIDATE" || fw_error "nftables отклонил правила при проверке."
+nft -f "$FW_CANDIDATE" || fw_error "nftables не применил правила."
 { cat "$FW_CANDIDATE.4" "$FW_CANDIDATE.6" /tmp/xray-smart-endpoints/4.nft /tmp/xray-smart-endpoints/6.nft; } | sha256sum | cut -d ' ' -f1 > /tmp/xray-smart-exclusions-active
 XRAY_FIREWALL
     chmod 700 "$ROOT/firewall.sh"
@@ -1294,7 +1296,8 @@ XRAY_DIAGNOSTICS
 import {readfile,writefile} from 'fs';
 let op=ARGV[0];
 function clean_name(value){
- let name=substr(trim(value||''),0,80);
+ let text=trim(value||'');if(!length(text))return '';
+ let name=substr(text,0,80);
  if(match(name,/[[:cntrl:]]/))die('Имя содержит непечатаемые символы');
  return name;
 }
@@ -1331,7 +1334,7 @@ if(op=='validate'){
   let found={};for(let c in clients)if(c.mac==id||c.ip==id){found=c;break;}
   let label=clean_name(row.hostname||row.label||old.hostname||old.label||found.hostname||'');
   if(label==id)label=clean_name(found.hostname||'');
-  push(result,{id:id,label:label,hostname:label,ip:cidr?id:(found.ip||row.ip||old.ip||''),mac:cidr?'':(found.mac||row.mac||old.mac||''),until:until});
+  push(result,{id:id,label:label,hostname:label,ip:index(id,':')<0?id:(found.ip||row.ip||old.ip||''),mac:cidr?'':(found.mac||row.mac||old.mac||''),until:until});
  }
  if(writefile(ARGV[2],result)==null)die('Нет места');
 }else if(op=='rules'){
@@ -3293,7 +3296,7 @@ case "$action" in
         exit "$result" ;;
     set-exclusions)
         message=$(/usr/libexec/xray-smart/actions.sh "$action" /tmp/xray-smart-web-payload);result=$?
-        if [ "$result" = 0 ];then printf 'Готово: %s\n' "$message";else echo 'Ошибка: исключения не применены. Проверь адрес и данные для диагностики.';fi > /tmp/xray-smart-job-status
+        if [ "$result" = 0 ];then printf 'Готово: %s\n' "$message";else printf 'Ошибка: %s\n' "${message:-Сбой при сохранении исключений.}";fi > /tmp/xray-smart-job-status
         exit "$result" ;;
     set-health-settings|set-routes|import-backup|add-link) /usr/libexec/xray-smart/actions.sh "$action" /tmp/xray-smart-web-payload; result=$? ;;
     *) /usr/libexec/xray-smart/actions.sh "$action"; result=$? ;;
@@ -4110,7 +4113,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='v1.1.3';
+var UI_VERSION='v1.1.4';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), deleteLink=call('deleteLink',['index','expected']);
@@ -4298,7 +4301,7 @@ return view.extend({
                     else if(what==='links')loadManualLinks().then(function(v){renderLinks(v.links||[],v.revision);setStatus(latest);});
                 }
             }
-            if(deviceDirty){deviceDirty=false;renderDevices();}
+            if(deviceDirty){deviceDirty=false;if((s.job||'').startsWith('Готово:'))renderDevices();}
         }
         wasBusy=!!s.busy;
     }
@@ -4901,14 +4904,20 @@ return view.extend({
             if(!url.username||!url.port||!/^[a-z0-9][a-z0-9.-]{0,252}$/i.test(url.hostname)||+url.port<1)throw Error();
             return 'vpn:'+proto+':'+url.hostname.toLowerCase()+':'+url.port;
         }
+        if(/^\d+(?:\.\d+){3}(?:\/32)?$/.test(id)){
+            var octets=id.split('/')[0].split('.');
+            if(octets.some(function(x){return x.length>3||Number(x)>255;}))throw Error();
+            return octets.map(Number).join('.');
+        }
         if(id.includes('/')){
             var a=id.split('/'),ip=a[0].split('.'),n=Number(a[1]);
             if(a.length!==2||!/^\d+$/.test(a[1])||n>32||ip.length!==4||ip.some(function(v){return !/^\d{1,3}$/.test(v)||+v>255;}))throw Error();
             return ip.map(function(v,i){return Number(v)&(255<<Math.max(0,Math.min(8,8+8*i-n)));}).join('.')+'/'+n;
         }
+        if(!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(id))throw Error();
         return id.toLowerCase();
     }
-    var deviceDirty=false;function saveDevices(v){if(latest.busy)return;deviceDirty=true;return result(setExclusions(v));}
+    var deviceDirty=false;function saveDevices(v){if(latest.busy){notify({ok:false,message:'Дождись завершения текущей операции.'});return;}deviceDirty=true;return result(setExclusions(v));}
     var deviceRequest=0;
     function renderDevices(){var request=++deviceRequest;devicesCall().then(function(v){
         if(request!==deviceRequest)return;
@@ -4929,7 +4938,7 @@ return view.extend({
                     if(minutes.value!=='')row.until=n?now()+n*60:0;
                     row.hostname=row.label=label.value.trim();saveDevices(JSON.stringify(exclusions));
                 }},'Сохранить')]),E('button',{class:'btn',click:function(){saveDevices(JSON.stringify(exclusions.filter(function(x){return x!==row;})));}},'Снять')]);
-            table.appendChild(E('tr',{},[name,c.ip||row.ip||(row.id.indexOf(':')<0?row.id:'—'),c.mac||row.mac||(row.id.indexOf(':')>=0?row.id:'—'),remaining].map(function(t){return E('td',{style:'padding:10px;border-bottom:1px solid #8883'},document.createTextNode(String(t)));}).concat([actions])));
+            table.appendChild(E('tr',{},[name,row.id.indexOf(':')<0?row.id:c.ip||row.ip||'—',c.mac||row.mac||(row.id.indexOf(':')>=0?row.id:'—'),remaining].map(function(t){return E('td',{style:'padding:10px;border-bottom:1px solid #8883'},document.createTextNode(String(t)));}).concat([actions])));
         });deviceBox.appendChild(E('div',{style:'overflow:auto'},[table]));
         var select=E('select',{},[E('option',{value:''},'Выбери устройство')]);
         (v.clients||[]).forEach(function(c){select.appendChild(E('option',{value:c.mac},document.createTextNode((c.hostname||c.label||'Без имени')+' · '+c.ip+' · '+c.mac)));});
@@ -4940,7 +4949,7 @@ return view.extend({
         var term=E('select',{},[E('option',{value:'0'},'Постоянно'),E('option',{value:'1'},'На время')]),duration=E('input',{type:'number',min:1,max:525600,value:60,style:'width:90px'});
         select.addEventListener('change',function(){address.value='';var c=(v.clients||[]).find(function(x){return x.mac===select.value;});if(c)alias.value=c.hostname||c.label||'';});
         deviceBox.appendChild(E('p',{},'Для другого сервера вставь VLESS. Браузер передаст только адрес, порт и транспорт. Обход действует для всех соединений с этой целью.'));
-        deviceBox.appendChild(E('div',{style:'display:flex;flex-wrap:wrap;gap:8px;margin-top:14px'},[select,address,alias,term,duration,' минут ',E('button',{class:'btn',click:function(){var id=address.value.trim()||select.value;if(!id)return;try{id=normalizeDevice(id);}catch(e){notify({ok:false,message:'Проверь адрес или ссылку VLESS.'});return;}if(id.startsWith('vpn:')){address.value='';if(!alias.value.trim())alias.value='VLESS';}var n=term.value==='0'?0:Number(duration.value);if(!Number.isInteger(n)||(term.value!=='0'&&n<1)||n>525600)return;var rows=exclusions.filter(function(x){return x.id!==id;});rows.push({id:id,hostname:alias.value.trim(),label:alias.value.trim(),until:n?now()+n*60:0});saveDevices(JSON.stringify(rows));}},'Исключить')]));
+        deviceBox.appendChild(E('div',{style:'display:flex;flex-wrap:wrap;gap:8px;margin-top:14px'},[select,address,alias,term,duration,' минут ',E('button',{class:'btn',click:function(){var id=address.value.trim()||select.value;if(!id)return;try{id=normalizeDevice(id);}catch(e){notify({ok:false,message:'Проверь адрес или ссылку VLESS.'});return;}if(id.startsWith('vpn:')){address.value='';if(!alias.value.trim())alias.value='VLESS';}var n=term.value==='0'?0:Number(duration.value);if(!Number.isInteger(n)||(term.value!=='0'&&n<1)||n>525600)return;var rows=exclusions.filter(function(x){return x.id!==id&&x.id!==id+'/32';});rows.push({id:id,hostname:alias.value.trim(),label:alias.value.trim(),until:n?now()+n*60:0});saveDevices(JSON.stringify(rows));}},'Исключить')]));
     }).catch(function(e){notify({ok:false,message:String(e)});});}
 
 
@@ -5270,9 +5279,9 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
-    printf '%s\n' 'v1.1.3' > "$ROOT/version"
+    printf '%s\n' 'v1.1.4' > "$ROOT/version"
     date -Iseconds > "$ROOT/last-smart-update"
-    echo 2026122604 > "$ROOT/release-sequence"
+    echo 2026122605 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -5541,18 +5550,29 @@ for lock in /tmp/xray-smart-update.lock /tmp/xray-smart-restore.lock /tmp/xray-s
     [ ! -d "$lock" ] || { echo 'Дождись завершения текущей операции.'; exit 1; }
 done
 set_exclusions() {
-    smart_storage_ready || return 1
+    smart_storage_ready || { echo 'Не удалось проверить место или свободно менее 1 МиБ.';return 1; }
     tries=0
     while ! smart_health_lock;do
-        [ "$tries" -lt 30 ] || return 1
+        [ "$tries" -lt 30 ] || { echo 'Проверка узлов занята более 30 секунд.';return 1; }
         tries=$((tries+1));sleep 1
     done
     tmp=''
     trap 'rm -rf "$tmp";smart_health_unlock' EXIT
-    tmp=$(mktemp -d /tmp/xray-smart-exclusions.XXXXXX)
-    ucode "$SYSTEM/devices.uc" validate "$1" "$tmp/new"
-    cp "$ROOT/exclusions.json" "$tmp/old"
-    cp "$tmp/new" "$ROOT/exclusions.json.new" && mv -f "$ROOT/exclusions.json.new" "$ROOT/exclusions.json" || return 1
+    tmp=$(mktemp -d /tmp/xray-smart-exclusions.XXXXXX) || { echo 'Нет места в /tmp.';return 1; }
+    if ! ucode "$SYSTEM/devices.uc" validate "$1" "$tmp/new" 2>"$tmp/error";then
+        reason=$(grep -Eo 'Неверный список устройств|До 64 исключений|Неверное устройство|Проверь адрес VPN|Неверный срок|Нужен MAC, IPv4 или IPv4/CIDR|Неверный IP|Нет места|Имя содержит непечатаемые символы' "$tmp/error" | head -1)
+        echo "${reason:-Не удалось проверить список исключений в devices.uc.}"
+        return 1
+    fi
+    cp "$ROOT/exclusions.json" "$tmp/old" || { echo 'Не удалось прочитать старые исключения.';return 1; }
+    # Device changes need only the existing endpoint rules. VPN changes require fresh DNS.
+    devices_only=0
+    if jq -e --slurpfile old "$tmp/old" 'def vpn:map(select(.id|startswith("vpn:"))|[.id,.until])|sort; vpn==($old[0]|vpn)' "$tmp/new" >/dev/null;then
+        devices_only=1
+    fi
+    cp "$tmp/new" "$ROOT/exclusions.json.new" && mv -f "$ROOT/exclusions.json.new" "$ROOT/exclusions.json" || {
+        rm -f "$ROOT/exclusions.json.new";echo 'Не удалось записать список исключений.';return 1
+    }
     if [ ! -f "$ROOT/enabled" ];then
         echo 'Сохранено. Исключения применятся при включении службы.'
         return 0
@@ -5562,10 +5582,13 @@ set_exclusions() {
         echo 'Сохранено. Перехват сейчас выключен, правила применятся при его запуске.'
         return 0
     fi
-    if ! XRAY_APPLY_EXCLUSIONS=1 sh "$FW";then
-        cp "$tmp/old" "$ROOT/exclusions.json.new" && mv -f "$ROOT/exclusions.json.new" "$ROOT/exclusions.json" || return 1
+    if ! XRAY_EXCLUSIONS_ONLY=$devices_only XRAY_APPLY_EXCLUSIONS=1 sh "$FW" > "$tmp/fw" 2>&1;then
+        cp "$tmp/old" "$ROOT/exclusions.json.new" && mv -f "$ROOT/exclusions.json.new" "$ROOT/exclusions.json" || {
+            echo 'Ошибка применения и возврата списка. Проверь свободное место.';return 1
+        }
         rm -f /tmp/xray-smart-exclusions-active /tmp/xray-smart-sub-fw /tmp/xray-smart-health-next
-        echo 'Не удалось применить исключения. Прежний список восстановлен.' >&2
+        reason=$(sed -n 's/^XS_FW: //p' "$tmp/fw" | tail -1)
+        echo "${reason:-Ошибка настройки перехвата LAN.} Прежний список восстановлен."
         return 1
     fi
     echo 'Исключения применены. Переподключи уже открытые соединения.'

@@ -76,11 +76,15 @@ async function run(){
     await click(get('Исключения'));
     const address=visible(root).find(n=>n.placeholder==='MAC, IPv4/CIDR или VLESS');
     assert.equal(address.type,'text');assert.equal(address.autocomplete,'off');
-    address.value='192.0.2.123/24';
+    address.value='192.0.2.229';
+    visible(root).filter(n=>n.tag==='select').at(-1).value='0';
+    await click(get('Исключить'));
+    assert.equal(JSON.parse(calls.find(c=>c[0]==='setExclusions')[1])[0].id,'192.0.2.229');
+    visible(root).find(n=>n.placeholder==='MAC, IPv4/CIDR или VLESS').value='192.0.2.123/24';
     visible(root).find(n=>n.placeholder==='Название устройства или подсети').value='Test';
     visible(root).filter(n=>n.tag==='select').at(-1).value='0';
     await click(get('Исключить'));
-    assert.equal(JSON.parse(calls.find(c=>c[0]==='setExclusions')[1])[0].id,'192.0.2.0/24');
+    assert.equal(JSON.parse(calls.filter(c=>c[0]==='setExclusions').at(-1)[1])[0].id,'192.0.2.0/24');
     await click(get('Главная'));
     await click(get('Ручные ключи'));
     await click(get('Удалить'));await click(get('Отмена'));

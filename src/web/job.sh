@@ -78,7 +78,7 @@ case "$action" in
         exit "$result" ;;
     set-exclusions)
         message=$(/usr/libexec/xray-smart/actions.sh "$action" /tmp/xray-smart-web-payload);result=$?
-        if [ "$result" = 0 ];then printf 'Готово: %s\n' "$message";else echo 'Ошибка: исключения не применены. Проверь адрес и данные для диагностики.';fi > /tmp/xray-smart-job-status
+        if [ "$result" = 0 ];then printf 'Готово: %s\n' "$message";else printf 'Ошибка: %s\n' "${message:-Сбой при сохранении исключений.}";fi > /tmp/xray-smart-job-status
         exit "$result" ;;
     set-health-settings|set-routes|import-backup|add-link) /usr/libexec/xray-smart/actions.sh "$action" /tmp/xray-smart-web-payload; result=$? ;;
     *) /usr/libexec/xray-smart/actions.sh "$action"; result=$? ;;

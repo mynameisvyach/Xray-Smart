@@ -32,7 +32,7 @@ smart_storage_ready(){ return 0; }
 ucode(){ cp "$3" "$4"; }
 nft(){ test -f chain; }
 """
-        (self.root / "fw").write_text('test "$XRAY_APPLY_EXCLUSIONS" = 1 && test -f allow')
+        (self.root / "fw").write_text('test "$XRAY_APPLY_EXCLUSIONS" = 1 && test "$XRAY_EXCLUSIONS_ONLY" = 1 && test -f allow')
         run = setup + action + "set_exclusions new"
         self.assertIn("при включении", self.shell(run))
         (self.root / "enabled").touch()
