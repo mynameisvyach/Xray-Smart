@@ -169,7 +169,7 @@ return {
         let s=req.args.data;
         if(type(s)!='string'||length(s)>60000)return {ok:false,message:'Слишком большой профиль (до 60 000 байт)'};
         let b=parse(s,null);
-        if(type(b)!='object'||type(b.action)!='string'||index(['sub-json','sub-json-use','sub-json-rename','sub-json-delete','sub-list','sub-apply','sub-import','sub-refresh','sub-forget','sub-manual','sub-use'],b.action)<0)return {ok:false,message:'Неверное действие'};
+        if(type(b)!='object'||type(b.action)!='string'||index(['sub-vless','sub-json','sub-json-use','sub-json-rename','sub-json-delete','sub-list','sub-apply','sub-import','sub-refresh','sub-forget','sub-manual','sub-use'],b.action)<0)return {ok:false,message:'Неверное действие'};
         return queued(b.action,s,null);
     }},
     exportBackup:{args:{offset:0,token:''},call:function(req) {

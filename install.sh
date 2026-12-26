@@ -403,11 +403,10 @@ candidate() (
     if [ -n "${XRAY_PROFILE_FILE:-}" ];then source_mode=$(smart_source "$profile") || return 1
     else source_mode=$(smart_source) || return 1;fi
     case "$source_mode" in
-        subscription) echo '{"providerOnly":true}' > "$work/routes.json" ;;
-        keys|json)
+        subscription|keys|json)
             ucode "$SYSTEM/routes.uc" normalize "$routefile" "$work/routes.json" || return 1
-            if [ "$source_mode" = json ]; then
-                jq '.manualJSON=true' "$work/routes.json" > "$work/mixed" && mv "$work/mixed" "$work/routes.json" || return 1
+            if [ "$source_mode" != keys ]; then
+                jq '.mixed=true' "$work/routes.json" > "$work/mixed" && mv "$work/mixed" "$work/routes.json" || return 1
             fi ;;
         *) return 1 ;;
     esac
@@ -439,7 +438,9 @@ candidate() (
         if [ ! -s "$profile" ];then echo '[]' > "$work/none";profile=$work/none;fi
     fi
     if [ -s "$profile" ]; then
-        XS_DNS="$XS_DNS" jq -ce --argjson count "$((i-1))" --slurpfile profile "$profile" -f "$SYSTEM/profile.jq" "$output" > "$work/profiled" &&
+        use_local=0
+        if [ "$source_mode" = subscription ] && jq -e '.useLocalFallback==true' "$work/routes.json" >/dev/null;then use_local=1;fi
+        XS_USE_LOCAL_FALLBACK="$use_local" XS_DNS="$XS_DNS" jq -ce --argjson count "$((i-1))" --slurpfile profile "$profile" -f "$SYSTEM/profile.jq" "$output" > "$work/profiled" &&
             mv "$work/profiled" "$output" || { rm -rf "$work";return 1; }
     fi
     chmod 600 "$output"
@@ -459,8 +460,21 @@ render() (
     stage=$(mktemp -d /tmp/xray-smart-config.XXXXXX)
     trap 'rm -rf "$stage"' EXIT
     trap 'exit 1' HUP INT TERM
+    if [ "$(smart_source "${XRAY_PROFILE_FILE:-$ROOT/profile.json}")" = subscription ];then
+        ucode "$SYSTEM/routes.uc" categories "$selected_file" "$stage/local" mixed || return 1
+        for kind in geosite geoip;do
+            jq -c --arg k "$kind" '[.[$k][]?|ascii_upcase]' "$stage/local" > "$stage/wanted"
+            [ "$(jq length "$stage/wanted")" -gt 0 ] || continue
+            if ! ucode "$SYSTEM/geo-compact.uc" "$ROOT/geo/$kind.dat" /dev/null "$stage/wanted" "$stage/catalog" >/dev/null 2>&1;then
+                fallback=yes
+                pending_local=yes
+                break
+            fi
+        done
+    fi
     CANDIDATE=$stage/next.json
     candidate "$1" "$selected_file" "$ROOT/geo/" "$CANDIDATE" "$fallback" || fail 'Сборка конфигурации не удалась.'
+    if [ "${pending_local:-no}" = yes ] && [ "$selected_file" = "$ROOT/routes.json" ];then cp "$selected_file" "$ROOT/pending-routes.json";fi
     if [ -f "$CONF" ] && cmp -s "$CONF" "$CANDIDATE" && smart_running && [ "${XRAY_SMART_UPDATER:-0}" != 1 ];then exit 0;fi
     GOMAXPROCS=1 XRAY_LOCATION_ASSET="$ROOT/geo" /usr/bin/xray run -test -c "$CANDIDATE" || {
         rc=$?
@@ -543,13 +557,17 @@ install_fw() {
 # Safe to run repeatedly; keep firewall4 rules intact.
 . /usr/libexec/xray-smart/runtime.sh
 [ -f /etc/xray-smart/enabled ] || exit 0
-[ ! -f /etc/xray-smart/degraded ] || exit 0
-smart_running || exit 0
+if [ "${XRAY_APPLY_EXCLUSIONS:-0}" = 1 ];then
+    smart_running || exit 1
+else
+    [ ! -f /etc/xray-smart/degraded ] || exit 0
+    smart_running || exit 0
+fi
 # Don't install interception until a recent proxy check has succeeded.
 LAST_OK=$(cat /tmp/xray-smart-healthy 2>/dev/null || echo 0)
 NOW=$(date +%s)
 [ "$LAST_OK" -gt 0 ] && [ "$NOW" -ge "$LAST_OK" ] &&
-    [ $((NOW - LAST_OK)) -le 180 ] || nft list table ip xray_smart >/dev/null 2>&1 || exit 0
+    [ $((NOW - LAST_OK)) -le 180 ] || nft list table ip xray_smart >/dev/null 2>&1 || { [ "${XRAY_APPLY_EXCLUSIONS:-0}" != 1 ] || exit 1;exit 0; }
 rules=$(ip rule show) || exit 1
 if printf '%s\n' "$rules" | grep -q '^167:'; then
     printf '%s\n' "$rules" | grep -Eq '^167:.*fwmark 0x67(/0xffffffff)?[[:space:]]+lookup 167([[:space:]]|$)' || exit 1
@@ -578,8 +596,8 @@ table ip xray_smart {
  chain lan {
   type filter hook prerouting priority mangle; policy accept;
   iifname != "$LAN_IF" return
-  ct mark & 0x20000000 != 0 counter return
 $(cat "$FW_CANDIDATE.4")
+  ct mark & 0x20000000 != 0 counter return
 $(cat /tmp/xray-smart-endpoints/4.nft)
 $(if jq -e 'any(.outbounds[]?;.tag=="xs-dns-out")' /etc/xray-smart/config.json >/dev/null;then echo '  meta l4proto { tcp, udp } th dport 53 counter tproxy to 127.0.0.1:15353 meta mark set 0x67 accept';echo '  meta l4proto { tcp, udp } th dport 53 counter drop';fi)
   ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return
@@ -591,8 +609,8 @@ table ip6 xray_smart {
  chain lan {
   type filter hook prerouting priority mangle; policy accept;
   iifname != "$LAN_IF" return
-  ct mark & 0x20000000 != 0 counter return
 $(cat "$FW_CANDIDATE.6")
+  ct mark & 0x20000000 != 0 counter return
 $(cat /tmp/xray-smart-endpoints/6.nft)
 
   ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 } return
@@ -998,7 +1016,7 @@ warn(){ issues=$((issues+1)); echo "• $*" >> "$work/problems"; }
 : > "$work/problems"
 {
 echo "Xray Smart · $(date -Iseconds) · https://github.com/mynameisvyach/Xray-Smart"
-echo "Сборка $(grep -E '^[0-9]+-v[0-9]+$' "$ROOT/version") · Xray $(/usr/bin/xray version 2>/dev/null | awk 'NR==1 && $2~/^[0-9.]+$/{print $2}') · $(uname -m)"
+echo "Сборка $(grep -E '^([0-9]+-v[0-9]+|v[0-9]+[.][0-9]+[.][0-9]+)$' "$ROOT/version") · Xray $(/usr/bin/xray version 2>/dev/null | awk 'NR==1 && $2~/^[0-9.]+$/{print $2}') · $(uname -m)"
 echo "OpenWrt $(ubus call system board 2>/dev/null | jq -r '.release.version|select(type=="string" and length>0 and (explode|all(.[];(.>=48 and .<=57) or .==46)))')"
 echo 'Схема LAN → исключения MAC/IP и серверы VLESS → TPROXY IPv4 → правила активного источника. Для ручных VLESS при отказе всех узлов возможен прямой доступ.'
 echo 'Цель анализа: отделить ошибки DNS, узлов, API, перехвата и DAT. Укажи доказательства и недостающие данные. Проверки выполнены с роутера.'
@@ -1049,6 +1067,51 @@ if [ -f "$ROOT/pending-routes.json" ];then routes=$ROOT/pending-routes.json;warn
 jq -c '{fallback:(.fallback|select(.=="proxy" or .=="direct" or .=="block")),counts:([.proxy,.direct,.block]|map([.geosite,.geoip,.domains,.ips]|map(length)))}' "$routes" 2>/dev/null
 echo 'counts: Proxy, Direct, Block. Внутри GeoSite, GeoIP, домены, IP.'
 echo "Исключения $(jq length "$ROOT/exclusions.json" 2>/dev/null), адресов VPN $(jq length /tmp/xray-smart-endpoints/addresses.json 2>/dev/null)"
+for family in ip ip6;do
+    nft list chain "$family" xray_smart lan 2>/dev/null | awk -v family="$family" '
+        /(ether|ip) saddr .*counter packets .*return/ {
+            rules++; for(i=1;i<NF;i++) if($i=="packets") hits+=$(i+1)
+        } END {print family, "правил исключений",rules+0,"пакетов после применения",hits+0}'
+done
+# Only emit fixed labels and timestamps. Do not copy redacted free text.
+events(){
+    echo "$1"
+    tail -c 32768 "$2" 2>/dev/null | tail -n 25 | awk '
+    NF {
+        line=tolower($0); stamp="-"
+        if(match(line,/^[0-9][0-9][0-9][0-9][-\/][0-9][0-9][-\/][0-9][0-9][ t][0-9][0-9]:[0-9][0-9]:[0-9][0-9]/)) stamp=substr(line,1,19)
+        kind=""; cause=""; route=""
+        if($1=="---" && $4~/^(set-exclusions|set-routes|set-dns|sub-list|sub-apply|sub-json|sub-vless|core-update|update-geo|manager-update|enable|disable|restart|diagnose)$/){
+            kind=$4
+            if($2~/^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/) stamp=substr($2,1,19)
+        }
+        else if(line~/accepted/) kind="accepted"
+        else if(line~/rejected/) kind="rejected"
+        else if(line~/failover/) kind="failover"
+        else if(line~/geo:|geosite|geoip/) kind="DAT"
+        else if(line~/error|failed|ошиб/) kind="error"
+        else if(line~/warning/) kind="warning"
+        if(line~/out of memory|oom-kill|killed/) cause="memory"
+        else if(line~/timeout|timed out|deadline exceeded/) cause="timeout"
+        else if(line~/refused/) cause="refused"
+        else if(line~/reset by peer/) cause="reset"
+        else if(line~/unreachable|no route/) cause="unreachable"
+        else if(line~/no such host|lookup/) cause="lookup"
+        else if(line~/http 429/) cause="rate-limit"
+        else if(line~/certificate|x509/) cause="certificate"
+        else if(line~/eof/) cause="EOF"
+        if(line~/-> direct\]/) route="DIRECT"
+        else if(line~/-> block\]/) route="BLOCK"
+        else if(line~/-> proxy-ru[0-9]+\]/) route="PROXY"
+        if(kind==""&&cause==""&&route=="")next
+        print stamp,kind,(line~/udp:/?"UDP":line~/tcp:/?"TCP":""),
+            (line~/reality/?"Reality":line~/tls/?"TLS":line~/dns/?"DNS":""),cause,route
+        shown++
+    } END {if(!shown) print "Нет распознанных событий"}'
+}
+events 'Управление и операции LuCI' "$ROOT/manager.log"
+events 'Ошибки ядра' /tmp/xray-smart-error.log
+events 'Подключения' /tmp/xray-smart-access.log
 if [ -s /tmp/xray-smart-sub-trace ]; then
     echo 'Последняя загрузка подписки'
     tail -18 /tmp/xray-smart-sub-trace
@@ -1124,13 +1187,13 @@ function clean_name(value){
 }
 function discover(){
  let clients=[];let leases=readfile('/tmp/dhcp.leases')||'';
- for(let line in split(leases,'\n')){let v=split(trim(line),/\s+/);if(length(v)>=4)push(clients,{mac:lc(v[1]),ip:v[2],hostname:v[3]=='*'?'':v[3],label:v[3]=='*'?'':v[3]});}
+ for(let line in split(leases,'\n')){let v=split(trim(line),/[[:space:]]+/);if(length(v)>=4 && (v[0]=='0'||int(v[0])>time()) && match(v[1],/^([a-fA-F0-9]{2}:){5}[a-fA-F0-9]{2}$/))push(clients,{mac:lc(v[1]),ip:v[2],hostname:v[3]=='*'?'':v[3],label:v[3]=='*'?'':v[3]});}
  return clients;
 }
 if(op=='validate'){
  let raw=readfile(ARGV[1]);if(!raw||length(raw)>20000)die('Неверный список устройств');
  let input=json(raw);if(type(input)!='array'||length(input)>64)die('До 64 исключений');
- let result=[];
+ let result=[];let clients=discover();let existing=json(readfile('/etc/xray-smart/exclusions.json')||'[]');
  for(let row in input){
   if(type(row)!='object')die('Неверное устройство');
   let id=lc(trim(row.id||''));
@@ -1150,21 +1213,29 @@ if(op=='validate'){
    for(let x in oct)if(!match(x,/^(0|[1-9][0-9]{0,2})$/)||int(x)>255)die('Неверный IP');
   }
   let until=row.until??0;if(type(until)!='int'||until<0||until>2147483647)die('Неверный срок');
-  let old={};let existing=json(readfile('/etc/xray-smart/exclusions.json')||'[]');
+  let old={};
   for(let previous in existing)if(previous.id==id){old=previous;break;}
-  let found={};for(let c in discover())if(c.mac==id||c.ip==id){found=c;break;}
+  let found={};for(let c in clients)if(c.mac==id||c.ip==id){found=c;break;}
   let label=clean_name(row.hostname||row.label||old.hostname||old.label||found.hostname||'');
   if(label==id)label=clean_name(found.hostname||'');
   push(result,{id:id,label:label,hostname:label,ip:cidr?id:(found.ip||row.ip||old.ip||''),mac:cidr?'':(found.mac||row.mac||old.mac||''),until:until});
  }
  if(writefile(ARGV[2],result)==null)die('Нет места');
 }else if(op=='rules'){
- let rows=json(readfile('/etc/xray-smart/exclusions.json')||'[]');let now=time();
+ let rows=json(readfile('/etc/xray-smart/exclusions.json')||'[]');let now=time();let leases=discover();
  for(let row in rows){if(row.until>0&&row.until<=now)continue;
   if(index(row.id,'vpn:')==0)continue;
   let ipv4=index(row.id,':')<0;
   if(ARGV[1]=='4'&&ipv4)print('  ip saddr '+row.id+' counter return\n');
-  else if(!ipv4)print('  ether saddr '+row.id+' counter return\n');
+  else if(!ipv4){
+   print('  ether saddr '+row.id+' counter return\n');
+   // Only a current lease may supply a second match for bridged clients.
+   if(ARGV[1]=='4')for(let client in leases){
+    if(client.mac!=row.id||!match(client.ip,/^([0-9]{1,3}[.]){3}[0-9]{1,3}$/))continue;
+    let valid=true;for(let part in split(client.ip,'.'))if(int(part)>255)valid=false;
+    if(valid)print('  ip saddr '+client.ip+' counter return\n');
+   }
+  }
  }
 }else if(op=='list'){
  let clients=discover();let rows=json(readfile('/etc/xray-smart/exclusions.json')||'[]');
@@ -1203,6 +1274,7 @@ if (index(['direct','proxy','block'], fallback) < 0) die('Неверный ма�
 let result = { version:1, fallback:fallback };
 // Preserve older overlapping rules until the user saves the new layout.
 if (input.skipFallback == true) result.skipFallback = true;
+if (input.useLocalFallback == true) result.useLocalFallback = true;
 let requested = { geosite:[], geoip:[] };
 let assigned={domains:[],ips:[],geosite:[],geoip:[]};
 for (let action in ['block','direct','proxy']) {
@@ -1407,12 +1479,23 @@ else
       if .balancerTag=="auto-proxy" then del(.balancerTag) +
         (if $pool!=null then {balancerTag:("profile-"+($pool|tostring))} else {outboundTag:"proxy-ru01"} end)
       else . end;
+    [$rules[]|.slot as $i|.dnsTarget as $dns|del(.slot,.dnsTarget)|with_entries(select(.value!=null))|
+       .+{type:"field"}+(if $dns then {outboundTag:"profile-dns"} elif $i < -1 then {balancerTag:("profile-"+((-2-$i)|tostring))} else {outboundTag:($i|tag)} end)] as $provider |
+    # Never move the profile's catch-all before the local proxy list.
+    (first(range(0;($provider|length)) as $i | $provider[$i] |
+        select((.network=="tcp,udp" or .network=="udp,tcp") and
+        (del(.type,.network,.outboundTag,.balancerTag,.ruleTag)|length)==0) | $i) // ($provider|length)) as $cut |
+    def isBypass: .outboundTag=="block" or .outboundTag=="direct";
+    def smartProxy:
+      if ($provider[$cut].balancerTag!=null) then del(.outboundTag)+{balancerTag:$provider[$cut].balancerTag}
+      elif (($provider[$cut].outboundTag // "")|startswith("proxy-ru")) then del(.balancerTag)+{outboundTag:$provider[$cut].outboundTag}
+      else localTarget end;
     .routing.rules = ([.routing.rules[]|select(.inboundTag!=null)] +
       [$hops[]|{type:"field",inboundTag:[.tag],balancerTag:.target}] +
-      (if $meta.manualJSON==true then [$local[:-1][]|localTarget] else [] end) +
-      [$rules[]|.slot as $i|.dnsTarget as $dns|del(.slot,.dnsTarget)|with_entries(select(.value!=null))|
-       .+{type:"field"}+(if $dns then {outboundTag:"profile-dns"} elif $i < -1 then {balancerTag:("profile-"+((-2-$i)|tostring))} else {outboundTag:($i|tag)} end)] +
-      (if $meta.manualJSON==true then [$local[-1]|objects|localTarget] else [] end))
+      [$local[:-1][]|select(isBypass)] + $provider[:$cut] +
+      [$local[:-1][]|select(isBypass|not)|smartProxy] + $provider[$cut:] +
+      (if $cut==($provider|length) and ($meta.manualJSON==true or env.XS_USE_LOCAL_FALLBACK=="1")
+       then [$local[-1]|objects|localTarget] else [] end))
   end
 end | configureDNS((env.XS_DNS // "{}"|fromjson);($input[0] // {}))
 XRAY_PROFILE
@@ -1696,7 +1779,7 @@ meta=$ROOT/subscription.json
 saved=$ROOT/saved-subscription.json
 manual=$ROOT/manual-links.txt
 catalog=$ROOT/manual-json.json
-source_files='manual-json.json links.txt subscription.json profile.json config.json saved-subscription.json manual-links.txt'
+source_files='pending-routes.json manual-json.json links.txt subscription.json profile.json config.json saved-subscription.json manual-links.txt'
 list=/tmp/xray-smart-sub-list
 preview=/tmp/xray-smart-sub-preview
 cooldown=/tmp/xray-smart-sub-cooldown
@@ -1716,6 +1799,11 @@ finish(){
     trap - EXIT HUP INT TERM
     set +e
     if [ "$changing" = yes ];then
+        if [ "${started:-no}" = yes ];then
+            rm -f "$ROOT/enabled"
+            /etc/init.d/xray-smart stop
+            /etc/init.d/xray-smart disable
+        fi
         restart_old=yes
         if cmp -s "$work/old/config.json" "$ROOT/config.json" && smart_running; then restart_old=no; fi
         for f in $source_files;do
@@ -1816,7 +1904,7 @@ json_activate(){
     mv "$work/rules" "$ROOT/profile.json"
     rm -f "$meta"
     if [ -s "$work/library" ];then mv "$work/library" "$catalog";fi
-    complete_change 'Ключ включён. Сначала действуют ваши правила, затем правила ключа.'
+    complete_change 'Ключ включён. Работают правила роутера и JSON.'
     exit 0
 }
 public_options(){
@@ -1836,12 +1924,23 @@ activate_subscription(){
 }
 complete_change(){
     # Keep the rollback snapshot until an explicitly selected VLESS passes HTTPS.
-    if [ "${manual_target:-0}" = 0 ];then changing=no;fi
+    case "$mode" in sub-apply|sub-json|sub-vless) allow_start=yes ;; *) allow_start=no ;; esac
     release_health
     rm -f /tmp/xray-smart-scan /tmp/xray-smart-pauses /tmp/xray-smart-miss /tmp/xray-smart-node-probe-* /tmp/xray-smart-health-next /tmp/xray-smart-reserve-last /tmp/xray-smart-better-node "$list" "$preview"
+    if [ "$allow_start" = yes ] && [ ! -f "$ROOT/enabled" ] && [ -f "$input" ] && jq -e '.connect==true' "$input" >/dev/null;then
+        touch "$ROOT/enabled"
+        if ! /etc/init.d/xray-smart enable || ! /etc/init.d/xray-smart start || ! smart_wait;then
+            rm -f "$ROOT/enabled"
+            /etc/init.d/xray-smart stop || true
+            /etc/init.d/xray-smart disable || true
+            stop 'Служба не запустилась. Проверь диагностику.'
+        fi
+        started=yes
+    fi
     if [ -f "$ROOT/enabled" ];then
         if ! XRAY_SELECT=${manual_target:-0} XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh" >/dev/null 2>&1;then
             if [ "${manual_target:-0}" != 0 ];then stop 'Выбранный ключ не прошёл проверку. Возвращаю прежнее подключение.';fi
+            changing=no
             note "$1 Проверь доступность узлов и перехват LAN."
             exit 0
         fi
@@ -1850,6 +1949,24 @@ complete_change(){
     note "$1"
 }
 case "$mode" in
+    sub-vless)
+        smart_storage_ready || stop 'Не хватает места.'
+        begin_change
+        previous=$ROOT/links.txt
+        if has_profile;then
+            previous=$manual
+            if ! is_json;then save_subscription;mv "$work/saved" "$saved";fi
+        fi
+        : > "$work/links"
+        if [ -s "$previous" ];then awk 'NF{print}' "$previous" > "$work/links";fi
+        jq -er '.link | select(type=="string" and startswith("vless://") and length<=2048 and (explode|all(.[];.>=32 and .!=127)))' "$input" >> "$work/links" || stop 'Проверь VLESS-ссылку.'
+        manual_target=$(awk 'END{print NR}' "$work/links")
+        [ "$manual_target" -le 64 ] || stop 'До 64 ручных ключей.'
+        echo '[]' > "$work/rules"
+        prepare_source
+        rm -f "$manual" "$meta" "$ROOT/profile.json"
+        complete_change 'VLESS добавлен и выбран.'
+        exit 0 ;;
     daily|sub-refresh)
         [ -s "$meta" ] || stop 'Сначала включи источник «Подписка».'
         input=$meta ;;
@@ -1979,7 +2096,7 @@ if jq -e '.device!=null' "$input" >/dev/null; then
         | to_entries[] | select(.value!="") | "header = "+((.key+": "+.value)|tojson)
     ' "$work/device" >> "$work/curl"
 else
-    stop 'Открой «Подключения» и заново примени профиль с параметрами устройства.'
+    stop 'Открой «Параметры подписки» и заново примени профиль с параметрами устройства.'
 fi
 
 trace=/tmp/xray-smart-sub-trace
@@ -2182,7 +2299,7 @@ jq -c --slurpfile choices "$work/public" --slurpfile selected "$work/selected" -
 ' "$input" > "$work/meta"
 if cmp -s "$work/links" "$ROOT/links.txt" && cmp -s "$work/rules" "$ROOT/profile.json" && cmp -s "$work/meta" "$meta";then
     [ "$mode" != sub-apply ] || rm -f "$preview" "$list"
-    note 'Подписка проверена. Изменений нет.'
+    if [ "$mode" = sub-apply ] && [ ! -f "$ROOT/enabled" ];then complete_change 'Подписка выбрана.';else note 'Подписка проверена. Изменений нет.';fi
     exit 0
 fi
 activate_subscription
@@ -2197,7 +2314,7 @@ def target($action):
   else {outboundTag:$action} end;
 def rules_for($action):
   $routes[0][$action] as $g |
-  if $routes[0].manualJSON!=true and $action == $routes[0].fallback and ($action=="proxy" or $routes[0].skipFallback==true) then []
+  if $routes[0].mixed!=true and $action == $routes[0].fallback and ($action=="proxy" or $routes[0].skipFallback==true) then []
   else
   ($g.domains + (if $has_geo then [$g.geosite[] | "geosite:" + .] else [] end)) as $domains |
   ($g.ips + (if $has_geo then [$g.geoip[] | "geoip:" + .] else [] end)) as $ips |
@@ -2209,8 +2326,8 @@ def rules_for($action):
 .inbounds += [range(1;$node_count+1) | {tag:("probe-ru"+tostring),listen:"127.0.0.1",port:(10840+.),protocol:"socks",settings:{auth:"noauth",udp:false}}] |
 .routing.domainStrategy="IPOnDemand" |
 .routing.rules = ([{type:"field",inboundTag:["bootstrap-dns"],outboundTag:"direct"}] + [range(1;$node_count+1) | {type:"field",inboundTag:[("probe-ru"+tostring)],outboundTag:("proxy-ru"+(("0"+tostring)[-2:]))}] +
-  (if $routes[0].providerOnly then [] else rules_for("block") + rules_for("direct") + rules_for("proxy") +
-  [{type:"field",network:"tcp,udp"} + target($routes[0].fallback // "direct")] end)) |
+  (rules_for("block") + rules_for("direct") + rules_for("proxy") +
+  [{type:"field",network:"tcp,udp"} + target($routes[0].fallback // "direct")])) |
 if $node_count == 1 then del(.routing.balancers,.observatory)
 else .routing.balancers=[{tag:"auto-proxy",selector:["proxy-ru"],strategy:{type:"random"}}] | del(.observatory,.burstObservatory)
 end
@@ -2388,7 +2505,7 @@ rm -f "$ASSET/geosite.dat.new" "$ASSET/geoip.dat.new"
 ucode "$SYSTEM/routes.uc" normalize "$selected" "$TEMP/routes.json"
 mixed=''
 for prof in "$ROOT/profile.json" "${XRAY_DAT_PROFILE:-/dev/null}/rules"; do
-    if [ -s "$prof" ] && jq -e '.[0].manualJSON==true' "$prof" >/dev/null;then mixed=mixed;fi
+    if [ -s "$prof" ] && jq -e 'type=="array" and length>0' "$prof" >/dev/null;then mixed=mixed;fi
 done
 ucode "$SYSTEM/routes.uc" categories "$TEMP/routes.json" "$TEMP/categories.json" "$mixed"
 # Retain categories used by the running and parked profiles across nightly updates.
@@ -2484,10 +2601,12 @@ if [ "$changed" = no ] && [ ! -f "$ROOT/pending-routes.json" ]; then
         cmp -s "$TEMP/$kind-catalog.json" "$ROOT/$kind-catalog.json" || cp "$TEMP/$kind-catalog.json" "$ROOT/$kind-catalog.json"
     done
     echo current > /tmp/xray-smart-dat-check
+    date -Iseconds > "$ROOT/last-geo-check"
     log 'DAT актуальны.'
     exit 0
 fi
 touch /tmp/xray-smart-dat-offer
+date -Iseconds > "$ROOT/last-geo-check"
 echo available > /tmp/xray-smart-dat-check
 [ "${XRAY_DAT_CHECK:-0}" != 1 ] || exit 0
 progress 'Сборка конфигурации'
@@ -2822,6 +2941,7 @@ read_status(){
     jq -n --arg installed "$installed" --arg policy "$policy" --argjson update "$available" \
         '{installed:$installed,repository:$policy,update_available:$update}' > "$work/status" || return 1
     mv "$work/status" "$ROOT/core-status.json"
+    date -Iseconds > "$ROOT/last-core-check"
 }
 [ "${1:-check}" != update ] || progress '1/4 · Проверяю репозитории OpenWrt'
 smart_apk update > "$work/apk.log" 2>&1 || apk_error 'Индексы OpenWrt недоступны. Ядро не менялось.'
@@ -2872,6 +2992,7 @@ if cmp -s "$work/xray.old" /usr/bin/xray;then
     changed=no
     read_status || { log 'Не удалось подтвердить обновление в apk.';exit 1; }
     [ "$available" = false ] || { log 'apk оставил прежнее ядро. Проверь ограничения версии и приоритет репозиториев.';exit 1; }
+    date -Iseconds > "$ROOT/last-core-update"
     rm -f "$ROOT/core-repair"
     log 'Обновлена ревизия пакета. Бинарник не изменился, перезапуск не нужен.'
     exit 0
@@ -2885,6 +3006,7 @@ if [ -f "$ROOT/enabled" ]; then
     smart_wait && sleep 1 && smart_running || { log 'Ядро не запустилось с текущим конфигом.'; exit 1; }
 fi
 success=yes
+date -Iseconds > "$ROOT/last-core-update"
 rm -f "$ROOT/core-repair" "$ROOT/core-status.json"
 read_status || { log 'Ядро установлено. Нажми «Проверить» для повторного чтения версии.'; exit 0; }
 log "Обновление завершено: $installed"
@@ -2970,12 +3092,14 @@ jq -n --argjson uptime "${uptime:-null}" --argjson pid "$pid" --argjson manualJS
     --arg dat_check "$(cat /tmp/xray-smart-dat-check 2>/dev/null || true)" \
     --arg manager "$(cat "$ROOT/version" 2>/dev/null || true)" \
     --arg core "$(if [ ! -s /tmp/xray-smart-core-version ] || [ /usr/bin/xray -nt /tmp/xray-smart-core-version ];then /usr/bin/xray version 2>/dev/null | head -n 1 > "$work/version";mv "$work/version" /tmp/xray-smart-core-version;fi;cat /tmp/xray-smart-core-version)" \
+    --arg smart_date "$(cat "$ROOT/last-smart-update" 2>/dev/null)" --arg core_date "$(cat "$ROOT/last-core-update" 2>/dev/null)" \
+    --arg core_checked_at "$(cat "$ROOT/last-core-check" 2>/dev/null)" --arg geo_checked_at "$(cat "$ROOT/last-geo-check" 2>/dev/null)" \
     --arg last "$(cat "$ROOT/last-geo-update" 2>/dev/null || echo 'ещё не обновлялись')" \
     --arg job "$(head -c 1024 /tmp/xray-smart-job-status 2>/dev/null || true)" \
     --arg restore "$(cat "$ROOT/restore-status" 2>/dev/null || true)" '
     ($probes|split("\n")) as $delays |
     {pid:$pid,uptime:$uptime,subscription:$subscription,manualJSON:$manualJSON,core_checked:$core_checked,core_repair:$core_repair,core_offer:($core_offer or $core_repair),dat_phase:$dat_phase,dat_check:$dat_check,github:$github,active_node:$active,running:$running,enabled:$enabled,lan:$lan,intercept:$intercept,degraded:$degraded,busy:$busy,
-     core_update_message:$core_message,routes_pending:($subscription==false and $pending=="yes"),manager_version:$manager,core:$core,last_update:$last,job:$job,restore_status:$restore,
+     core_update_message:$core_message,smart_date:$smart_date,core_date:$core_date,core_checked_at:$core_checked_at,geo_checked_at:$geo_checked_at,routes_pending:($pending=="yes"),manager_version:$manager,core:$core,last_update:$last,job:$job,restore_status:$restore,
      nodes:[range(1;$count+1) as $i | {index:$i,pause:($pauses[$i-1] // 0),delay:$delays[$i-1]}]} '
 XRAY_STATUS
     cat > "$SYSTEM/web-job.sh.new" <<'XRAY_WEB_JOB'
@@ -2985,7 +3109,7 @@ action=${1:-}
 path=${2:-}
 case "$action" in
     diagnose|manager-check|dat-check|enable|disable|restart|update-geo|uninstall|core-check|core-update|reset-settings|manager-update|switch-link|select-link) ;;
-    sub-json|sub-json-use|sub-json-rename|sub-json-delete|sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use|set-dns|set-health-settings|set-exclusions|set-routes|import-backup|add-link|set-link|delete-link) ;;
+    sub-vless|sub-json|sub-json-use|sub-json-rename|sub-json-delete|sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use|set-dns|set-health-settings|set-exclusions|set-routes|import-backup|add-link|set-link|delete-link) ;;
     *) rmdir /tmp/xray-smart-web-job.lock 2>/dev/null; exit 2 ;;
 esac
 trap 'rm -f /tmp/xray-smart-web-payload /tmp/xray-smart-web-job.lock/owner.$$; rmdir /tmp/xray-smart-web-job.lock 2>/dev/null || true' EXIT
@@ -3001,7 +3125,7 @@ case "$action" in
             printf 'Готово: %s\n' "$message" > /tmp/xray-smart-job-status
         else echo 'Ошибка: не удалось завершить диагностику.' > /tmp/xray-smart-job-status; fi
         exit "$result" ;;
-    sub-json|sub-json-use|sub-json-rename|sub-json-delete|sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use)
+    sub-vless|sub-json|sub-json-use|sub-json-rename|sub-json-delete|sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use)
         sh /usr/libexec/xray-smart/subscription.sh "$action" >/dev/null 2>&1; result=$?
         if [ "$result" = 0 ]; then prefix=Готово; else prefix=Ошибка; fi
         printf '%s: %s\n' "$prefix" "$(cat /tmp/xray-smart-sub-status 2>/dev/null || echo 'Проверь подписку.')" > /tmp/xray-smart-job-status
@@ -3050,7 +3174,11 @@ case "$action" in
         if [ "$result" = 0 ];then prefix=Готово;else prefix=Ошибка;fi
         printf '%s: %s\n' "$prefix" "${message:-Проверь настройки DNS.}" > /tmp/xray-smart-job-status
         exit "$result" ;;
-    set-health-settings|set-exclusions|set-routes|import-backup|add-link) /usr/libexec/xray-smart/actions.sh "$action" /tmp/xray-smart-web-payload; result=$? ;;
+    set-exclusions)
+        message=$(/usr/libexec/xray-smart/actions.sh "$action" /tmp/xray-smart-web-payload);result=$?
+        if [ "$result" = 0 ];then printf 'Готово: %s\n' "$message";else echo 'Ошибка: исключения не применены. Проверь адрес и журнал управления.';fi > /tmp/xray-smart-job-status
+        exit "$result" ;;
+    set-health-settings|set-routes|import-backup|add-link) /usr/libexec/xray-smart/actions.sh "$action" /tmp/xray-smart-web-payload; result=$? ;;
     *) /usr/libexec/xray-smart/actions.sh "$action"; result=$? ;;
 esac
 rm -f /tmp/xray-smart-web-payload
@@ -3163,7 +3291,7 @@ restore_backup() {
     mkdir -p "$ROOT/geo"
     # Validate all sources before acquiring missing assets or changing service state.
     mixed=''
-    if jq -e '.profile[0].manualJSON==true' "$source" >/dev/null;then mixed=mixed;fi
+    if jq -e '.subscription!=null or ((.profile // [])|length>0)' "$source" >/dev/null;then mixed=mixed;fi
     ucode "$SYSTEM/routes.uc" categories "$work/routes.json" "$work/categories.json" "$mixed"
     jq -c 'if .subscription!=null and ((.profile // [])==[]) then [{defaultSlot:1,strategy:"AsIs"}] else .profile // [] end' "$source" > "$work/profile.json"
     if [ -s "$work/links.txt" ];then
@@ -3830,7 +3958,7 @@ return {
         let s=req.args.data;
         if(type(s)!='string'||length(s)>60000)return {ok:false,message:'Слишком большой профиль (до 60 000 байт)'};
         let b=parse(s,null);
-        if(type(b)!='object'||type(b.action)!='string'||index(['sub-json','sub-json-use','sub-json-rename','sub-json-delete','sub-list','sub-apply','sub-import','sub-refresh','sub-forget','sub-manual','sub-use'],b.action)<0)return {ok:false,message:'Неверное действие'};
+        if(type(b)!='object'||type(b.action)!='string'||index(['sub-vless','sub-json','sub-json-use','sub-json-rename','sub-json-delete','sub-list','sub-apply','sub-import','sub-refresh','sub-forget','sub-manual','sub-use'],b.action)<0)return {ok:false,message:'Неверное действие'};
         return queued(b.action,s,null);
     }},
     exportBackup:{args:{offset:0,token:''},call:function(req) {
@@ -3882,11 +4010,11 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='v1.0.0';
+var UI_VERSION='v1.1.0';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links');
-var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), addLink=call('addLink',['link']), deleteLink=call('deleteLink',['index','expected']);
-var saveRoutes=call('setCategories',['data']), getCopy=call('exportBackup',['offset','token']), putCopy=call('importBackup',['data','offset','token','more']), configCall=call('configuration');
+var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), deleteLink=call('deleteLink',['index','expected']);
+var saveRoutes=call('setCategories',['data']), getCopy=call('exportBackup',['offset','token']), putCopy=call('importBackup',['data','offset','token','more']);
 var devicesCall=call('devices'),setExclusions=call('setExclusions',['data']);
 var setDNS=call('setDNS',['data']),dnsSettings=call('dnsSettings');
 var healthSettings=call('healthSettings'),setHealthSettings=call('setHealthSettings',['data']);
@@ -3963,14 +4091,14 @@ return view.extend({
                 'Применить новые базы DAT? Служба может перезапуститься.'][i];
             var accept=E('button',{type:'button',class:'btn cbi-button-action',click:function(){
                 if(accept.disabled)return;
-                accept.disabled=true;ui.hideModal();
+                accept.disabled=true;closePanel();
                 if(btn.hidden||btn.disabled||latest.busy||updatePending||(i===0&&digest!==(latest.github||{}).digest)){
                     notify({ok:false,message:'Состояние изменилось. Проверь доступность обновления ещё раз.'});return;
                 }
                 sendUpdate(installActions[i],digest);
             }},'Установить');
-            ui.showModal('Обновление · '+components[i],[E('p',{},document.createTextNode(note)),
-                E('div',{class:'right'},[E('button',{type:'button',class:'btn',click:ui.hideModal},'Отмена'),document.createTextNode(' '),accept])]);
+            openPanel('Обновление · '+components[i],[E('p',{},document.createTextNode(note)),
+                E('div',{class:'right'},[E('button',{type:'button',class:'btn',click:closePanel},'Отмена'),document.createTextNode(' '),accept])]);
         }},'Установить обновление');
         return btn;
     }
@@ -3990,8 +4118,8 @@ return view.extend({
             var fields={},definitions=[['pause_minutes','Пауза после ручной смены, минут',30,1,1440],['active_interval','Активный узел, секунд',15,5,300],['reserve_interval','Резервные узлы, секунд',60,15,3600],['switch_cooldown','Пауза между сменами ради пинга, секунд',300,0,3600],['improvement_percent','Улучшение не менее, %',30,10,90],['improvement_ms','Улучшение не менее, мс',100,20,2000],['stable_rounds','Последовательных подтверждений',3,2,10]];
             var rows=definitions.map(function(d){var input=E('input',{type:'number',min:d[3],max:d[4],value:saved[d[0]]==null?d[2]:saved[d[0]],style:'width:110px'});fields[d[0]]=input;return E('label',{style:'display:flex;justify-content:space-between;gap:15px;margin:10px 0'},[d[1],input]);});
             rows.unshift(E('p',{},'При отказе активного узла резервные проверяются сразу. Ограничения смены ради меньшего пинга на аварийное переключение не действуют.'));
-            rows.push(E('div',{style:'display:flex;gap:8px'},[E('button',{class:'btn',click:function(){ui.hideModal();}},'Отмена'),E('button',{class:'btn cbi-button-positive',click:function(){var settings={};definitions.forEach(function(d){settings[d[0]]=Number(fields[d[0]].value);});result(setHealthSettings(JSON.stringify(settings)));ui.hideModal();}},'Сохранить')]));
-            ui.showModal('Проверки и переключение узлов',rows);
+            rows.push(E('div',{style:'display:flex;gap:8px'},[E('button',{class:'btn',click:function(){closePanel();}},'Отмена'),E('button',{class:'btn cbi-button-positive',click:function(){var settings={};definitions.forEach(function(d){settings[d[0]]=Number(fields[d[0]].value);});result(setHealthSettings(JSON.stringify(settings)));closePanel();}},'Сохранить')]));
+            openPanel('Проверки и переключение узлов',rows);
         });
     }
     var fullLog;
@@ -4023,7 +4151,7 @@ return view.extend({
                 if(chars>2000000){paused=true;pause.textContent='Продолжить';note.textContent='Окно заполнено. Скачай текст перед продолжением. При возобновлении окно очистится.';}
             }).catch(function(e){note.textContent='Связь прервана, повторяю: '+e;}).finally(function(){if(!closed)setTimeout(tick,1000);});
         }
-        ui.showModal(title,[note,box,E('div',{style:'display:flex;gap:8px;flex-wrap:wrap'},[
+        openPanel(title,[note,box,E('div',{style:'display:flex;gap:8px;flex-wrap:wrap'},[
             pause,
             E('button',{class:'btn',click:function(){reset(0);}},'Показать с начала'),
             E('button',{class:'btn',click:function(){box.scrollTop=box.scrollHeight;}},'К последним строкам'),
@@ -4033,24 +4161,22 @@ return view.extend({
                 var wasPaused=paused;paused=true;epoch++;
                 clearLog(kind).then(function(r){if(r.ok)reset(0);else notify(r);}).finally(function(){paused=wasPaused;});
             }},'Очистить журнал'),
-            E('button',{class:'btn',click:function(){closed=true;fullLog=null;ui.hideModal();readPreview();}},'Закрыть')
+            E('button',{class:'btn',click:function(){closed=true;fullLog=null;closePanel();}},'Закрыть')
         ])]);
         tick();
     }
-    // A native dialog preserves an already open LuCI log or key editor underneath it.
+    var confirmation=E('section',{hidden:true});
     function ask(text){
+        if(!confirmation.hidden)return Promise.resolve(false);
         return new Promise(function(resolve){
-            var box=E('dialog',{class:'xs xs-dialog',style:'width:min(420px,92vw);border:1px solid #405064;margin:auto;max-height:85vh;overflow:auto'});
-            function finish(ok){box.remove();resolve(ok);}
-            box.append(E('strong',{},'Подтверждение'),E('p',{},document.createTextNode(text)),
-                E('div',{class:'xs-row'},[
-                    E('button',{type:'button',class:'btn',click:function(){finish(false);}},'Отмена'),
-                    E('button',{type:'button',class:'btn cbi-button-action',click:function(){finish(true);}},'Подтвердить')
-                ]));
-            box.addEventListener('cancel',function(e){e.preventDefault();finish(false);});
-            document.body.appendChild(box);
-            if(typeof box.showModal==='function')box.showModal();
-            else{box.setAttribute('open','');box.setAttribute('style','position:fixed;inset:0;z-index:100000;margin:auto;width:min(420px,92vw);height:fit-content');}
+            function finish(ok){
+                confirmation.hidden=true;confirmation.replaceChildren();body.hidden=false;nav.hidden=!activeTab;
+                resolve(ok);
+            }
+            var cancel=E('button',{type:'button',class:'btn',click:function(){finish(false);}},'Отмена');
+            confirmation.replaceChildren(E('strong',{},'Подтверждение'),E('p',{},document.createTextNode(text)),
+                E('div',{class:'xs-row'},[cancel,E('button',{type:'button',class:'btn cbi-button-action',click:function(){finish(true);}},'Подтвердить')]));
+            body.hidden=true;nav.hidden=true;confirmation.hidden=false;cancel.focus();
         });
     }
     function logButton(kind,title){return E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){openLog(kind,title);}},title);}
@@ -4059,16 +4185,15 @@ return view.extend({
     function setStatus(s){
         latest=s;statusOffline=false;
         switcher.hidden=!!s.subscription||!!s.manualJSON;
-        if(routeHelp){
-            routeHelp.textContent=s.manualJSON?'Сначала все явные правила BLOCK → DIRECT → PROXY, затем правила JSON. Если ничего не совпало, действует общий выбор.':'Правила общего блока сохраняются, но после применения работают только два других блока. Порядок проверки оставшихся правил — BLOCK → DIRECT → PROXY. Нажми ×, чтобы освободить пункт.';
-            routeFooter.textContent=s.manualJSON?'PROXY использует первую непустую группу JSON или первый VLESS.':'При отказе всех узлов LAN переходит на прямой доступ, включая заблокированные адреса.';
-            if(updateCounts&&routeHelp.mixed!==!!s.manualJSON){routeHelp.mixed=!!s.manualJSON;updateCounts();}
+        var mixed=!!(s.subscription||s.manualJSON);
+        routeHelp.textContent=mixed?'Сначала BLOCK и DIRECT роутера, затем конкретные правила профиля. PROXY использует маршрут профиля перед общим правилом.':'Порядок проверки — BLOCK → DIRECT → PROXY. Списки общего действия сохраняются и пропускаются.';
+        routeFooter.textContent=mixed?'Выбор для несовпадений действует, если у профиля нет подходящего правила.':'Если все узлы недоступны, LAN работает напрямую.';
+        if(profileDefault.hidden===!!s.subscription){
+            profileDefault.hidden=!s.subscription;
+            fallbackSelect.value=s.subscription&&!routeSaved.useLocalFallback?'profile':routeSaved.fallback||'direct';
         }
-        if(tabs&&tabs[1]){
-            tabs[1].btn.hidden=!!s.subscription;
-            if(s.subscription&&!tabs[1].panel.hidden)activate(0);
-        }
-
+        if(updateCounts&&routeHelp.mixed!==mixed){routeHelp.mixed=mixed;updateCounts();}
+        paintDates(s);
         var gh=s.github||{};
         githubText.textContent=(gh.message||'Проверка GitHub в 03:00 МСК')+(gh.checked?' · '+new Date(gh.checked).toLocaleString('ru-RU'):'');
         versions.textContent='Smart '+UI_VERSION+'   ·   '+((s.core||'Xray').split(' (')[0]);
@@ -4087,7 +4212,7 @@ return view.extend({
         switcher.title=switcher.disabled?'Нужны активный ключ, резервный ключ и свободная служба':'Проверить резерв и временно исключить текущий ключ';
         var names={'manager-check':'Проверка Xray Smart завершена','core-check':'Проверка ядра завершена','dat-check':'Проверка DAT завершена','reset-settings':'Настройки сброшены','delete-link':'Ключ удалён','add-link':'Ключ добавлен','set-link':'Ключ заменён','set-routes':'Маршруты сохранены','set-exclusions':'Исключения сохранены','set-health-settings':'Параметры проверок сохранены','update-geo':'Базы DAT обновлены','enable':'Служба включена','disable':'Служба выключена','restart':'Служба перезапущена','repair':'Диагностика завершена'};
         job.textContent=s.busy?((s.job||'').startsWith('Обновление ·')?s.job:'Выполняется операция…'):names[(s.job||'').replace(/^Готово: /,'')]||s.job||'';
-        notice.textContent=[s.nodes&&!s.nodes.length?'Добавь ключ или подписку на главной, затем включи службу и обнови DAT.':'',s.lan==='held'?'Правила LAN ещё активны, но работа службы не подтверждена. Связь может прерываться.':s.lan==='partial'?'Не хватает правил перехвата LAN. Если предупреждение не исчезнет, запусти диагностику.':s.enabled&&!s.intercept?'LAN работает напрямую. Правила Xray сейчас не действуют.':'',s.routes_pending?'Часть правил ожидает DAT. Обнови базы для применения всех категорий.':''].filter(Boolean).join(' ');
+        notice.textContent=[s.nodes&&!s.nodes.length?'Нажми «+ Добавить» и вставь подписку, VLESS или JSON Xray.':'',s.lan==='held'?'Правила LAN ещё активны, но работа службы не подтверждена. Связь может прерываться.':s.lan==='partial'?'Не хватает правил перехвата LAN. Если предупреждение не исчезнет, запусти диагностику.':s.enabled&&!s.intercept?'LAN работает напрямую. Правила Xray сейчас не действуют.':'',s.routes_pending?'Часть правил ожидает DAT. Обнови базы для применения всех категорий.':''].filter(Boolean).join(' ');
         notice.className='xs-alert';
         if(!s.busy&&s.job==='Готово: manager-update')job.textContent='Обновление завершено';
         if(!s.busy&&(s.job||'')==='Готово: core-update')job.textContent=s.core_update_message||s.job;
@@ -4095,7 +4220,7 @@ return view.extend({
         if(!s.subscription&&!s.manualJSON&&activeTab===0)(s.nodes||[]).forEach(function(n){if(metrics[n.index])metrics[n.index].textContent=(n.index===s.active_node?'Активен · ':'')+(n.pause?'Пауза ещё '+Math.ceil(n.pause/60)+' мин':'HTTPS · '+n.delay);});
         if(wasBusy&&!s.busy){
             var done=afterAction;afterAction=null;
-            if((done==='add-link'||done==='sub-json')&&(s.job||'').startsWith('Готово:'))clearNewKey();
+            if((done==='sub-apply'||done==='sub-vless'||done==='sub-json')&&(s.job||'').startsWith('Готово:'))clearNewKey();
             if(done&&done.indexOf('sub-')===0){
                 subLoad(done==='sub-list',done).then(function(){
                     if(done!=='sub-list'){
@@ -4158,15 +4283,15 @@ return view.extend({
     }
     function renameKey(index,link){
         var field=E('input',{type:'text',maxlength:80,style:'width:100%',value:link.includes('#')?label(link):''});
-        ui.showModal('Название ключа №'+index,[field,E('div',{class:'xs-row'},[
+        openPanel('Название ключа №'+index,[field,E('div',{class:'xs-row'},[
             E('button',{class:'btn cbi-button-action',click:function(){
                 var name=field.value.trim();
                 var updated=link.split('#')[0]+(name?'#'+encodeURIComponent(name):'');
                 if(updated.length>2048){notify({ok:false,message:'Сократи название ключа.'});return;}
-                ui.hideModal();
+                closePanel();
                 result(setLink(index,updated),'links');
             }},'Сохранить название'),
-            E('button',{class:'btn',click:ui.hideModal},'Отмена')
+            E('button',{class:'btn',click:closePanel},'Отмена')
         ])]);
     }
     function loadManualLinks(){
@@ -4228,7 +4353,7 @@ return view.extend({
         subSelect=E('select',{style:'width:100%'}),subMessage=E('p'),subActions=E('div'),subChoice=E('div'),hasManual=false,subActive=false,linked=false,sourceURL='';
     async function subRun(action){
         if(latest.busy)return;
-        var payload={action:action};
+        var payload={action:action,connect:action==='sub-apply'};
         if(action==='sub-list'||action==='sub-apply'||action==='sub-import'){
             payload.url=subURL.value.trim();
             payload.userAgent=agentInput.value.trim();
@@ -4293,7 +4418,7 @@ return view.extend({
         useSub=subBtn('Включить подписку','sub-use'),forgetSub=subBtn('Удалить подписку','sub-forget');
     var sourceMode='',extracting=false,hasSaved=false,jsonActive=false,savedChoices=[],savedName='',savedEntry='';
     var jsonKeys=[],activeJSONName='';
-    var jsonBox=E('div',{class:'xs-key',hidden:true}),jsonText=E('textarea',{rows:2,placeholder:'Вставь vless://… или JSON Xray',autocomplete:'off',spellcheck:false,style:'width:100%;font-family:monospace'});
+    var jsonBox=E('div',{class:'xs-key',hidden:true}),jsonText=E('textarea',{rows:2,placeholder:'HTTPS-подписка, vless://… или JSON Xray',autocomplete:'off',spellcheck:false,style:'width:100%;font-family:monospace'});
     var jsonName=E('input',{type:'text',placeholder:'Название (необязательно)',maxlength:96,autocomplete:'off'}),jsonEntry=E('select',{hidden:true});
     function sendJSON(data){
         if(latest.busy)return;
@@ -4308,7 +4433,15 @@ return view.extend({
         return obj;
     }
     jsonText.addEventListener('input',function(){
+        var raw=jsonText.value.trim(),url=/^https:\/\//i.test(raw);
+        if(url&&sourceMode!=='subscription')showSource('subscription');
+        jsonBox.hidden=false;connectRow.hidden=url;sourceForm.hidden=!url;
+        subURL.hidden=true;subURL.value=url?raw:'';
+        invalidateChoice();updateDeviceFields();mountInputs();
+        if(!agentEdited)agentInput.value='';
+        addSource.textContent='Отмена';
         jsonEntry.hidden=true;jsonEntry.value='';
+        if(url)return;
         try{
             var obj=parseJSONKey(), tags=[];
             (obj.routing&&obj.routing.rules||[]).forEach(function(rule){
@@ -4321,13 +4454,13 @@ return view.extend({
     });
     function renameJSON(item){
         var field=E('input',{type:'text',maxlength:96,style:'width:100%',value:item.name});
-        ui.showModal('Название ключа',[field,E('div',{class:'xs-row'},[
+        openPanel('Название ключа',[field,E('div',{class:'xs-row'},[
             E('button',{class:'btn cbi-button-action',click:function(){
                 var name=field.value.trim();
                 if(!name||name===item.name)return;
-                ui.hideModal();sendJSON({action:'sub-json-rename',name:item.name,newName:name});
+                closePanel();sendJSON({action:'sub-json-rename',name:item.name,newName:name});
             }},'Сохранить название'),
-            E('button',{class:'btn',click:ui.hideModal},'Отмена')
+            E('button',{class:'btn',click:closePanel},'Отмена')
         ])]);
     }
     function clearNewKey(){
@@ -4339,7 +4472,7 @@ return view.extend({
         if(raw.startsWith('vless://')){
             var value=name?raw.split('#')[0]+'#'+encodeURIComponent(name):raw;
             if(value.length>2048||/[\r\n]/.test(value)){notify({ok:false,message:'Вставь одну VLESS-ссылку до 2048 символов.'});return;}
-            afterAction='add-link';result(addLink(value),'links');return;
+            sendJSON({action:'sub-vless',link:value,connect:true});return;
         }
         var obj;
         try{obj=parseJSONKey();}catch(e){notify({ok:false,message:'Вставь ссылку VLESS или один JSON Xray с массивом outbounds.'});return;}
@@ -4348,9 +4481,10 @@ return view.extend({
             name=base;
             for(var i=2;jsonKeys.some(function(k){return k.name===name;});i++)name=base+' '+i;
         }
-        sendJSON({action:'sub-json',name:name,profile:obj,saveOnly:true,lanEntry:jsonEntry.value||''});
+        sendJSON({action:'sub-json',name:name,profile:obj,saveOnly:false,connect:true,lanEntry:jsonEntry.value||''});
     }
-    jsonBox.append(jsonText,E('div',{class:'xs-row'},[jsonName,jsonEntry,E('button',{class:'btn cbi-button-action',click:addManualKey},'+ Добавить')]));
+    var connectRow=E('div',{class:'xs-row'},[jsonName,jsonEntry,E('button',{class:'btn cbi-button-action',click:addManualKey},'Подключить')]);
+    jsonBox.append(jsonText,connectRow);
     var sourceContainer=E('div'),sourceTabs=E('div',{class:'xs-row'}),sourceForm=E('div',{class:'xs-key',role:'group'});
     var manualTab=E('button',{class:'btn',click:function(){if(!latest.busy){
         showSource('manual');
@@ -4413,7 +4547,7 @@ return view.extend({
         manualTab.setAttribute('aria-pressed',String(manual));
         subscriptionTab.setAttribute('aria-pressed',String(!manual));
         links.hidden=!manual||extracting;
-        jsonBox.hidden=true;
+        jsonBox.hidden=true;subURL.hidden=false;
         if(!manual&&!keep&&linked&&savedChoices.length)fillChoices(savedChoices,true);
         addSource.textContent=extracting?'Отмена':'+ Добавить';
 
@@ -4421,8 +4555,9 @@ return view.extend({
         manualSub.hidden=!manual;
         manualSub.disabled=!subActive&&(!jsonActive||!hasManual);
         manualSub.textContent=subActive?'Включить ручной режим':jsonActive?'Включить список VLESS':'Ручной режим включён';
-        sourceForm.hidden=manual?!extracting:!!(linked&&savedChoices.length&&!keep);
-        if(!manual)addSource.textContent=sourceForm.hidden?'+ Добавить':'Скрыть форму';
+        sourceForm.hidden=!extracting&&!keep;
+        if(!sourceForm.hidden)addSource.textContent='Отмена';
+        editSubscription.hidden=manual||!linked;
         mountInputs();
         refreshSub.hidden=manual||!subActive||!linked;
         useSub.hidden=manual||subActive||!hasSaved;
@@ -4469,24 +4604,21 @@ return view.extend({
     subChoice.append(subSelect,entryRow,applySub,importSub,choiceNote);
     sourceForm.append(deviceFields,agentRow,E('div',{class:'xs-row'},[subURL,subBtn('Загрузить подключения','sub-list')]),subChoice);
     var profileRows=E('div',{class:'xs-profiles'}),profileHeader=E('strong'),sourceTools=E('div',{class:'xs-line'});
+    var editSubscription=E('button',{class:'btn',click:function(){
+        showSource('subscription');sourceForm.hidden=false;mountInputs();subURL.focus();addSource.textContent='Отмена';
+    }},'Параметры подписки');
     var addSource=E('button',{class:'xs-add',click:function(){
         sourceScroll.scrollTop=0;
-        if(sourceMode==='manual'){
-            if(extracting){showSource('manual');return;}
-            jsonBox.hidden=!jsonBox.hidden;
-            if(!jsonBox.hidden)jsonText.focus();
-        }else{
-            sourceForm.hidden=!sourceForm.hidden;
-            addSource.textContent=sourceForm.hidden?'+ Добавить':'Скрыть форму';
-            mountInputs();
-            if(!sourceForm.hidden)subURL.focus();
-        }
+        var cancel=extracting||!jsonBox.hidden||!sourceForm.hidden;
+        showSource(sourceMode||'manual');clearNewKey();
+        if(cancel)return;
+        jsonBox.hidden=false;connectRow.hidden=false;addSource.textContent='Отмена';jsonText.focus();
     }},'+ Добавить');
     var more=E('button',{class:'xs-more',title:'Проверки и переключение узлов','aria-label':'Проверки и переключение узлов',click:openHealthSettings},'•••');
     sourceTools.append(sourceTabs,addSource,more);
     var sourceHead=E('div',{class:'xs-line xs-source-head'},[profileHeader,refreshSub]);
     subPane.setAttribute('class','xs-source');
-    var sourceScroll=E('div',{class:'xs-source-scroll'},[sourceHead,subActions,sourceContainer,jsonBox,profileRows,manualContainer,subMessage]);
+    var sourceScroll=E('div',{class:'xs-source-scroll'},[jsonBox,sourceContainer,sourceHead,subActions,profileRows,manualContainer,subMessage]);
     subPane.append(sourceTools,sourceScroll);
     function profileList(){
         profileRows.replaceChildren();
@@ -4511,13 +4643,13 @@ return view.extend({
                 if(x.issue||x.complex||(x.entries||[]).length||x.skipped||!subSelect.value){
                     sourceForm.hidden=false;addSource.textContent='Скрыть форму';mountInputs();subChoice.scrollIntoView({block:'nearest'});return;
                 }
-                if(!active)subRun('sub-apply');
+                if(!active||!latest.enabled)subRun('sub-apply');
             }},[E('span',{class:'xs-symbol'},document.createTextNode(icon)),E('strong',{},document.createTextNode(text)),
                 E('small',{},x.issue||x.complex?'Подробнее':(x.count||0)+' VLESS'),E('span',{},active?'✓':'○')]);
             profileRows.appendChild(pick);
         });
     }
-    sourceForm.appendChild(forgetSub);
+    subActions.append(editSubscription,forgetSub);
     function fillChoices(choices,reuse){
         subSelect.replaceChildren(E('option',{value:''},'Выбери подключение'));
         choices.forEach(function(x,i){
@@ -4551,7 +4683,7 @@ return view.extend({
             savedDevice=v.customDevice?{id:v.deviceID||'',hasID:!!v.hwid,model:v.deviceModel||'',platform:[v.deviceOS,v.deviceVersion].filter(Boolean).join(' ')}:null;
             useSub.textContent='Включить подписку · '+currentName;
             var resetView=!sourceMode||(!showList&&(latest.job||'').startsWith('Готово:'));
-            var keepManual=action==='sub-import'||(action&&action.indexOf('sub-json')===0);
+            var keepManual=action==='sub-vless'||action==='sub-import'||(action&&action.indexOf('sub-json')===0);
             showSource(resetView?(subActive&&!keepManual?'subscription':'manual'):sourceMode,!resetView&&extracting,!resetView);
             overview(latest);
             if(showList&&!(latest.job||'').startsWith('Ошибка:')){
@@ -4560,13 +4692,15 @@ return view.extend({
         });
     }
     var fallbackSelect=E('select',{},[E('option',{value:'direct'},'Direct — напрямую'),E('option',{value:'proxy'},'Proxy — через VPN'),E('option',{value:'block'},'Block — блокировать')]);
+    var routeSaved={},profileDefault=E('option',{value:'profile',hidden:true},'Как в подписке');
+    fallbackSelect.appendChild(profileDefault);
     var routeHelp=E('p'),routeFooter=E('small'),updateCounts;
     var collect;
     function renderRoutes(info){
         var saved=info.routes||{}, kinds={geosite:'GeoSite',geoip:'GeoIP',domains:'Домены',ips:'IPv4 / CIDR'};
         var titles={proxy:'PROXY',direct:'DIRECT',block:'BLOCK'},owners={},cards={},active='geosite',duplicates=0;
         var bar=E('div',{class:'xs-row'}),board=E('div',{class:'xs-board'}),warning=E('small'),buttons={};
-        fallbackSelect.value=saved.fallback||'direct';
+        routeSaved=saved;fallbackSelect.value=!profileDefault.hidden&&!saved.useLocalFallback?'profile':saved.fallback||'direct';
         function canonical(k,v){
             v=v.trim().toLowerCase();
             if(k==='domains'&&v&&!/^(domain:|full:)/.test(v))return 'domain:'+v.replace(/^\*\./,'');
@@ -4612,9 +4746,9 @@ return view.extend({
                 if(!list.childElementCount)list.textContent=(info[k]||[]).length?'Нет свободных совпадений':'Обнови DAT для загрузки каталога.';
             }
             update();if(geo){field.addEventListener('input',search);search();}
-            ui.showModal(titles[a]+' · '+kinds[k],[caption,field,list,E('button',{class:'btn cbi-button-action',click:function(){
-                if(assign(a,k,geo?Array.from(chosen):field.value.split(/\r?\n/)))ui.hideModal();
-            }},'Добавить'),E('button',{class:'btn',click:function(){ui.hideModal();}},'Отмена')]);
+            openPanel(titles[a]+' · '+kinds[k],[caption,field,list,E('button',{class:'btn cbi-button-action',click:function(){
+                if(assign(a,k,geo?Array.from(chosen):field.value.split(/\r?\n/)))closePanel();
+            }},'Добавить'),E('button',{class:'btn',click:function(){closePanel();}},'Отмена')]);
         }
         Object.keys(titles).forEach(function(a){
             var count=E('small'),items=E('div',{class:'xs-tags'});
@@ -4630,7 +4764,7 @@ return view.extend({
             });
             Object.keys(cards).forEach(function(a){
                 var c=cards[a],k=active,arr=values(a,k);
-                c.items.replaceChildren();c.count.textContent=kinds[k]+' · '+arr.length+' / '+limit(k)+(a===fallbackSelect.value&&!latest.manualJSON?' · по умолчанию, правила пропускаются':'');
+                c.items.replaceChildren();c.count.textContent=kinds[k]+' · '+arr.length+' / '+limit(k)+(a===fallbackSelect.value&&!latest.manualJSON&&!latest.subscription?' · по умолчанию, правила пропускаются':'');
                 if(!arr.length)c.items.appendChild(E('small',{},'Пока пусто'));
                 arr.forEach(function(v){
                     var tag=E('button',{type:'button',class:'xs-tag',title:'Освободить '+v,click:function(){
@@ -4641,7 +4775,7 @@ return view.extend({
             });
         }
         collect=function(){
-            var out={version:1,fallback:fallbackSelect.value,skipFallback:true};
+            var out={version:1,fallback:fallbackSelect.value==='profile'?saved.fallback||'direct':fallbackSelect.value,skipFallback:true,useLocalFallback:latest.subscription?fallbackSelect.value!=='profile':!!saved.useLocalFallback};
             Object.keys(titles).forEach(function(a){out[a]={};Object.keys(kinds).forEach(function(k){out[a][k]=values(a,k);});});
             return out;
         };
@@ -4666,25 +4800,8 @@ return view.extend({
         try {
             var r=await diagnosticReport();
             if(!r.ok){notify(r);return;}
-            var config=E('details',{},[E('summary',{},'Конфигурация Xray')]);
-            var loaded=false;
-            config.addEventListener('toggle',async function(){
-                if(!config.open||loaded)return;
-                loaded=true;
-                var box=E('p',{},'Загрузка…');
-                config.appendChild(box);
-                try {
-                    var c=await configCall();
-                    if(!c.ok){box.textContent=c.message;return;}
-                    var text=JSON.stringify({awaiting_dat:c.pending,configured_categories:c.configured_categories,xray:c.configuration},null,2);
-                    box.textContent='Локальный просмотр. Здесь могут быть адреса серверов и правила. Полный текст в отчёт не включается.';
-                    config.appendChild(E('textarea',{readonly:true,rows:16,style:'width:100%;font-family:monospace'},text));
-                    config.appendChild(E('button',{class:'btn',click:function(){download('xray-smart-config-redacted.json',text);}},'Скачать JSON'));
-                } catch(e){box.textContent='Не удалось загрузить конфигурацию.';}
-            });
-            ui.showModal('Данные для диагностики',[E('textarea',{readonly:true,rows:18,style:'width:100%;font-family:monospace'},r.report),config,
-                E('button',{class:'btn',click:function(){download('xray-smart-diagnostic.log',r.report);}},'Скачать отчёт для ИИ'),
-                E('button',{class:'btn',click:ui.hideModal},'Закрыть')]);
+            download('xray-smart-diagnostic.log',r.report);
+            job.textContent='Отчёт с журналами подготовлен для скачивания.';
         }catch(e){notify({ok:false,message:String(e)});}
     }
     var deviceBox=E('div');
@@ -4702,16 +4819,27 @@ return view.extend({
         }
         return id.toLowerCase();
     }
-    var deviceDirty=false;function saveDevices(v){deviceDirty=true;return result(setExclusions(v));}
-    function renderDevices(){devicesCall().then(function(v){
-        clients=v.clients||[];clientCount.textContent=String(clients.length);
+    var deviceDirty=false;function saveDevices(v){if(latest.busy)return;deviceDirty=true;return result(setExclusions(v));}
+    var deviceRequest=0;
+    function renderDevices(){var request=++deviceRequest;devicesCall().then(function(v){
+        if(request!==deviceRequest)return;
+        if(!Array.isArray(v.exclusions)||!Array.isArray(v.clients))throw Error('Не удалось прочитать исключения. Список не изменён.');
+        var loadedAt=Date.now();
+        function now(){return v.now?v.now+Math.floor((Date.now()-loadedAt)/1000):Math.floor(Date.now()/1000);}
         var exclusions=v.exclusions||[];excludedCount.textContent=String(exclusions.filter(function(x){return !x.until||x.until>(v.now||Date.now()/1000);}).length);deviceBox.replaceChildren();
         var table=E('table',{class:'table',style:'width:100%;border-collapse:collapse'},[E('tr',{},['Имя','Адрес','MAC / транспорт','Срок','Действия'].map(function(t){return E('th',{style:'text-align:left;padding:10px'},t);}))]);
         exclusions.forEach(function(row){
             var c=(v.clients||[]).find(function(x){return x.mac===row.id||x.ip===row.id;})||{};
             var name=row.hostname||(row.label!==row.id?row.label:'')||c.hostname||c.label||'Без имени';
             var remaining=row.until?Math.max(0,Math.ceil((row.until-(v.now||Date.now()/1000))/60))+' мин':'постоянно';
-            var actions=E('td',{},[E('button',{class:'btn',click:function(){var label=window.prompt('Имя только в Xray Smart (DHCP не меняется)',name==='Без имени'?'':name);if(label===null)return;row.hostname=label;row.label=label;saveDevices(JSON.stringify(exclusions));}},'Имя'),E('button',{class:'btn',click:function(){var minutes=window.prompt('Новый срок в минутах; 0 — постоянно','60');if(minutes===null)return;var n=Number(minutes);if(!Number.isInteger(n)||n<0||n>525600)return;row.until=n?Math.floor(Date.now()/1000)+n*60:0;saveDevices(JSON.stringify(exclusions));}},'Продлить'),E('button',{class:'btn',click:function(){saveDevices(JSON.stringify(exclusions.filter(function(x){return x!==row;})));}},'Снять')]);
+            var label=E('input',{type:'text',autocomplete:'off',maxlength:80,placeholder:'Название',value:name==='Без имени'?'':name});
+            var minutes=E('input',{type:'number',min:0,max:525600,placeholder:'Без изменений'});
+            var actions=E('td',{},[E('details',{},[E('summary',{},'Изменить'),label,'Минуты (0 — постоянно)',minutes,
+                E('button',{class:'btn',click:function(){
+                    var n=Number(minutes.value);if(!Number.isInteger(n)||n<0||n>525600)return;
+                    if(minutes.value!=='')row.until=n?now()+n*60:0;
+                    row.hostname=row.label=label.value.trim();saveDevices(JSON.stringify(exclusions));
+                }},'Сохранить')]),E('button',{class:'btn',click:function(){saveDevices(JSON.stringify(exclusions.filter(function(x){return x!==row;})));}},'Снять')]);
             table.appendChild(E('tr',{},[name,c.ip||row.ip||(row.id.indexOf(':')<0?row.id:'—'),c.mac||row.mac||(row.id.indexOf(':')>=0?row.id:'—'),remaining].map(function(t){return E('td',{style:'padding:10px;border-bottom:1px solid #8883'},document.createTextNode(String(t)));}).concat([actions])));
         });deviceBox.appendChild(E('div',{style:'overflow:auto'},[table]));
         var select=E('select',{},[E('option',{value:''},'Выбери устройство')]);
@@ -4723,7 +4851,7 @@ return view.extend({
         var term=E('select',{},[E('option',{value:'0'},'Постоянно'),E('option',{value:'1'},'На время')]),duration=E('input',{type:'number',min:1,max:525600,value:60,style:'width:90px'});
         select.addEventListener('change',function(){address.value='';var c=(v.clients||[]).find(function(x){return x.mac===select.value;});if(c)alias.value=c.hostname||c.label||'';});
         deviceBox.appendChild(E('p',{},'Для другого сервера вставь VLESS. Браузер передаст только адрес, порт и транспорт. Обход действует для всех соединений с этой целью.'));
-        deviceBox.appendChild(E('div',{style:'display:flex;flex-wrap:wrap;gap:8px;margin-top:14px'},[select,address,alias,term,duration,' минут ',E('button',{class:'btn',click:function(){var id=address.value.trim()||select.value;if(!id)return;try{id=normalizeDevice(id);}catch(e){notify({ok:false,message:'Проверь адрес или ссылку VLESS.'});return;}if(id.startsWith('vpn:')){address.value='';if(!alias.value.trim())alias.value='VLESS';}if(!alias.value.trim()){notify({ok:false,message:'Укажите название устройства или подсети'});return;}var n=term.value==='0'?0:Number(duration.value);if(!Number.isInteger(n)||(term.value!=='0'&&n<1)||n>525600)return;var rows=exclusions.filter(function(x){return x.id!==id;});rows.push({id:id,hostname:alias.value.trim(),label:alias.value.trim(),until:n?Math.floor(Date.now()/1000)+n*60:0});saveDevices(JSON.stringify(rows));}},'Исключить')]));
+        deviceBox.appendChild(E('div',{style:'display:flex;flex-wrap:wrap;gap:8px;margin-top:14px'},[select,address,alias,term,duration,' минут ',E('button',{class:'btn',click:function(){var id=address.value.trim()||select.value;if(!id)return;try{id=normalizeDevice(id);}catch(e){notify({ok:false,message:'Проверь адрес или ссылку VLESS.'});return;}if(id.startsWith('vpn:')){address.value='';if(!alias.value.trim())alias.value='VLESS';}var n=term.value==='0'?0:Number(duration.value);if(!Number.isInteger(n)||(term.value!=='0'&&n<1)||n>525600)return;var rows=exclusions.filter(function(x){return x.id!==id;});rows.push({id:id,hostname:alias.value.trim(),label:alias.value.trim(),until:n?now()+n*60:0});saveDevices(JSON.stringify(rows));}},'Исключить')]));
     }).catch(function(e){notify({ok:false,message:String(e)});});}
 
 
@@ -4832,14 +4960,6 @@ return view.extend({
     .xs-source .xs-profile[aria-pressed=true]{background:#163630;border:1px solid #286453;color:var(--mint);border-radius:11px}
     .xs-profile[aria-pressed=true] span:last-child{color:var(--mint)}
     .xs-net .xs-item{padding:12px 0}.xs-net .xs-item:last-child,.xs-source .xs-profile:last-child:not([aria-pressed=true]){border:0}
-    .xs-log-head,.xs-log-tabs{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
-    .xs-log-head{justify-content:space-between;margin-bottom:12px}
-    .xs-log-head h3{padding:0}
-    .xs-app .xs-log-tabs button{font-size:13px;border-radius:8px;padding:6px 9px;color:var(--muted)}
-    .xs-app .xs-log-tabs button[aria-pressed=true]{color:var(--mint);background:#173932}
-    .xs-app .xs-tail{display:block;width:100%;height:auto;text-align:left;background:#101720;border:1px solid var(--line);border-radius:11px;padding:10px 12px;overflow:hidden}
-    .xs-tail span{display:block;white-space:pre;overflow:hidden;text-overflow:ellipsis;font:13px/21px monospace}
-    .xs-tail small{font-size:12px;color:var(--mint);margin:7px 0 0}
     .xs-foot{font-size:13px;margin-top:18px}
     .xs-app .xs-setting,.xs-app .xs-update,.xs-client{border-top:1px solid var(--line);padding:14px 0}
     .xs-setting>div{flex:1 1 165px}.xs-setting .btn{margin:0!important}
@@ -4894,7 +5014,7 @@ return view.extend({
         power.title=s.enabled?'Выключить Xray Smart':'Включить Xray Smart';
         power.setAttribute('aria-label',power.title);power.setAttribute('aria-pressed',String(!!s.enabled));
         sourceName.textContent=s.subscription?connectionName(savedName,'Подписка'):s.manualJSON?activeJSONName||'Ручной JSON':s.active_node?nodeNames[s.active_node-1]||'Ключ № '+s.active_node:'Ручные ключи';
-        routeName.textContent=s.subscription?'По подписке':s.manualJSON?'Свои правила и JSON':'Свои правила';
+        routeName.textContent=s.subscription?'Свои правила и подписка':s.manualJSON?'Свои правила и JSON':'Свои правила';
         if(s!==lastStatus){
             clockBase=Number(s.uptime);clockStart=s.running&&s.uptime!=null&&clockBase>=0?Date.now():0;
             tickClock();lastStatus=s;
@@ -4904,26 +5024,17 @@ return view.extend({
         if(sourceMode!=='manual')switcher.hidden=true;
         if(sourceMode==='manual'&&extracting)switcher.hidden=true;
     }
-    var lastStatus=null,clientCount=E('span'),excludedCount=E('span'),dnsValue=E('span'),clients=[];
-    function dismiss(){ui.hideModal();}
+    var lastStatus=null,excludedCount=E('span'),dnsValue=E('span');
+    function dismiss(){closePanel();}
     function dialog(name,contents){
-        ui.showModal(name,[E('div',{class:'xs xs-dialog'},contents),E('button',{class:'btn',click:dismiss},'Закрыть')]);
+        openPanel(name,[E('div',{class:'xs xs-dialog'},contents),E('button',{class:'btn',click:dismiss},'Закрыть')]);
     }
     function networkItem(title,value,click){
         return E('button',{class:'xs-item',click:click},[E('span',{},title),value,E('span',{},'›')]);
     }
-    function showClients(){
-        devicesCall().then(function(v){clients=v.clients||[];clientCount.textContent=String(clients.length);clientList();})
-            .catch(function(){notify({ok:false,message:'Не удалось получить список DHCP.'});});
-    }
-    function clientList(){
-        dialog('Устройства DHCP',clients.length?clients.map(function(c){
-            return E('div',{class:'xs-line xs-client'},[E('strong',{},document.createTextNode(c.hostname||'Без имени')),E('span',{},document.createTextNode([c.ip,c.mac].join(' · ')))]);
-        }):[E('p',{},'Нет записей DHCP.')]);
-    }
     function showDevices(){
         dialog('Исключения',[E('p',{},'MAC действует для IPv4 и IPv6. Адрес или подсеть IPv4 — только для IPv4.'),deviceBox]);
-        renderDevices();
+        deviceBox.replaceChildren('Загрузка…');renderDevices();
     }
     function mountInputs(){
         sourceContainer.replaceChildren();manualContainer.replaceChildren();
@@ -4931,15 +5042,23 @@ return view.extend({
         if(!sourceForm.hidden)sourceContainer.appendChild(sourceForm);
         if(!links.hidden)manualContainer.appendChild(links);
     }
-    function activate(n){
-        if(n===1&&latest.subscription)return;
-        activeTab=n;mountInputs();
-        tabs.forEach(function(t,i){t.panel.hidden=i!==n;t.btn.setAttribute('aria-pressed',String(n===i));});
-        if(!n)readPreview();
+    var details=E('section'),origin=0;
+    function openPanel(title,nodes){
+        if(activeTab!==3)origin=activeTab;
+        details.replaceChildren(E('h3',{},title),...nodes);activate(3);
     }
+    function closePanel(){activate(origin);}
+    function activate(n){
+        if(activeTab===3&&n!==3){details.replaceChildren();fullLog=null;}
+        activeTab=n;mountInputs();
+        tabs.forEach(function(t,i){t.hidden=i!==n;});
+        nav.hidden=!n;
+        if(n)nav.scrollIntoView({block:'start'});
+    }
+    nav.appendChild(E('button',{type:'button',click:function(){activate(0);}},'← Главная'));
     function tab(title,items){
-        var i=tabs.length,panel=E('div',{},items),btn=E('button',{type:'button',click:function(){activate(i);}},title);
-        tabs.push({panel:panel,btn:btn});nav.appendChild(btn);body.appendChild(panel);
+        var panel=E('div',{'aria-label':title},items);
+        tabs.push(panel);body.appendChild(panel);
     }
     function openLogs(){
         dialog('Журналы',[logButton('access','Подключения'),logButton('errors','Ошибки ядра'),logButton('manager','Управление')]);
@@ -4950,7 +5069,7 @@ return view.extend({
     }
     var service=E('section',{},[E('h3',{},'Служба и диагностика'),
         row('Перезапуск службы','Связь может ненадолго прерваться',button('Перезапустить','restart')),
-        row('Проверка службы','Отчёт и конфигурация Xray',button('Данные для диагностики','diagnose')),
+        row('Проверка службы','Скачать отчёт с журналами',button('Данные для диагностики','diagnose')),
         row('Журналы','Подключения, ошибки ядра и управление',logs)]);
     var updates=E('section',{},[E('h3',{},'Обновления'),updateRow('Xray Smart',0,githubText,installUpdate),
         updateRow('Ядро Xray',1,coreInfo,coreInstall),updateRow('Базы DAT',2,datInfo,datInstall),
@@ -4992,53 +5111,42 @@ return view.extend({
         mode.value=net.mode||'default';servers.value=(net.servers||[]).join('\n');capture.checked=!!net.capture;dnsView();
         dialog('DNS',[dnsPanel]);
     }
-    var logKind='access',logSerial=0,reading=false,logNames={access:'Подключения',errors:'Ошибки ядра',manager:'Управление'};
-    var logTabs=E('div',{class:'xs-log-tabs'}),logButtons={};
-    var tail=E('button',{class:'xs-tail',type:'button',click:function(){openLog(logKind,logNames[logKind]);}});
-    function paintPreview(text){
-        var rows=text.split(/\r?\n/).filter(Boolean).slice(-5);
-        var lines=rows.map(function(line){return E('span',{},document.createTextNode(line.slice(0,512)));});
-        lines.push(E('small',{},'Открыть журнал  ↗'));
-        tail.replaceChildren(...lines);
+    var dateCells=[];
+    function dateRow(label){
+        var installed=E('strong'),checked=E('small');
+        dateCells.push([installed,checked]);
+        return E('div',{class:'xs-setting'},[E('span',{},label),E('div',{style:'text-align:right'},[installed,checked])]);
     }
-    function readPreview(){
-        if(activeTab!==0||document.hidden||reading||(fullLog&&fullLog.isConnected))return Promise.resolve();
-        var id=++logSerial;reading=true;
-        return logRead({kind:logKind,cursor:-2,token:''}).then(function(r){
-            if(id!==logSerial)return;
-            if(!r.ok)throw Error();
-            var raw=atob(r.data||'');
-            var text=new TextDecoder().decode(Uint8Array.from(raw,function(c){return c.charCodeAt(0);}));
-            paintPreview(text.trim()||'Записей пока нет');
-        }).catch(function(){if(id===logSerial)paintPreview('Журнал недоступен');})
-          .finally(function(){if(id===logSerial)reading=false;});
+    function stamp(value){
+        var date=new Date(value);
+        return value&&Number.isFinite(date.getTime())?date.toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'}):'нет данных';
     }
-    Object.keys(logNames).forEach(function(kind){
-        logButtons[kind]=E('button',{type:'button','aria-pressed':String(kind===logKind),click:function(){
-            logKind=kind;logSerial++;reading=false;
-            Object.keys(logButtons).forEach(function(k){logButtons[k].setAttribute('aria-pressed',String(k===kind));});
-            paintPreview('Загружаю…');readPreview();
-        }},logNames[kind]);
-        logTabs.appendChild(logButtons[kind]);
-    });
-    paintPreview('Загружаю…');
-    var journal=E('section',{},[E('div',{class:'xs-log-head'},[E('h3',{},'Журналы'),logTabs]),tail]);
-    var network=E('section',{class:'xs-net'},[E('h3',{},'Домашняя сеть'),
-        networkItem('Устройства DHCP',clientCount,showClients),networkItem('Исключения',excludedCount,showDevices),networkItem('DNS',dnsValue,showDNS)]);
-    tab('Главное',[E('div',{class:'xs-main'},[hero,subPane]),E('div',{class:'xs-bottom'},[journal,network])]);
+    function paintDates(s){
+        [[s.last_update,s.geo_checked_at],[s.smart_date,(s.github||{}).checked],[s.core_date,s.core_checked_at]].forEach(function(pair,i){
+            dateCells[i][0].textContent=stamp(pair[0]);
+            dateCells[i][1].textContent='Проверка · '+stamp(pair[1]);
+        });
+    }
+    var datesPanel=E('section',{},[E('h3',{},'Последнее обновление'),dateRow('Базы DAT'),dateRow('Xray Smart'),dateRow('Ядро Xray')]);
+    var network=E('section',{class:'xs-net'},[E('h3',{},'Управление'),
+        networkItem('Маршрутизация',E('span'),function(){activate(1);}),
+        networkItem('Исключения',excludedCount,showDevices),networkItem('DNS',dnsValue,showDNS),
+        networkItem('Настройки',E('span'),function(){activate(2);})]);
+    tab('Главная',[E('div',{class:'xs-main'},[hero,subPane]),E('div',{class:'xs-bottom'},[datesPanel,network])]);
     tab('Маршрутизация',[E('section',{},[
         E('div',{class:'xs-line'},[E('h3',{},'Маршрутизация'),E('label',{},['Если нет совпадений ',fallbackSelect])]),
         routeHelp,routeGrid,save,button('Обновить DAT','update-geo'),routeFooter])]);
     tab('Настройки',[E('div',{class:'xs-overview'},[service,updates,backups,danger])]);
+    tab('Раздел',[details]);
     renderRoutes(data[1]);setStatus(data[0]);dnsLabel();activate(0);
-    poll.add(readPreview,5);
+
     poll.add(refresh,10);
     poll.add(function(){if(!document.hidden&&activeTab===0)tickClock();return Promise.resolve();},1);
     subLoad(false).then(loadManualLinks).then(function(v){
         renderLinks(v.links||[],v.revision);setStatus(latest);
     }).catch(function(){subMessage.textContent='Нет доступа к подключениям. Проверь права LuCI и обнови страницу.';});
     return E('div',{class:'xs xs-app'},[css,E('div',{class:'xs-top'},[E('strong',{},'Xray Smart'),versions]),
-        nav,notice,job,body,E('div',{class:'xs-foot'},[
+        nav,notice,job,confirmation,body,E('div',{class:'xs-foot'},[
         E('a',{href:'https://github.com/mynameisvyach/Xray-Smart',rel:'noreferrer noopener',target:'_blank'},'Xray Smart  ·  @mynameisvyach')])]);
  },handleSaveApply:null,handleSave:null,handleReset:null
 });
@@ -5060,8 +5168,9 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
-    printf '%s\n' 'v1.0.0' > "$ROOT/version"
-    echo 2026122465 > "$ROOT/release-sequence"
+    printf '%s\n' 'v1.1.0' > "$ROOT/version"
+    date -Iseconds > "$ROOT/last-smart-update"
+    echo 2026122601 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -5263,7 +5372,6 @@ delete_link() {
 
 set_categories() {
     source_mode=$(smart_source) || return 1
-    [ "$source_mode" != subscription ] || { echo 'Маршруты доступны в режиме ручных ключей.';return 1; }
     smart_storage_ready || return 1
     source=$1
     [ ! -d /tmp/xray-smart-restore.lock ] || { echo 'Идёт восстановление бэкапа.'; return 1; }
@@ -5274,7 +5382,7 @@ set_categories() {
     if ! ucode "$SYSTEM/routes.uc" normalize "$source" "$candidate"; then rm -f "$candidate"; return 1; fi
     local_check=$(mktemp -d /tmp/xray-smart-local-routes.XXXXXX)
     mixed=''
-    if [ "$source_mode" = json ];then mixed=mixed;fi
+    if [ "$source_mode" != keys ];then mixed=mixed;fi
     ucode "$SYSTEM/routes.uc" categories "$candidate" "$local_check/categories.json" "$mixed"
     missing=no
     for kind in geosite geoip; do
@@ -5342,16 +5450,23 @@ set_exclusions() {
     tmp=$(mktemp -d /tmp/xray-smart-exclusions.XXXXXX)
     ucode "$SYSTEM/devices.uc" validate "$1" "$tmp/new"
     cp "$ROOT/exclusions.json" "$tmp/old"
-    mv "$tmp/new" "$ROOT/exclusions.json"
-    reuse=1
-    if grep -q 'vpn:' "$tmp/old" "$ROOT/exclusions.json";then reuse=0;fi
-    if [ -f "$ROOT/enabled" ] && nft list table ip xray_smart >/dev/null 2>&1; then
-        if ! XRAY_EXCLUSIONS_ONLY=$reuse sh "$FW";then
-            mv "$tmp/old" "$ROOT/exclusions.json"
-            return 1
-        fi
+    cp "$tmp/new" "$ROOT/exclusions.json.new" && mv -f "$ROOT/exclusions.json.new" "$ROOT/exclusions.json" || return 1
+    if [ ! -f "$ROOT/enabled" ];then
+        echo 'Сохранено. Исключения применятся при включении службы.'
+        return 0
     fi
-    echo 'Исключения сохранены.'
+    if ! nft list chain ip xray_smart lan >/dev/null 2>&1 && ! nft list chain ip6 xray_smart lan >/dev/null 2>&1;then
+        rm -f /tmp/xray-smart-exclusions-active /tmp/xray-smart-sub-fw /tmp/xray-smart-health-next
+        echo 'Сохранено. Перехват сейчас выключен, правила применятся при его запуске.'
+        return 0
+    fi
+    if ! XRAY_APPLY_EXCLUSIONS=1 sh "$FW";then
+        cp "$tmp/old" "$ROOT/exclusions.json.new" && mv -f "$ROOT/exclusions.json.new" "$ROOT/exclusions.json" || return 1
+        rm -f /tmp/xray-smart-exclusions-active /tmp/xray-smart-sub-fw /tmp/xray-smart-health-next
+        echo 'Не удалось применить исключения. Прежний список восстановлен.' >&2
+        return 1
+    fi
+    echo 'Исключения применены. Переподключи уже открытые соединения.'
 }
 
 set_health_settings() {

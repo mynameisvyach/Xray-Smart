@@ -143,11 +143,22 @@ else
       if .balancerTag=="auto-proxy" then del(.balancerTag) +
         (if $pool!=null then {balancerTag:("profile-"+($pool|tostring))} else {outboundTag:"proxy-ru01"} end)
       else . end;
+    [$rules[]|.slot as $i|.dnsTarget as $dns|del(.slot,.dnsTarget)|with_entries(select(.value!=null))|
+       .+{type:"field"}+(if $dns then {outboundTag:"profile-dns"} elif $i < -1 then {balancerTag:("profile-"+((-2-$i)|tostring))} else {outboundTag:($i|tag)} end)] as $provider |
+    # Never move the profile's catch-all before the local proxy list.
+    (first(range(0;($provider|length)) as $i | $provider[$i] |
+        select((.network=="tcp,udp" or .network=="udp,tcp") and
+        (del(.type,.network,.outboundTag,.balancerTag,.ruleTag)|length)==0) | $i) // ($provider|length)) as $cut |
+    def isBypass: .outboundTag=="block" or .outboundTag=="direct";
+    def smartProxy:
+      if ($provider[$cut].balancerTag!=null) then del(.outboundTag)+{balancerTag:$provider[$cut].balancerTag}
+      elif (($provider[$cut].outboundTag // "")|startswith("proxy-ru")) then del(.balancerTag)+{outboundTag:$provider[$cut].outboundTag}
+      else localTarget end;
     .routing.rules = ([.routing.rules[]|select(.inboundTag!=null)] +
       [$hops[]|{type:"field",inboundTag:[.tag],balancerTag:.target}] +
-      (if $meta.manualJSON==true then [$local[:-1][]|localTarget] else [] end) +
-      [$rules[]|.slot as $i|.dnsTarget as $dns|del(.slot,.dnsTarget)|with_entries(select(.value!=null))|
-       .+{type:"field"}+(if $dns then {outboundTag:"profile-dns"} elif $i < -1 then {balancerTag:("profile-"+((-2-$i)|tostring))} else {outboundTag:($i|tag)} end)] +
-      (if $meta.manualJSON==true then [$local[-1]|objects|localTarget] else [] end))
+      [$local[:-1][]|select(isBypass)] + $provider[:$cut] +
+      [$local[:-1][]|select(isBypass|not)|smartProxy] + $provider[$cut:] +
+      (if $cut==($provider|length) and ($meta.manualJSON==true or env.XS_USE_LOCAL_FALLBACK=="1")
+       then [$local[-1]|objects|localTarget] else [] end))
   end
 end | configureDNS((env.XS_DNS // "{}"|fromjson);($input[0] // {}))

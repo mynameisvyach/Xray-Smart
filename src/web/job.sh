@@ -4,7 +4,7 @@ action=${1:-}
 path=${2:-}
 case "$action" in
     diagnose|manager-check|dat-check|enable|disable|restart|update-geo|uninstall|core-check|core-update|reset-settings|manager-update|switch-link|select-link) ;;
-    sub-json|sub-json-use|sub-json-rename|sub-json-delete|sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use|set-dns|set-health-settings|set-exclusions|set-routes|import-backup|add-link|set-link|delete-link) ;;
+    sub-vless|sub-json|sub-json-use|sub-json-rename|sub-json-delete|sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use|set-dns|set-health-settings|set-exclusions|set-routes|import-backup|add-link|set-link|delete-link) ;;
     *) rmdir /tmp/xray-smart-web-job.lock 2>/dev/null; exit 2 ;;
 esac
 trap 'rm -f /tmp/xray-smart-web-payload /tmp/xray-smart-web-job.lock/owner.$$; rmdir /tmp/xray-smart-web-job.lock 2>/dev/null || true' EXIT
@@ -20,7 +20,7 @@ case "$action" in
             printf 'Готово: %s\n' "$message" > /tmp/xray-smart-job-status
         else echo 'Ошибка: не удалось завершить диагностику.' > /tmp/xray-smart-job-status; fi
         exit "$result" ;;
-    sub-json|sub-json-use|sub-json-rename|sub-json-delete|sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use)
+    sub-vless|sub-json|sub-json-use|sub-json-rename|sub-json-delete|sub-list|sub-apply|sub-import|sub-refresh|sub-forget|sub-manual|sub-use)
         sh /usr/libexec/xray-smart/subscription.sh "$action" >/dev/null 2>&1; result=$?
         if [ "$result" = 0 ]; then prefix=Готово; else prefix=Ошибка; fi
         printf '%s: %s\n' "$prefix" "$(cat /tmp/xray-smart-sub-status 2>/dev/null || echo 'Проверь подписку.')" > /tmp/xray-smart-job-status
@@ -69,7 +69,11 @@ case "$action" in
         if [ "$result" = 0 ];then prefix=Готово;else prefix=Ошибка;fi
         printf '%s: %s\n' "$prefix" "${message:-Проверь настройки DNS.}" > /tmp/xray-smart-job-status
         exit "$result" ;;
-    set-health-settings|set-exclusions|set-routes|import-backup|add-link) /usr/libexec/xray-smart/actions.sh "$action" /tmp/xray-smart-web-payload; result=$? ;;
+    set-exclusions)
+        message=$(/usr/libexec/xray-smart/actions.sh "$action" /tmp/xray-smart-web-payload);result=$?
+        if [ "$result" = 0 ];then printf 'Готово: %s\n' "$message";else echo 'Ошибка: исключения не применены. Проверь адрес и журнал управления.';fi > /tmp/xray-smart-job-status
+        exit "$result" ;;
+    set-health-settings|set-routes|import-backup|add-link) /usr/libexec/xray-smart/actions.sh "$action" /tmp/xray-smart-web-payload; result=$? ;;
     *) /usr/libexec/xray-smart/actions.sh "$action"; result=$? ;;
 esac
 rm -f /tmp/xray-smart-web-payload

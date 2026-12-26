@@ -18,6 +18,46 @@ class RuntimeTests(unittest.TestCase):
                 "/etc/xray-smart", ".").replace("/usr/libexec/xray-smart", ".")
             (self.root / Path(path).name).write_text(data)
 
+    def test_change_exclusions(self):
+        actions = (SRC / "service/actions.sh").read_text()
+        action = "set_exclusions() {" + actions.split("set_exclusions() {", 1)[1].split("set_health_settings()", 1)[0]
+        action = action.replace("/tmp/", "./")
+        (self.root / "exclusions.json").write_text("[]")
+        (self.root / "new").write_text('[{"id":"192.0.2.1"}]')
+        setup = """
+ROOT=.
+SYSTEM=.
+FW=./fw
+smart_storage_ready(){ return 0; }
+ucode(){ cp "$3" "$4"; }
+nft(){ test -f chain; }
+"""
+        (self.root / "fw").write_text('test "$XRAY_APPLY_EXCLUSIONS" = 1 && test -f allow')
+        run = setup + action + "set_exclusions new"
+        self.assertIn("при включении", self.shell(run))
+        (self.root / "enabled").touch()
+        self.assertIn("выключен", self.shell(run))
+        (self.root / "chain").touch()
+        (self.root / "new").write_text("[]")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(run)
+        self.assertIn("192.0.2.1", (self.root / "exclusions.json").read_text())
+        (self.root / "allow").touch()
+        self.assertIn("применены", self.shell(run))
+        self.assertEqual("[]", (self.root / "exclusions.json").read_text())
+
+    def test_log_projection(self):
+        diag = (SRC / "service/diagnostics.sh").read_text()
+        events = "events(){" + diag.split("events(){", 1)[1].split("events 'Управление", 1)[0]
+        (self.root / "sample").write_text(
+            "2026/12/26 03:00:01 from 192.0.2.8 accepted tcp:example.invalid:443 [lan -> proxy-ru01]\n"
+            "TLS timeout https://example.invalid/private\n--- 2026-12-26T03:00:00 · set-exclusions ---\n")
+        result = self.shell(events + "events Test sample")
+        for value in ["03:00:01", "PROXY", "TLS", "timeout", "set-exclusions"]:
+            self.assertIn(value, result)
+        for value in ["192.0.2.8", "example.invalid", "private"]:
+            self.assertNotIn(value, result)
+
     def shell(self, script):
         return subprocess.run(["sh", "-ec", ". ./runtime.sh\n" + script], cwd=self.root,
                               text=True, capture_output=True, check=True, timeout=8).stdout.strip()

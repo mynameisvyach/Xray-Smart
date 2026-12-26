@@ -93,7 +93,7 @@ rm -f "$ASSET/geosite.dat.new" "$ASSET/geoip.dat.new"
 ucode "$SYSTEM/routes.uc" normalize "$selected" "$TEMP/routes.json"
 mixed=''
 for prof in "$ROOT/profile.json" "${XRAY_DAT_PROFILE:-/dev/null}/rules"; do
-    if [ -s "$prof" ] && jq -e '.[0].manualJSON==true' "$prof" >/dev/null;then mixed=mixed;fi
+    if [ -s "$prof" ] && jq -e 'type=="array" and length>0' "$prof" >/dev/null;then mixed=mixed;fi
 done
 ucode "$SYSTEM/routes.uc" categories "$TEMP/routes.json" "$TEMP/categories.json" "$mixed"
 # Retain categories used by the running and parked profiles across nightly updates.
@@ -189,10 +189,12 @@ if [ "$changed" = no ] && [ ! -f "$ROOT/pending-routes.json" ]; then
         cmp -s "$TEMP/$kind-catalog.json" "$ROOT/$kind-catalog.json" || cp "$TEMP/$kind-catalog.json" "$ROOT/$kind-catalog.json"
     done
     echo current > /tmp/xray-smart-dat-check
+    date -Iseconds > "$ROOT/last-geo-check"
     log 'DAT актуальны.'
     exit 0
 fi
 touch /tmp/xray-smart-dat-offer
+date -Iseconds > "$ROOT/last-geo-check"
 echo available > /tmp/xray-smart-dat-check
 [ "${XRAY_DAT_CHECK:-0}" != 1 ] || exit 0
 progress 'Сборка конфигурации'

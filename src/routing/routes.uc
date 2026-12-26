@@ -18,6 +18,7 @@ if (index(['direct','proxy','block'], fallback) < 0) die('Неверный ма�
 let result = { version:1, fallback:fallback };
 // Preserve older overlapping rules until the user saves the new layout.
 if (input.skipFallback == true) result.skipFallback = true;
+if (input.useLocalFallback == true) result.useLocalFallback = true;
 let requested = { geosite:[], geoip:[] };
 let assigned={domains:[],ips:[],geosite:[],geoip:[]};
 for (let action in ['block','direct','proxy']) {

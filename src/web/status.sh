@@ -78,10 +78,12 @@ jq -n --argjson uptime "${uptime:-null}" --argjson pid "$pid" --argjson manualJS
     --arg dat_check "$(cat /tmp/xray-smart-dat-check 2>/dev/null || true)" \
     --arg manager "$(cat "$ROOT/version" 2>/dev/null || true)" \
     --arg core "$(if [ ! -s /tmp/xray-smart-core-version ] || [ /usr/bin/xray -nt /tmp/xray-smart-core-version ];then /usr/bin/xray version 2>/dev/null | head -n 1 > "$work/version";mv "$work/version" /tmp/xray-smart-core-version;fi;cat /tmp/xray-smart-core-version)" \
+    --arg smart_date "$(cat "$ROOT/last-smart-update" 2>/dev/null)" --arg core_date "$(cat "$ROOT/last-core-update" 2>/dev/null)" \
+    --arg core_checked_at "$(cat "$ROOT/last-core-check" 2>/dev/null)" --arg geo_checked_at "$(cat "$ROOT/last-geo-check" 2>/dev/null)" \
     --arg last "$(cat "$ROOT/last-geo-update" 2>/dev/null || echo 'ещё не обновлялись')" \
     --arg job "$(head -c 1024 /tmp/xray-smart-job-status 2>/dev/null || true)" \
     --arg restore "$(cat "$ROOT/restore-status" 2>/dev/null || true)" '
     ($probes|split("\n")) as $delays |
     {pid:$pid,uptime:$uptime,subscription:$subscription,manualJSON:$manualJSON,core_checked:$core_checked,core_repair:$core_repair,core_offer:($core_offer or $core_repair),dat_phase:$dat_phase,dat_check:$dat_check,github:$github,active_node:$active,running:$running,enabled:$enabled,lan:$lan,intercept:$intercept,degraded:$degraded,busy:$busy,
-     core_update_message:$core_message,routes_pending:($subscription==false and $pending=="yes"),manager_version:$manager,core:$core,last_update:$last,job:$job,restore_status:$restore,
+     core_update_message:$core_message,smart_date:$smart_date,core_date:$core_date,core_checked_at:$core_checked_at,geo_checked_at:$geo_checked_at,routes_pending:($pending=="yes"),manager_version:$manager,core:$core,last_update:$last,job:$job,restore_status:$restore,
      nodes:[range(1;$count+1) as $i | {index:$i,pause:($pauses[$i-1] // 0),delay:$delays[$i-1]}]} '

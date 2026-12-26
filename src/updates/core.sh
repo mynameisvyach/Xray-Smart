@@ -61,6 +61,7 @@ read_status(){
     jq -n --arg installed "$installed" --arg policy "$policy" --argjson update "$available" \
         '{installed:$installed,repository:$policy,update_available:$update}' > "$work/status" || return 1
     mv "$work/status" "$ROOT/core-status.json"
+    date -Iseconds > "$ROOT/last-core-check"
 }
 [ "${1:-check}" != update ] || progress '1/4 · Проверяю репозитории OpenWrt'
 smart_apk update > "$work/apk.log" 2>&1 || apk_error 'Индексы OpenWrt недоступны. Ядро не менялось.'
@@ -111,6 +112,7 @@ if cmp -s "$work/xray.old" /usr/bin/xray;then
     changed=no
     read_status || { log 'Не удалось подтвердить обновление в apk.';exit 1; }
     [ "$available" = false ] || { log 'apk оставил прежнее ядро. Проверь ограничения версии и приоритет репозиториев.';exit 1; }
+    date -Iseconds > "$ROOT/last-core-update"
     rm -f "$ROOT/core-repair"
     log 'Обновлена ревизия пакета. Бинарник не изменился, перезапуск не нужен.'
     exit 0
@@ -124,6 +126,7 @@ if [ -f "$ROOT/enabled" ]; then
     smart_wait && sleep 1 && smart_running || { log 'Ядро не запустилось с текущим конфигом.'; exit 1; }
 fi
 success=yes
+date -Iseconds > "$ROOT/last-core-update"
 rm -f "$ROOT/core-repair" "$ROOT/core-status.json"
 read_status || { log 'Ядро установлено. Нажми «Проверить» для повторного чтения версии.'; exit 0; }
 log "Обновление завершено: $installed"

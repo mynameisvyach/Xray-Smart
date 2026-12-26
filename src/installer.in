@@ -274,11 +274,10 @@ candidate() (
     if [ -n "${XRAY_PROFILE_FILE:-}" ];then source_mode=$(smart_source "$profile") || return 1
     else source_mode=$(smart_source) || return 1;fi
     case "$source_mode" in
-        subscription) echo '{"providerOnly":true}' > "$work/routes.json" ;;
-        keys|json)
+        subscription|keys|json)
             ucode "$SYSTEM/routes.uc" normalize "$routefile" "$work/routes.json" || return 1
-            if [ "$source_mode" = json ]; then
-                jq '.manualJSON=true' "$work/routes.json" > "$work/mixed" && mv "$work/mixed" "$work/routes.json" || return 1
+            if [ "$source_mode" != keys ]; then
+                jq '.mixed=true' "$work/routes.json" > "$work/mixed" && mv "$work/mixed" "$work/routes.json" || return 1
             fi ;;
         *) return 1 ;;
     esac
@@ -310,7 +309,9 @@ candidate() (
         if [ ! -s "$profile" ];then echo '[]' > "$work/none";profile=$work/none;fi
     fi
     if [ -s "$profile" ]; then
-        XS_DNS="$XS_DNS" jq -ce --argjson count "$((i-1))" --slurpfile profile "$profile" -f "$SYSTEM/profile.jq" "$output" > "$work/profiled" &&
+        use_local=0
+        if [ "$source_mode" = subscription ] && jq -e '.useLocalFallback==true' "$work/routes.json" >/dev/null;then use_local=1;fi
+        XS_USE_LOCAL_FALLBACK="$use_local" XS_DNS="$XS_DNS" jq -ce --argjson count "$((i-1))" --slurpfile profile "$profile" -f "$SYSTEM/profile.jq" "$output" > "$work/profiled" &&
             mv "$work/profiled" "$output" || { rm -rf "$work";return 1; }
     fi
     chmod 600 "$output"
@@ -330,8 +331,21 @@ render() (
     stage=$(mktemp -d /tmp/xray-smart-config.XXXXXX)
     trap 'rm -rf "$stage"' EXIT
     trap 'exit 1' HUP INT TERM
+    if [ "$(smart_source "${XRAY_PROFILE_FILE:-$ROOT/profile.json}")" = subscription ];then
+        ucode "$SYSTEM/routes.uc" categories "$selected_file" "$stage/local" mixed || return 1
+        for kind in geosite geoip;do
+            jq -c --arg k "$kind" '[.[$k][]?|ascii_upcase]' "$stage/local" > "$stage/wanted"
+            [ "$(jq length "$stage/wanted")" -gt 0 ] || continue
+            if ! ucode "$SYSTEM/geo-compact.uc" "$ROOT/geo/$kind.dat" /dev/null "$stage/wanted" "$stage/catalog" >/dev/null 2>&1;then
+                fallback=yes
+                pending_local=yes
+                break
+            fi
+        done
+    fi
     CANDIDATE=$stage/next.json
     candidate "$1" "$selected_file" "$ROOT/geo/" "$CANDIDATE" "$fallback" || fail 'Сборка конфигурации не удалась.'
+    if [ "${pending_local:-no}" = yes ] && [ "$selected_file" = "$ROOT/routes.json" ];then cp "$selected_file" "$ROOT/pending-routes.json";fi
     if [ -f "$CONF" ] && cmp -s "$CONF" "$CANDIDATE" && smart_running && [ "${XRAY_SMART_UPDATER:-0}" != 1 ];then exit 0;fi
     GOMAXPROCS=1 XRAY_LOCATION_ASSET="$ROOT/geo" /usr/bin/xray run -test -c "$CANDIDATE" || {
         rc=$?
@@ -519,8 +533,9 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
-    printf '%s\n' 'v1.0.0' > "$ROOT/version"
-    echo 2026122465 > "$ROOT/release-sequence"
+    printf '%s\n' 'v1.1.0' > "$ROOT/version"
+    date -Iseconds > "$ROOT/last-smart-update"
+    echo 2026122601 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }

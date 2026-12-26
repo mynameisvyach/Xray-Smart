@@ -2,13 +2,17 @@
 # Safe to run repeatedly; keep firewall4 rules intact.
 . /usr/libexec/xray-smart/runtime.sh
 [ -f /etc/xray-smart/enabled ] || exit 0
-[ ! -f /etc/xray-smart/degraded ] || exit 0
-smart_running || exit 0
+if [ "${XRAY_APPLY_EXCLUSIONS:-0}" = 1 ];then
+    smart_running || exit 1
+else
+    [ ! -f /etc/xray-smart/degraded ] || exit 0
+    smart_running || exit 0
+fi
 # Don't install interception until a recent proxy check has succeeded.
 LAST_OK=$(cat /tmp/xray-smart-healthy 2>/dev/null || echo 0)
 NOW=$(date +%s)
 [ "$LAST_OK" -gt 0 ] && [ "$NOW" -ge "$LAST_OK" ] &&
-    [ $((NOW - LAST_OK)) -le 180 ] || nft list table ip xray_smart >/dev/null 2>&1 || exit 0
+    [ $((NOW - LAST_OK)) -le 180 ] || nft list table ip xray_smart >/dev/null 2>&1 || { [ "${XRAY_APPLY_EXCLUSIONS:-0}" != 1 ] || exit 1;exit 0; }
 rules=$(ip rule show) || exit 1
 if printf '%s\n' "$rules" | grep -q '^167:'; then
     printf '%s\n' "$rules" | grep -Eq '^167:.*fwmark 0x67(/0xffffffff)?[[:space:]]+lookup 167([[:space:]]|$)' || exit 1
@@ -37,8 +41,8 @@ table ip xray_smart {
  chain lan {
   type filter hook prerouting priority mangle; policy accept;
   iifname != "$LAN_IF" return
-  ct mark & 0x20000000 != 0 counter return
 $(cat "$FW_CANDIDATE.4")
+  ct mark & 0x20000000 != 0 counter return
 $(cat /tmp/xray-smart-endpoints/4.nft)
 $(if jq -e 'any(.outbounds[]?;.tag=="xs-dns-out")' /etc/xray-smart/config.json >/dev/null;then echo '  meta l4proto { tcp, udp } th dport 53 counter tproxy to 127.0.0.1:15353 meta mark set 0x67 accept';echo '  meta l4proto { tcp, udp } th dport 53 counter drop';fi)
   ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return
@@ -50,8 +54,8 @@ table ip6 xray_smart {
  chain lan {
   type filter hook prerouting priority mangle; policy accept;
   iifname != "$LAN_IF" return
-  ct mark & 0x20000000 != 0 counter return
 $(cat "$FW_CANDIDATE.6")
+  ct mark & 0x20000000 != 0 counter return
 $(cat /tmp/xray-smart-endpoints/6.nft)
 
   ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 } return

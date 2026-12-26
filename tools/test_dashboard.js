@@ -14,6 +14,7 @@ class Element {
     get childElementCount(){return this.children.length;}
     scrollIntoView(){}
     focus(){}
+    click(){}
     remove(){this.hidden=true;}
     showModal(){this.open=true;}
 }
@@ -25,7 +26,7 @@ global.E=(tag,attrs,children)=>{
     return el;
 };
 const group={geosite:[],geoip:[],domains:[],ips:[]},calls=[],ticks={};
-const state={subscription:true,intercept:true,enabled:true,running:true,nodes:[{index:1}],uptime:6543};
+const state={last_update:'2026-12-25T02:30:00Z',geo_checked_at:'2026-12-26T00:00:00Z',subscription:true,intercept:true,enabled:true,running:true,nodes:[{index:1}],uptime:6543};
 const db={status:state,subscription:{active:true,linked:true,name:'First',choices:[
     {name:'First',count:3},{name:'Second',count:2,entries:['A','B']},{name:'Third',count:1}]},
     devices:{clients:[],exclusions:[]},categories:{routes:{version:1,direct:group,proxy:group,block:group,fallback:'proxy'}},
@@ -52,16 +53,12 @@ async function run(){
     assert(scroll&&find('xs-source').children[1]===scroll);
     assert(!visible(scroll).includes(get('Ручные ключи')));
     assert(!visible(root).some(n=>n.tag==='canvas'));
-    assert.equal(calls.find(c=>c[0]==='logRead')[1],'access');
-    db.logRead={ok:true,data:Buffer.from('первая\nвторая\n').toString('base64')};
-    await click(get('Ошибки ядра'));
-    assert(allText(find('xs-tail')).includes('вторая'));
-    await click(get('Управление'));
-    assert.equal(calls.filter(c=>c[0]==='logRead').at(-1)[1],'manager');
-    await click(find('xs-tail'));
-    assert(get('Скачать показанное')&&get('Очистить журнал'));
-    await click(get('Закрыть'));
-    assert(!get('Маршрутизация'));
+    assert(!calls.some(c=>c[0]==='logRead'));
+    assert(!get('Устройства DHCP'));
+    assert(allText(root).includes('Базы DAT'));
+    assert(allText(root).includes('25.12.2026')&&allText(root).includes('26.12.2026'));
+    await click(get('Маршрутизация'));assert(get('Сохранить маршруты'));
+    await click(get('Главная'));
     assert.equal(visible(root).filter(n=>n.class==='xs-profile').length,3);
     await click(get('Third'));
     assert.equal(JSON.parse(calls.find(c=>c[0]==='subscriptionAction')[1]).name,'Third');
@@ -71,35 +68,58 @@ async function run(){
     await click(get('Применить профиль'));
     assert.equal(JSON.parse(calls.filter(c=>c[0]==='subscriptionAction').at(-1)[1]).lanEntry,'B');
     await click(get('DNS'));
-    let mode=visible(modal).find(n=>n.tag==='select');
+    let mode=visible(root).find(n=>n.tag==='select');
     mode.value='custom';mode.onchange();
-    visible(modal).find(n=>n.tag==='textarea').value='192.0.2.1';
+    visible(root).find(n=>n.tag==='textarea').value='192.0.2.1';
     await click(get('Сохранить DNS'));
     assert.equal(JSON.parse(calls.find(c=>c[0]==='setDNS')[1]).mode,'custom');
     await click(get('Исключения'));
-    const address=visible(modal).find(n=>n.placeholder==='MAC, IPv4/CIDR или VLESS');
+    const address=visible(root).find(n=>n.placeholder==='MAC, IPv4/CIDR или VLESS');
     assert.equal(address.type,'text');assert.equal(address.autocomplete,'off');
     address.value='192.0.2.123/24';
-    visible(modal).find(n=>n.placeholder==='Название устройства или подсети').value='Test';
-    visible(modal).filter(n=>n.tag==='select').at(-1).value='0';
+    visible(root).find(n=>n.placeholder==='Название устройства или подсети').value='Test';
+    visible(root).filter(n=>n.tag==='select').at(-1).value='0';
     await click(get('Исключить'));
     assert.equal(JSON.parse(calls.find(c=>c[0]==='setExclusions')[1])[0].id,'192.0.2.0/24');
-    ui.hideModal();
+    await click(get('Главная'));
     await click(get('Ручные ключи'));
     await click(get('Удалить'));await click(get('Отмена'));
     assert(!calls.some(c=>c[0]==='deleteLink'));
     await click(get('Удалить'));await click(get('Подтвердить'));
     assert.deepEqual(calls.find(c=>c[0]==='deleteLink'),['deleteLink',1,'list1']);
     await click(find('xs-more'));
-    assert(calls.some(c=>c[0]==='healthSettings'));ui.hideModal();
+    assert(calls.some(c=>c[0]==='healthSettings'));await click(get('Главная'));
     await click(find('xs-add'));
     assert(visible(root).some(n=>n.placeholder&&n.placeholder.includes('JSON Xray')));
+    state.job='Готово: sub-json';
+    const input=visible(root).find(n=>n.placeholder&&n.placeholder.includes('JSON Xray'));
+    input.value='https://example.invalid/test';input.input();
+    assert(get('Загрузить подключения'));
+    db.subscription.options=[{name:'Option',count:1,rules:2}];
+    state.job='Готово: sub-list';
+    await click(get('Загрузить подключения'));
+    const select=visible(root).find(n=>n.tag==='select'&&n.options.some(opt=>opt.value==='Option'));
+    select.value='Option';select.change();
+    state.job='Готово: sub-apply';
+    await click(get('Применить профиль'));
+    const payload=JSON.parse(calls.filter(c=>c[0]==='subscriptionAction').at(-1)[1]);
+    assert(payload.connect&&payload.url==='https://example.invalid/test'&&payload.name==='Option');
+    await click(find('xs-add'));
+    input.value='{"outbounds":[]}';input.input();
+    assert(!get('Загрузить подключения'));
+    await click(visible(root).find(n=>n.tag==='button'&&allText(n)==='Подключить'));
+    assert.equal(JSON.parse(calls.filter(c=>c[0]==='subscriptionAction').at(-1)[1]).action,'sub-json');
+    await click(find('xs-add'));
+    const key=visible(root).find(n=>n.placeholder&&n.placeholder.includes('JSON Xray'));
+    key.value='vless://'+'example';key.input();
+    await click(visible(root).find(n=>n.tag==='button'&&allText(n)==='Подключить'));
+    assert.equal(JSON.parse(calls.filter(c=>c[0]==='subscriptionAction').at(-1)[1]).action,'sub-vless');
     state.subscription=false;state.active_node=1;
     await ticks[10]();await click(get('Маршрутизация'));assert(get('Сохранить маршруты'));
     const footer=visible(find('xs-foot'));
     assert.equal(footer.filter(n=>n.tag==='button').length,0);
     assert(footer.some(n=>n.tag==='a'&&allText(n).includes('@mynameisvyach')));
-    await click(get('Настройки'));
+    await click(get('Главная'));await click(get('Настройки'));
     assert(get('Журналы')&&get('Данные для диагностики'));
     assert.equal(visible(root).filter(n=>n.tag==='button'&&allText(n)==='Проверить').length,3);
     assert(get('Экспорт копии')&&get('Импорт копии')&&!get('Показать конфигурацию')&&!get('Конфигурация Xray'));
@@ -107,10 +127,9 @@ async function run(){
     db.diagnosticReport={ok:true,report:'offline'};
     db.configuration={ok:true,configuration:{routing:{}}};
     await click(get('Данные для диагностики'));
-    assert(get('Скачать отчёт для ИИ')&&!get('Скачать JSON'));
-    const config=visible(modal).find(n=>n.tag==='details'&&allText(n).includes('Конфигурация Xray'));
-    config.open=true;await config.toggle();
-    assert(get('Скачать JSON'));ui.hideModal();delete state.job;
+    assert(calls.some(c=>c[0]==='diagnosticReport'));
+    assert(document.body.children.some(n=>n.download==='xray-smart-diagnostic.log'));
+    delete state.job;
     assert(!get('Установить обновление'));
     // All install paths must work with native browser dialogs disabled.
     global.confirm=()=>false;
@@ -125,7 +144,7 @@ async function run(){
         await click(buttons[0]);
         await click(buttons[1]);await click(get('Отмена'));
         await click(buttons[1]);
-        const accept=visible(modal).find(n=>n.tag==='button'&&allText(n)==='Установить');
+        const accept=visible(root).find(n=>n.tag==='button'&&allText(n)==='Установить');
         await click(accept);
     }
     assert.deepEqual(calls.slice(before).filter(c=>['upgrade','control'].includes(c[0])),[
@@ -133,10 +152,10 @@ async function run(){
         ['control','core-update'],['control','dat-check'],['control','update-geo']]);
     await click(get('Установить обновление'));
     state.github.digest='b'.repeat(64);await ticks[10]();
-    await click(visible(modal).find(n=>n.tag==='button'&&allText(n)==='Установить'));
+    await click(visible(root).find(n=>n.tag==='button'&&allText(n)==='Установить'));
     assert.equal(calls.filter(c=>c[0]==='upgrade').length,1);
     global.confirm=()=>true;
-    await click(get('Главное'));await click(find('xs-power'));await click(get('Подтвердить'));
+    await click(get('Главная'));await click(find('xs-power'));await click(get('Подтвердить'));
     assert(calls.some(c=>c[0]==='control'&&c[1]==='disable'));
     console.log('Dashboard actions OK');
 }

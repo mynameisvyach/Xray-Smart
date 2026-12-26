@@ -172,7 +172,6 @@ delete_link() {
 
 set_categories() {
     source_mode=$(smart_source) || return 1
-    [ "$source_mode" != subscription ] || { echo 'Маршруты доступны в режиме ручных ключей.';return 1; }
     smart_storage_ready || return 1
     source=$1
     [ ! -d /tmp/xray-smart-restore.lock ] || { echo 'Идёт восстановление бэкапа.'; return 1; }
@@ -183,7 +182,7 @@ set_categories() {
     if ! ucode "$SYSTEM/routes.uc" normalize "$source" "$candidate"; then rm -f "$candidate"; return 1; fi
     local_check=$(mktemp -d /tmp/xray-smart-local-routes.XXXXXX)
     mixed=''
-    if [ "$source_mode" = json ];then mixed=mixed;fi
+    if [ "$source_mode" != keys ];then mixed=mixed;fi
     ucode "$SYSTEM/routes.uc" categories "$candidate" "$local_check/categories.json" "$mixed"
     missing=no
     for kind in geosite geoip; do
@@ -251,16 +250,23 @@ set_exclusions() {
     tmp=$(mktemp -d /tmp/xray-smart-exclusions.XXXXXX)
     ucode "$SYSTEM/devices.uc" validate "$1" "$tmp/new"
     cp "$ROOT/exclusions.json" "$tmp/old"
-    mv "$tmp/new" "$ROOT/exclusions.json"
-    reuse=1
-    if grep -q 'vpn:' "$tmp/old" "$ROOT/exclusions.json";then reuse=0;fi
-    if [ -f "$ROOT/enabled" ] && nft list table ip xray_smart >/dev/null 2>&1; then
-        if ! XRAY_EXCLUSIONS_ONLY=$reuse sh "$FW";then
-            mv "$tmp/old" "$ROOT/exclusions.json"
-            return 1
-        fi
+    cp "$tmp/new" "$ROOT/exclusions.json.new" && mv -f "$ROOT/exclusions.json.new" "$ROOT/exclusions.json" || return 1
+    if [ ! -f "$ROOT/enabled" ];then
+        echo 'Сохранено. Исключения применятся при включении службы.'
+        return 0
     fi
-    echo 'Исключения сохранены.'
+    if ! nft list chain ip xray_smart lan >/dev/null 2>&1 && ! nft list chain ip6 xray_smart lan >/dev/null 2>&1;then
+        rm -f /tmp/xray-smart-exclusions-active /tmp/xray-smart-sub-fw /tmp/xray-smart-health-next
+        echo 'Сохранено. Перехват сейчас выключен, правила применятся при его запуске.'
+        return 0
+    fi
+    if ! XRAY_APPLY_EXCLUSIONS=1 sh "$FW";then
+        cp "$tmp/old" "$ROOT/exclusions.json.new" && mv -f "$ROOT/exclusions.json.new" "$ROOT/exclusions.json" || return 1
+        rm -f /tmp/xray-smart-exclusions-active /tmp/xray-smart-sub-fw /tmp/xray-smart-health-next
+        echo 'Не удалось применить исключения. Прежний список восстановлен.' >&2
+        return 1
+    fi
+    echo 'Исключения применены. Переподключи уже открытые соединения.'
 }
 
 set_health_settings() {

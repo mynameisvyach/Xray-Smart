@@ -10,7 +10,7 @@ meta=$ROOT/subscription.json
 saved=$ROOT/saved-subscription.json
 manual=$ROOT/manual-links.txt
 catalog=$ROOT/manual-json.json
-source_files='manual-json.json links.txt subscription.json profile.json config.json saved-subscription.json manual-links.txt'
+source_files='pending-routes.json manual-json.json links.txt subscription.json profile.json config.json saved-subscription.json manual-links.txt'
 list=/tmp/xray-smart-sub-list
 preview=/tmp/xray-smart-sub-preview
 cooldown=/tmp/xray-smart-sub-cooldown
@@ -30,6 +30,11 @@ finish(){
     trap - EXIT HUP INT TERM
     set +e
     if [ "$changing" = yes ];then
+        if [ "${started:-no}" = yes ];then
+            rm -f "$ROOT/enabled"
+            /etc/init.d/xray-smart stop
+            /etc/init.d/xray-smart disable
+        fi
         restart_old=yes
         if cmp -s "$work/old/config.json" "$ROOT/config.json" && smart_running; then restart_old=no; fi
         for f in $source_files;do
@@ -130,7 +135,7 @@ json_activate(){
     mv "$work/rules" "$ROOT/profile.json"
     rm -f "$meta"
     if [ -s "$work/library" ];then mv "$work/library" "$catalog";fi
-    complete_change 'Ключ включён. Сначала действуют ваши правила, затем правила ключа.'
+    complete_change 'Ключ включён. Работают правила роутера и JSON.'
     exit 0
 }
 public_options(){
@@ -150,12 +155,23 @@ activate_subscription(){
 }
 complete_change(){
     # Keep the rollback snapshot until an explicitly selected VLESS passes HTTPS.
-    if [ "${manual_target:-0}" = 0 ];then changing=no;fi
+    case "$mode" in sub-apply|sub-json|sub-vless) allow_start=yes ;; *) allow_start=no ;; esac
     release_health
     rm -f /tmp/xray-smart-scan /tmp/xray-smart-pauses /tmp/xray-smart-miss /tmp/xray-smart-node-probe-* /tmp/xray-smart-health-next /tmp/xray-smart-reserve-last /tmp/xray-smart-better-node "$list" "$preview"
+    if [ "$allow_start" = yes ] && [ ! -f "$ROOT/enabled" ] && [ -f "$input" ] && jq -e '.connect==true' "$input" >/dev/null;then
+        touch "$ROOT/enabled"
+        if ! /etc/init.d/xray-smart enable || ! /etc/init.d/xray-smart start || ! smart_wait;then
+            rm -f "$ROOT/enabled"
+            /etc/init.d/xray-smart stop || true
+            /etc/init.d/xray-smart disable || true
+            stop 'Служба не запустилась. Проверь диагностику.'
+        fi
+        started=yes
+    fi
     if [ -f "$ROOT/enabled" ];then
         if ! XRAY_SELECT=${manual_target:-0} XRAY_HEALTH_FORCE=1 sh "$SYSTEM/health.sh" >/dev/null 2>&1;then
             if [ "${manual_target:-0}" != 0 ];then stop 'Выбранный ключ не прошёл проверку. Возвращаю прежнее подключение.';fi
+            changing=no
             note "$1 Проверь доступность узлов и перехват LAN."
             exit 0
         fi
@@ -164,6 +180,24 @@ complete_change(){
     note "$1"
 }
 case "$mode" in
+    sub-vless)
+        smart_storage_ready || stop 'Не хватает места.'
+        begin_change
+        previous=$ROOT/links.txt
+        if has_profile;then
+            previous=$manual
+            if ! is_json;then save_subscription;mv "$work/saved" "$saved";fi
+        fi
+        : > "$work/links"
+        if [ -s "$previous" ];then awk 'NF{print}' "$previous" > "$work/links";fi
+        jq -er '.link | select(type=="string" and startswith("vless://") and length<=2048 and (explode|all(.[];.>=32 and .!=127)))' "$input" >> "$work/links" || stop 'Проверь VLESS-ссылку.'
+        manual_target=$(awk 'END{print NR}' "$work/links")
+        [ "$manual_target" -le 64 ] || stop 'До 64 ручных ключей.'
+        echo '[]' > "$work/rules"
+        prepare_source
+        rm -f "$manual" "$meta" "$ROOT/profile.json"
+        complete_change 'VLESS добавлен и выбран.'
+        exit 0 ;;
     daily|sub-refresh)
         [ -s "$meta" ] || stop 'Сначала включи источник «Подписка».'
         input=$meta ;;
@@ -293,7 +327,7 @@ if jq -e '.device!=null' "$input" >/dev/null; then
         | to_entries[] | select(.value!="") | "header = "+((.key+": "+.value)|tojson)
     ' "$work/device" >> "$work/curl"
 else
-    stop 'Открой «Подключения» и заново примени профиль с параметрами устройства.'
+    stop 'Открой «Параметры подписки» и заново примени профиль с параметрами устройства.'
 fi
 
 trace=/tmp/xray-smart-sub-trace
@@ -496,7 +530,7 @@ jq -c --slurpfile choices "$work/public" --slurpfile selected "$work/selected" -
 ' "$input" > "$work/meta"
 if cmp -s "$work/links" "$ROOT/links.txt" && cmp -s "$work/rules" "$ROOT/profile.json" && cmp -s "$work/meta" "$meta";then
     [ "$mode" != sub-apply ] || rm -f "$preview" "$list"
-    note 'Подписка проверена. Изменений нет.'
+    if [ "$mode" = sub-apply ] && [ ! -f "$ROOT/enabled" ];then complete_change 'Подписка выбрана.';else note 'Подписка проверена. Изменений нет.';fi
     exit 0
 fi
 activate_subscription

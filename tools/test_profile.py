@@ -8,7 +8,7 @@ import unittest
 
 
 class ProfileTest(unittest.TestCase):
-    def render(self, domains, manual=False, dns=None, resolver=None):
+    def render(self, domains, manual=False, dns=None, resolver=None, local_default=False):
         script = (Path(__file__).resolve().parents[1] / "install.sh").read_text()
         renderer = script.split("<<'XRAY_PROFILE'\n", 1)[1].split("\nXRAY_PROFILE\n", 1)[0]
         profile = [
@@ -21,6 +21,8 @@ class ProfileTest(unittest.TestCase):
         config["dns"] = {"servers": ["192.0.2.1"], "tag": "bootstrap-dns"}
         if resolver is not None:
             profile[0]["resolver"] = resolver
+        if local_default:
+            profile.pop()
         if manual:
             profile[0]["manualJSON"] = True
             profile[0]["groups"] = [{"kind": "random", "members": [1]}]
@@ -34,7 +36,7 @@ class ProfileTest(unittest.TestCase):
             path.write_text(json.dumps(profile))
             return subprocess.run(
                 ["jq", "-e", "--argjson", "count", "1", "--slurpfile", "profile", str(path), renderer],
-                env=dict(os.environ, XS_DNS=json.dumps(dns or {})), input=json.dumps(config), text=True, capture_output=True,
+                env=dict(os.environ, XS_USE_LOCAL_FALLBACK=str(int(local_default)), XS_DNS=json.dumps(dns or {})), input=json.dumps(config), text=True, capture_output=True,
             )
 
     def test_profile_dns(self):
@@ -72,12 +74,20 @@ class ProfileTest(unittest.TestCase):
         result = self.render(["domain:example.invalid"], manual=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         routing = json.loads(result.stdout)["routing"]
-        local, port, domain, fallback = routing["rules"]
+        port, domain, local, fallback = routing["rules"]
         self.assertEqual(local["balancerTag"], routing["balancers"][0]["tag"])
         self.assertEqual(local["domain"], ["domain:local.invalid"])
         self.assertEqual(port["port"], "25")
         self.assertEqual(domain["outboundTag"], "proxy-ru01")
         self.assertEqual(fallback["outboundTag"], "block")
+
+    def test_subscription_local_default(self):
+        result = self.render(["domain:example.invalid"], local_default=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rules = json.loads(result.stdout)["routing"]["rules"]
+        self.assertEqual(rules[-1]["outboundTag"], "block")
+        self.assertEqual(rules[-2]["domain"], ["domain:local.invalid"])
+        self.assertEqual(rules[-3]["domain"], ["domain:example.invalid"])
 
     def test_long_list(self):
         for size in (1024, 1025, 1300):
@@ -86,8 +96,9 @@ class ProfileTest(unittest.TestCase):
                 result = self.render(domains)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 rules = json.loads(result.stdout)["routing"]["rules"]
-                self.assertEqual([r["outboundTag"] for r in rules], ["block", "proxy-ru01", "direct"])
+                self.assertEqual([r["outboundTag"] for r in rules], ["block", "proxy-ru01", "proxy-ru01", "direct"])
                 self.assertEqual(rules[1]["domain"], domains)
+                self.assertEqual(rules[2]["domain"], ["domain:local.invalid"])
 
     def test_invalid_tail_is_rejected(self):
         for value in ("", "ext:example.dat:test", "a" * 1025, None):

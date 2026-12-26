@@ -12,7 +12,7 @@ warn(){ issues=$((issues+1)); echo "• $*" >> "$work/problems"; }
 : > "$work/problems"
 {
 echo "Xray Smart · $(date -Iseconds) · https://github.com/mynameisvyach/Xray-Smart"
-echo "Сборка $(grep -E '^[0-9]+-v[0-9]+$' "$ROOT/version") · Xray $(/usr/bin/xray version 2>/dev/null | awk 'NR==1 && $2~/^[0-9.]+$/{print $2}') · $(uname -m)"
+echo "Сборка $(grep -E '^([0-9]+-v[0-9]+|v[0-9]+[.][0-9]+[.][0-9]+)$' "$ROOT/version") · Xray $(/usr/bin/xray version 2>/dev/null | awk 'NR==1 && $2~/^[0-9.]+$/{print $2}') · $(uname -m)"
 echo "OpenWrt $(ubus call system board 2>/dev/null | jq -r '.release.version|select(type=="string" and length>0 and (explode|all(.[];(.>=48 and .<=57) or .==46)))')"
 echo 'Схема LAN → исключения MAC/IP и серверы VLESS → TPROXY IPv4 → правила активного источника. Для ручных VLESS при отказе всех узлов возможен прямой доступ.'
 echo 'Цель анализа: отделить ошибки DNS, узлов, API, перехвата и DAT. Укажи доказательства и недостающие данные. Проверки выполнены с роутера.'
@@ -63,6 +63,51 @@ if [ -f "$ROOT/pending-routes.json" ];then routes=$ROOT/pending-routes.json;warn
 jq -c '{fallback:(.fallback|select(.=="proxy" or .=="direct" or .=="block")),counts:([.proxy,.direct,.block]|map([.geosite,.geoip,.domains,.ips]|map(length)))}' "$routes" 2>/dev/null
 echo 'counts: Proxy, Direct, Block. Внутри GeoSite, GeoIP, домены, IP.'
 echo "Исключения $(jq length "$ROOT/exclusions.json" 2>/dev/null), адресов VPN $(jq length /tmp/xray-smart-endpoints/addresses.json 2>/dev/null)"
+for family in ip ip6;do
+    nft list chain "$family" xray_smart lan 2>/dev/null | awk -v family="$family" '
+        /(ether|ip) saddr .*counter packets .*return/ {
+            rules++; for(i=1;i<NF;i++) if($i=="packets") hits+=$(i+1)
+        } END {print family, "правил исключений",rules+0,"пакетов после применения",hits+0}'
+done
+# Only emit fixed labels and timestamps. Do not copy redacted free text.
+events(){
+    echo "$1"
+    tail -c 32768 "$2" 2>/dev/null | tail -n 25 | awk '
+    NF {
+        line=tolower($0); stamp="-"
+        if(match(line,/^[0-9][0-9][0-9][0-9][-\/][0-9][0-9][-\/][0-9][0-9][ t][0-9][0-9]:[0-9][0-9]:[0-9][0-9]/)) stamp=substr(line,1,19)
+        kind=""; cause=""; route=""
+        if($1=="---" && $4~/^(set-exclusions|set-routes|set-dns|sub-list|sub-apply|sub-json|sub-vless|core-update|update-geo|manager-update|enable|disable|restart|diagnose)$/){
+            kind=$4
+            if($2~/^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/) stamp=substr($2,1,19)
+        }
+        else if(line~/accepted/) kind="accepted"
+        else if(line~/rejected/) kind="rejected"
+        else if(line~/failover/) kind="failover"
+        else if(line~/geo:|geosite|geoip/) kind="DAT"
+        else if(line~/error|failed|ошиб/) kind="error"
+        else if(line~/warning/) kind="warning"
+        if(line~/out of memory|oom-kill|killed/) cause="memory"
+        else if(line~/timeout|timed out|deadline exceeded/) cause="timeout"
+        else if(line~/refused/) cause="refused"
+        else if(line~/reset by peer/) cause="reset"
+        else if(line~/unreachable|no route/) cause="unreachable"
+        else if(line~/no such host|lookup/) cause="lookup"
+        else if(line~/http 429/) cause="rate-limit"
+        else if(line~/certificate|x509/) cause="certificate"
+        else if(line~/eof/) cause="EOF"
+        if(line~/-> direct\]/) route="DIRECT"
+        else if(line~/-> block\]/) route="BLOCK"
+        else if(line~/-> proxy-ru[0-9]+\]/) route="PROXY"
+        if(kind==""&&cause==""&&route=="")next
+        print stamp,kind,(line~/udp:/?"UDP":line~/tcp:/?"TCP":""),
+            (line~/reality/?"Reality":line~/tls/?"TLS":line~/dns/?"DNS":""),cause,route
+        shown++
+    } END {if(!shown) print "Нет распознанных событий"}'
+}
+events 'Управление и операции LuCI' "$ROOT/manager.log"
+events 'Ошибки ядра' /tmp/xray-smart-error.log
+events 'Подключения' /tmp/xray-smart-access.log
 if [ -s /tmp/xray-smart-sub-trace ]; then
     echo 'Последняя загрузка подписки'
     tail -18 /tmp/xray-smart-sub-trace

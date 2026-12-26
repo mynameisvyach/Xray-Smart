@@ -95,7 +95,7 @@ restore_backup() {
     mkdir -p "$ROOT/geo"
     # Validate all sources before acquiring missing assets or changing service state.
     mixed=''
-    if jq -e '.profile[0].manualJSON==true' "$source" >/dev/null;then mixed=mixed;fi
+    if jq -e '.subscription!=null or ((.profile // [])|length>0)' "$source" >/dev/null;then mixed=mixed;fi
     ucode "$SYSTEM/routes.uc" categories "$work/routes.json" "$work/categories.json" "$mixed"
     jq -c 'if .subscription!=null and ((.profile // [])==[]) then [{defaultSlot:1,strategy:"AsIs"}] else .profile // [] end' "$source" > "$work/profile.json"
     if [ -s "$work/links.txt" ];then
