@@ -5,7 +5,7 @@ ROOT=/etc/xray-smart
 INSTALLER=/usr/libexec/xray-smart/installer.sh
 SYSTEM=/usr/libexec/xray-smart
 . "$SYSTEM/runtime.sh"
-smart_rotate_logs
+[ "${1:-}" = diagnose ] || smart_rotate_logs
 FW=$ROOT/firewall.sh
 LINKS=$ROOT/links.txt
 case "${1:-}" in

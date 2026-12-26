@@ -3,7 +3,7 @@
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='v1.1.0';
+var UI_VERSION='v1.1.1';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), deleteLink=call('deleteLink',['index','expected']);
@@ -11,9 +11,7 @@ var saveRoutes=call('setCategories',['data']), getCopy=call('exportBackup',['off
 var devicesCall=call('devices'),setExclusions=call('setExclusions',['data']);
 var setDNS=call('setDNS',['data']),dnsSettings=call('dnsSettings');
 var healthSettings=call('healthSettings'),setHealthSettings=call('setHealthSettings',['data']);
-var diagnosticReport=call('diagnosticReport',[]);
-var logReadRPC=call('logRead',['kind','cursor','token']), clearLog=call('clearLog',['kind']);
-function logRead(a){return logReadRPC(a.kind,a.cursor,a.token);}
+var diagnosticReport=call('diagnosticReport',['offset','token']),diagnosticSaved=call('diagnosticSaved',['token']);
 function notify(r) { ui.addNotification(null,E('p',{},r.message||(r.ok?'Готово':'Ошибка')),r.ok?'info':'error'); }
 async function exportBackup(){
     var chunks=[],res={offset:0,token:''};
@@ -67,7 +65,7 @@ return view.extend({
             var r=await (action==='manager-update'?upgrade(digest):controlCall(action));
             if(!r||!r.ok)failure=(r&&r.message)||'Роутер не принял запрос.';
             else{afterAction=action;wasBusy=true;}
-        }catch(e){failure='Не удалось подтвердить запуск. Проверь журнал управления. '+String(e);}
+        }catch(e){failure='Не удалось подтвердить запуск. Скачай данные для диагностики. '+String(e);}
         finally{
             await refresh();
             updatePending=false;updateError=failure;
@@ -99,9 +97,11 @@ return view.extend({
     var checks=['manager-check','core-check','dat-check'].map(function(action){
         return E('button',{type:'button',class:'btn cbi-button',click:function(){sendUpdate(action);}},'Проверить');
     });
-    function updateRow(title,i,info,action){
-        checks[i].title='Проверить '+title; action.title='Обновить '+title;
-        return E('div',{class:'xs-update'},[E('div',{},[E('strong',{},title),checks[i]]),info,action]);
+    function iconButton(btn,kind,label){
+        btn.setAttribute('class','xs-icon xs-'+kind);
+        btn.setAttribute('aria-label',label);btn.title=label;
+        btn.replaceChildren(E('span',{'aria-hidden':'true'}));
+        return btn;
     }
     var switcher=button('Переключить VLESS ключ','switch-link'),latest={};
     switcher.classList.add('cbi-button-action');
@@ -115,64 +115,20 @@ return view.extend({
             openPanel('Проверки и переключение узлов',rows);
         });
     }
-    var fullLog;
-    function openLog(kind,title){
-        var box=E('pre',{tabindex:0,style:'height:55vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #8885;padding:12px;font:13px monospace'});
-        fullLog=box;
-        var note=E('p',{},'Подключаю журнал…'),cursor=-1,token='',paused=false,closed=false,epoch=0;
-        var decoder=new TextDecoder('utf-8'),chars=0;
-        var pause=E('button',{class:'btn',click:function(){if(paused&&chars>2000000){box.replaceChildren();chars=0;}paused=!paused;pause.textContent=paused?'Продолжить':'Пауза';}},'Пауза');
-        function reset(start){epoch++;cursor=start;token='';decoder=new TextDecoder('utf-8');box.replaceChildren();chars=0;}
-        function tick(){
-            if(closed||!box.isConnected){if(fullLog===box)fullLog=null;return;}
-            if(paused||document.hidden){setTimeout(tick,1000);return;}
-            var requestEpoch=epoch;
-            logRead({kind:kind,cursor:cursor,token:token}).then(function(r){
-                if(closed||requestEpoch!==epoch)return;
-                if(!r.ok){note.textContent=r.message;return;}
-                var selection=window.getSelection(),selecting=selection&&!selection.isCollapsed;
-                var atBottom=box.scrollTop+box.clientHeight>=box.scrollHeight-25;
-                if(r.reset){decoder=new TextDecoder('utf-8');box.appendChild(document.createTextNode('\n— Журнал очищен или заменён —\n'));}
-                var raw=atob(r.data||''),bytes=new Uint8Array(raw.length);
-                for(var i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
-                var text=decoder.decode(bytes,{stream:true});
-                if(text){box.appendChild(document.createTextNode(text));chars+=text.length;}
-                cursor=r.cursor;token=r.token;
-                if(atBottom&&!selecting&&!paused)box.scrollTop=box.scrollHeight;
-                note.textContent='Новые строки добавляются автоматически. Прокрутка вверх и выделение текста сохраняются.';
-                // Keep existing text/selection intact instead of silently dropping old lines.
-                if(chars>2000000){paused=true;pause.textContent='Продолжить';note.textContent='Окно заполнено. Скачай текст перед продолжением. При возобновлении окно очистится.';}
-            }).catch(function(e){note.textContent='Связь прервана, повторяю: '+e;}).finally(function(){if(!closed)setTimeout(tick,1000);});
-        }
-        openPanel(title,[note,box,E('div',{style:'display:flex;gap:8px;flex-wrap:wrap'},[
-            pause,
-            E('button',{class:'btn',click:function(){reset(0);}},'Показать с начала'),
-            E('button',{class:'btn',click:function(){box.scrollTop=box.scrollHeight;}},'К последним строкам'),
-            E('button',{class:'btn',click:function(){download('xray-'+kind+'.log',box.textContent);}},'Скачать показанное'),
-            E('button',{class:'btn cbi-button-negative',click:async function(){
-                if(!await ask('Удалить содержимое журнала «'+title+'»?'))return;
-                var wasPaused=paused;paused=true;epoch++;
-                clearLog(kind).then(function(r){if(r.ok)reset(0);else notify(r);}).finally(function(){paused=wasPaused;});
-            }},'Очистить журнал'),
-            E('button',{class:'btn',click:function(){closed=true;fullLog=null;closePanel();}},'Закрыть')
-        ])]);
-        tick();
-    }
     var confirmation=E('section',{hidden:true});
-    function ask(text){
+    function ask(text,acceptLabel,cancelLabel){
         if(!confirmation.hidden)return Promise.resolve(false);
         return new Promise(function(resolve){
             function finish(ok){
                 confirmation.hidden=true;confirmation.replaceChildren();body.hidden=false;nav.hidden=!activeTab;
                 resolve(ok);
             }
-            var cancel=E('button',{type:'button',class:'btn',click:function(){finish(false);}},'Отмена');
+            var cancel=E('button',{type:'button',class:'btn',click:function(){finish(false);}},cancelLabel||'Отмена');
             confirmation.replaceChildren(E('strong',{},'Подтверждение'),E('p',{},document.createTextNode(text)),
-                E('div',{class:'xs-row'},[cancel,E('button',{type:'button',class:'btn cbi-button-action',click:function(){finish(true);}},'Подтвердить')]));
+                E('div',{class:'xs-row'},[cancel,E('button',{type:'button',class:'btn cbi-button-action',click:function(){finish(true);}},acceptLabel||'Подтвердить')]));
             body.hidden=true;nav.hidden=true;confirmation.hidden=false;cancel.focus();
         });
     }
-    function logButton(kind,title){return E('button',{class:'btn cbi-button',style:'margin:0 8px 8px 0',click:function(){openLog(kind,title);}},title);}
     function result(p,refreshData){return p.then(function(r){if(!r.ok)notify(r);if(r.ok){reloadAfter=refreshData;wasBusy=true;}else{afterAction=null;}return refresh();}).catch(function(e){notify({ok:false,message:String(e)});});}
     function button(label,action,confirmation){return E('button',{class:'btn cbi-button',click:async function(){if(latest.busy)return;if(!confirmation||await ask(confirmation)){afterAction=action;result(controlCall(action),action==='reset-settings');}}},label);}
     function setStatus(s){
@@ -188,12 +144,13 @@ return view.extend({
         if(updateCounts&&routeHelp.mixed!==mixed){routeHelp.mixed=mixed;updateCounts();}
         paintDates(s);
         var gh=s.github||{};
-        githubText.textContent=(gh.message||'Проверка GitHub в 03:00 МСК')+(gh.checked?' · '+new Date(gh.checked).toLocaleString('ru-RU'):'');
+        githubText.textContent=(gh.message||'Проверка GitHub в 03:00 МСК');
         versions.textContent='Smart '+UI_VERSION+'   ·   '+((s.core||'Xray').split(' (')[0]);
         updateControls(s);
-        coreInstall.textContent=s.core_repair?'Восстановить пакет':'Установить обновление';
+        coreInstall.title=s.core_repair?'Восстановить пакет Xray':'Установить обновление · Ядро Xray';
+        coreInstall.setAttribute('aria-label',coreInstall.title);
         coreInfo.textContent=s.core_repair?'После отката требуется сверка с apk':s.core_offer?'Есть обновление':s.core_checked?'Обновлений нет':'Проверка в 03:00 МСК';
-        datInfo.textContent=s.dat_phase || (s.dat_check==='available'?((s.nodes||[]).length?'Есть изменения':'Добавь ключ для установки'):s.dat_check==='current'?'Базы актуальны':'Автообновление в 03:00 МСК')+(s.last_update?' · '+s.last_update:'');
+        datInfo.textContent=s.dat_phase || (s.dat_check==='available'?((s.nodes||[]).length?'Есть изменения':'Добавь ключ для установки'):s.dat_check==='current'?'Базы актуальны':'Автообновление в 03:00 МСК');
         overview(s);dnsLabel();
         Object.keys(selectButtons).forEach(function(k){
             var b=selectButtons[k],active=!s.subscription&&!s.manualJSON&&Number(k)===s.active_node&&s.running;
@@ -222,7 +179,7 @@ return view.extend({
                     }
                 });
             }
-            if(done==='diagnose'&&(s.job||'').indexOf('Готово:')===0)showReport();
+            if(done==='diagnose'){if((s.job||'').indexOf('Готово:')===0)showReport();else{reportPending=false;reportHandle=null;}}
 
             if((done==='import-backup'||done==='reset-settings'||done==='manager-update')&&(s.job||'').indexOf('Готово:')===0){window.location.reload();return;}
 
@@ -246,7 +203,7 @@ return view.extend({
             if(request!==statusRequest)return;
             if(typeof s.running!=='boolean')throw Error('Нет данных LuCI');
             setStatus(s);
-        }).catch(function(e){if(request!==statusRequest)return;switcher.disabled=true;statusOffline=true;updateControls(latest);power.disabled=true;hero.setAttribute('data-on','false');heading.textContent='Нет связи';clockStart=0;job.textContent='Не удалось прочитать состояние: '+e;});}
+        }).catch(function(e){if(request!==statusRequest)return;switcher.disabled=true;statusOffline=true;updateControls(latest);power.disabled=restart.disabled=true;hero.setAttribute('data-on','false');heading.textContent='Нет связи';clockStart=0;job.textContent='Не удалось прочитать состояние: '+e;});}
     function connectionName(raw,fallback){
         var name=String(raw||'');
         if(/^base64:/i.test(name)){
@@ -789,13 +746,46 @@ return view.extend({
         afterAction='import-backup';
         result(f.arrayBuffer().then(importBackup),true);upload.value='';
     }});
+    var reportHandle=null,reportPending=false;
+    async function beginReport(){
+        if(latest.busy||reportPending)return;
+        reportPending=true;reportHandle=null;
+        if(window.isSecureContext&&typeof window.showSaveFilePicker==='function'){
+            try{reportHandle=await window.showSaveFilePicker({suggestedName:'xray-smart-diagnostic.log'});}
+            catch(e){if(e.name==='AbortError'){reportPending=false;return;}}
+        }
+        afterAction='diagnose';
+        try{
+            var reply=await controlCall('diagnose');
+            if(!reply.ok){reportPending=false;afterAction=null;notify(reply);return;}
+            wasBusy=true;await refresh();
+        }catch(e){reportPending=false;afterAction=null;notify({ok:false,message:String(e)});}
+    }
     async function showReport(){
-        try {
-            var r=await diagnosticReport();
-            if(!r.ok){notify(r);return;}
-            download('xray-smart-diagnostic.log',r.report);
-            job.textContent='Отчёт с журналами подготовлен для скачивания.';
-        }catch(e){notify({ok:false,message:String(e)});}
+        var stream=null;
+        try{
+            var chunks=[],offset=0,token='',r;
+            do{
+                r=await diagnosticReport(offset,token);
+                if(!r.ok||!r.token||(token&&token!==r.token))throw Error(r.message||'Отчёт изменился.');
+                var bytes=Uint8Array.from(atob(r.chunk),function(c){return c.charCodeAt(0);});
+                if(!bytes.length||r.offset!==offset+bytes.length)throw Error('Неполный отчёт.');
+                offset=r.offset;token=r.token;chunks.push(bytes);
+            }while(r.more);
+            var file=new Blob(chunks,{type:'text/plain;charset=utf-8'});
+            if(reportHandle){
+                stream=await reportHandle.createWritable();
+                await stream.write(file);await stream.close();stream=null;
+            }else{
+                download('xray-smart-diagnostic.log',file);
+                if(!await ask('Проверь, что файл скачался. Удалить из журналов ошибок ядра и управления записи из отчёта?', 'Файл сохранён — очистить журналы','Оставить записи'))return;
+            }
+            var saved=await diagnosticSaved(token);
+            notify({ok:saved.ok,message:saved.ok?'Отчёт сохранён. Выгруженные записи очищены.':'Отчёт сохранён. Очистка не подтверждена, журналы могли измениться.'});
+        }catch(e){
+            if(stream)try{await stream.abort();}catch(ignore){}
+            notify({ok:false,message:'Не удалось завершить выгрузку. '+String(e)});
+        }finally{reportPending=false;reportHandle=null;}
     }
     var deviceBox=E('div');
     function normalizeDevice(id){
@@ -883,10 +873,7 @@ return view.extend({
     .xs .xs-overview section{background:linear-gradient(155deg,#8392a010,transparent);padding:16px;border-radius:14px}
     .xs .xs-overview h3{font-size:17px;padding-bottom:10px;border-bottom:1px solid #8794a435;margin-bottom:12px}
     .xs .xs-overview .btn{margin:0 5px 7px 0!important;padding:6px 10px;border-radius:7px}
-    .xs .xs-update>div{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
-    .xs .xs-update+.xs-update{padding-top:11px;border-top:1px solid #8794a430}
-    .xs .xs-update p{font-size:12px;opacity:.8;margin:0 0 12px}
-    .xs .xs-update>.btn{background:#08796f;color:white;border:0;width:100%}
+
     .xs .xs-danger{border-top:1px solid #8794a433;margin-top:8px;padding-top:6px}
     .xs input,.xs select,.xs .btn{border-radius:7px}
     .xs .xs-key{padding:14px;margin:10px 0;border:1px solid #8794a455;border-radius:12px;background:#8392a008}
@@ -927,7 +914,7 @@ return view.extend({
     .xs-hero .xs-line:first-child span:first-child:before{content:"●";font-size:10px;margin-right:8px}
     .xs-hero .xs-line:first-child span+span{font-variant-numeric:tabular-nums;color:var(--muted)}
     .xs-hero>.xs-route{margin-top:16px;padding-top:16px;border-top:1px solid var(--line)}
-    .xs-hero>strong{font-size:clamp(20px,2.4cqw,28px)}
+    .xs-hero .xs-state>strong{font-size:clamp(20px,2.4cqw,28px)}
     .xs-hero .xs-muted{max-width:100%;overflow:auto;max-height:54px}
     .xs-hero .xs-power{width:clamp(122px,14cqw,172px);aspect-ratio:1;border-radius:50%;background:#364654;box-shadow:0 0 0 12px #172831,0 0 0 13px #475866,0 0 0 26px #162429,0 0 0 27px #344652;margin:42px 0;position:relative;display:grid;place-items:center}
     .xs-hero[data-on=true] .xs-power{background:linear-gradient(#55f7d0,#1bcca7);box-shadow:0 0 0 12px #194842,0 0 0 13px #288774,0 0 0 26px #173a38,0 0 0 27px #23534e,0 0 68px #32edc33b}
@@ -957,7 +944,24 @@ return view.extend({
     .xs-app .xs-setting,.xs-app .xs-update,.xs-client{border-top:1px solid var(--line);padding:14px 0}
     .xs-setting>div{flex:1 1 165px}.xs-setting .btn{margin:0!important}
     .xs-app .xs-danger .btn{background:#342126;color:#ff9997}
-    .xs-app .xs-update p{margin:0;color:var(--muted)}
+    .xs-app .xs-overview{grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));align-items:start}
+    .xs-app .xs-update,.xs-state,.xs-icons{display:flex;align-items:center;gap:8px}
+    .xs-app .xs-update{justify-content:space-between}
+    .xs-icons{flex:none;gap:6px}
+    .xs-date strong{font-size:14px;display:inline-block;margin-right:10px}
+    .xs-date strong+strong{color:var(--mint);font-weight:500;font-size:13px;font-variant-numeric:tabular-nums}
+    .xs-app .xs-date p,.xs-app .xs-date small{font-size:12px;margin:2px 0 0;color:var(--muted);line-height:1.35}
+    .xs-app .xs-icon{display:grid;place-items:center;width:36px;height:36px;min-height:0;padding:0;border-radius:11px;background:#21303e;color:#b9cddd;border:1px solid var(--line);flex:none}
+    .xs-app .xs-icon:hover,.xs-app .xs-icon:focus-visible{border-color:var(--mint);color:var(--mint)}
+    .xs-app .xs-icon:disabled{opacity:.42}
+    .xs-app .xs-install{background:#12564f;color:var(--mint)}
+    .xs-app .xs-icon span{background:currentColor;width:19px;height:19px;-webkit-mask:var(--glyph) center/contain no-repeat;mask:var(--glyph) center/contain no-repeat}
+    .xs-check{--glyph:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 10a9 9 0 0 0-16-4L3 9m0-6v6h6M3 14a9 9 0 0 0 16 4l2-3m0 6v-6h-6'/%3E%3C/svg%3E")}
+    .xs-install{--glyph:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4'/%3E%3C/svg%3E")}
+    .xs-restart{--glyph:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 11a9 9 0 1 1 2 7M3 4v7h7'/%3E%3C/svg%3E")}
+    .xs-app .xs-hero .xs-restart{width:32px;height:32px}
+    .xs-app .xs-state{justify-content:center;flex-wrap:wrap}
+
     .xs-app .xs-alert:not(:empty),.xs-app .xs-job:not(:empty){margin:0 0 12px}
     .xs-app .xs-job,.xs-source p{font-size:13px;color:var(--muted)}
     .xs-dialog{max-height:70vh;overflow:auto;margin-bottom:12px}
@@ -990,8 +994,9 @@ return view.extend({
         if(action==='disable'&&!await ask('Отключить Xray Smart? Трафик LAN пойдёт напрямую.'))return;
         power.disabled=true;afterAction=action;result(controlCall(action));
     }},[E('span')]);
+    var restart=iconButton(button('Перезапустить','restart','Перезапустить Xray Smart? Связь может ненадолго прерваться.'),'restart','Перезапустить службу');
     var hero=E('section',{class:'xs-hero'},[
-        E('div',{class:'xs-line'},[lanState,clock]),power,heading,sourceName,
+        E('div',{class:'xs-line'},[lanState,clock]),power,E('div',{class:'xs-state'},[heading,restart]),sourceName,
         E('div',{class:'xs-line xs-route'},[E('span',{},'Маршрутизация'),routeName])
     ]);
     function tickClock(){
@@ -1003,6 +1008,7 @@ return view.extend({
         hero.setAttribute('data-on',String(on));
         lanState.textContent=s.lan==='held'?'Перехват приостановлен':s.lan==='partial'?'Неполные правила':s.intercept?'Перехват LAN':'LAN напрямую';
         heading.textContent=on?'Подключено':!s.enabled?'Выключено':!s.running?'Служба остановлена':s.degraded?'Нет доступных узлов':'Нет перехвата';
+        restart.disabled=!!s.busy||!s.enabled;
         power.disabled=!!s.busy||(!s.enabled&&!(s.nodes||[]).length);
         power.title=s.enabled?'Выключить Xray Smart':'Включить Xray Smart';
         power.setAttribute('aria-label',power.title);power.setAttribute('aria-pressed',String(!!s.enabled));
@@ -1042,7 +1048,7 @@ return view.extend({
     }
     function closePanel(){activate(origin);}
     function activate(n){
-        if(activeTab===3&&n!==3){details.replaceChildren();fullLog=null;}
+        if(activeTab===3&&n!==3){details.replaceChildren();}
         activeTab=n;mountInputs();
         tabs.forEach(function(t,i){t.hidden=i!==n;});
         nav.hidden=!n;
@@ -1053,20 +1059,9 @@ return view.extend({
         var panel=E('div',{'aria-label':title},items);
         tabs.push(panel);body.appendChild(panel);
     }
-    function openLogs(){
-        dialog('Журналы',[logButton('access','Подключения'),logButton('errors','Ошибки ядра'),logButton('manager','Управление')]);
-    }
-    var logs=E('button',{class:'btn',click:openLogs},'Журналы');
     function row(name,desc,btn){
         return E('div',{class:'xs-setting'},[E('div',{},[E('strong',{},name),E('small',{},desc)]),btn]);
     }
-    var service=E('section',{},[E('h3',{},'Служба и диагностика'),
-        row('Перезапуск службы','Связь может ненадолго прерваться',button('Перезапустить','restart')),
-        row('Проверка службы','Скачать отчёт с журналами',button('Данные для диагностики','diagnose')),
-        row('Журналы','Подключения, ошибки ядра и управление',logs)]);
-    var updates=E('section',{},[E('h3',{},'Обновления'),updateRow('Xray Smart',0,githubText,installUpdate),
-        updateRow('Ядро Xray',1,coreInfo,coreInstall),updateRow('Базы DAT',2,datInfo,datInstall),
-        updateNote,E('small',{},'Фоновая проверка один раз в сутки в 03:00 МСК (00:00 UTC). Автоматически обновляются только базы DAT.')]);
     var backups=E('section',{},[E('h3',{},'Резервные копии'),
         row('Экспорт копии','Все настройки, ключи и подписка на ПК',backupDownload),
         row('Импорт копии','Восстановить настройки из файла на ПК',backupUpload),upload]);
@@ -1105,10 +1100,14 @@ return view.extend({
         dialog('DNS',[dnsPanel]);
     }
     var dateCells=[];
-    function dateRow(label){
+    function dateRow(label,i,info,install){
         var installed=E('strong'),checked=E('small');
         dateCells.push([installed,checked]);
-        return E('div',{class:'xs-setting'},[E('span',{},label),E('div',{style:'text-align:right'},[installed,checked])]);
+        return E('div',{class:'xs-update'},[
+            E('div',{class:'xs-date'},[E('strong',{},label),installed,checked,info]),
+            E('div',{class:'xs-icons'},[iconButton(checks[i],'check','Проверить · '+label),
+                iconButton(install,'install','Установить обновление · '+label)])
+        ]);
     }
     function stamp(value){
         var date=new Date(value);
@@ -1120,16 +1119,20 @@ return view.extend({
             dateCells[i][1].textContent='Проверка · '+stamp(pair[1]);
         });
     }
-    var datesPanel=E('section',{},[E('h3',{},'Последнее обновление'),dateRow('Базы DAT'),dateRow('Xray Smart'),dateRow('Ядро Xray')]);
+    var datesPanel=E('section',{},[E('h3',{},'Последнее обновление'),
+        dateRow('Базы DAT',2,datInfo,datInstall),dateRow('Xray Smart',0,githubText,installUpdate),
+        dateRow('Ядро Xray',1,coreInfo,coreInstall),updateNote]);
     var network=E('section',{class:'xs-net'},[E('h3',{},'Управление'),
         networkItem('Маршрутизация',E('span'),function(){activate(1);}),
         networkItem('Исключения',excludedCount,showDevices),networkItem('DNS',dnsValue,showDNS),
+        networkItem('Данные для диагностики',E('span'),beginReport),
+        E('small',{},'Полные журналы ошибок могут содержать адреса и данные подключения. Проверь файл перед отправкой.'),
         networkItem('Настройки',E('span'),function(){activate(2);})]);
     tab('Главная',[E('div',{class:'xs-main'},[hero,subPane]),E('div',{class:'xs-bottom'},[datesPanel,network])]);
     tab('Маршрутизация',[E('section',{},[
         E('div',{class:'xs-line'},[E('h3',{},'Маршрутизация'),E('label',{},['Если нет совпадений ',fallbackSelect])]),
         routeHelp,routeGrid,save,button('Обновить DAT','update-geo'),routeFooter])]);
-    tab('Настройки',[E('div',{class:'xs-overview'},[service,updates,backups,danger])]);
+    tab('Настройки',[E('div',{class:'xs-overview'},[backups,danger])]);
     tab('Раздел',[details]);
     renderRoutes(data[1]);setStatus(data[0]);dnsLabel();activate(0);
 

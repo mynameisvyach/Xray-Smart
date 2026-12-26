@@ -219,7 +219,7 @@ restore_backup() {
     smart_import_commit || return 1
     success=yes
     echo 'Бэкап восстановлен: ключи, три группы маршрутов и состояние сервиса.' > "$ROOT/restore-status"
-    say 'Копия Xray Smart восстановлена.'
+    echo 'Копия Xray Smart восстановлена.'
 }
 case "${1:-}" in
     export) export_backup "${2:--}" ;;

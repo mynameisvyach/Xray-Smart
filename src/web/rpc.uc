@@ -23,7 +23,7 @@ function queued(action, data, index) {
     }
     // action and index are exclusively validated literals/integers, never user shell text.
     let suffix = index != null ? ' ' + index : '';
-    let result = system(['/bin/sh','-c','(umask 077; /bin/sh /usr/libexec/xray-smart/web-job.sh ' + action + suffix + ' >> /tmp/xray-smart-manager.log 2>&1) </dev/null >/dev/null 2>&1 &']);
+    let result = system(['/bin/sh','-c','(umask 077; /bin/sh /usr/libexec/xray-smart/web-job.sh ' + action + suffix + ' >/dev/null 2>&1) </dev/null >/dev/null 2>&1 &']);
     if (result != 0) { unlink('/tmp/xray-smart-web-payload'); rmdir('/tmp/xray-smart-web-job.lock'); return {ok:false,message:'Не удалось запустить операцию.'}; }
     return {ok:true};
 }
@@ -44,7 +44,6 @@ function loadPart(p,token){
     let data=readfile(p);
     return data && substr(data,0,36)==token ? substr(data,36) : null;
 }
-const logpaths={access:'/tmp/xray-smart-access.log',errors:'/tmp/xray-smart-error.log',manager:root+'manager.log',action:'/tmp/xray-smart-web-action.log'};
 function link_path(){
     let parked=access(root+'subscription.json')||length(parse(readfile(root+'profile.json')||'[]',[]))>0;
     return root+(parked?'manual-links.txt':'links.txt');
@@ -53,46 +52,34 @@ function link_revision(path){
     let st=stat(path);
     return st ? path+':'+st.inode+':'+st.size+':'+st.mtime : '';
 }
-function log_read(a) {
-    let path=logpaths[a.kind];
-    if (!path) return {ok:false,message:'Неизвестный журнал'};
-    let st=stat(path);
-    if (!st) return {ok:true,data:'',cursor:0,token:'',reset:false,more:false};
-    let token=''+st.inode+':'+(readfile('/tmp/xray-smart-log-epoch-'+a.kind)||'0');
-    let offset=a.cursor;
-    let reset=(a.token!='' && a.token!=token) || offset>st.size;
-    if (reset) offset=0;
-    if (offset==-2) offset=st.size>3072?st.size-3072:0;
-    if (offset<0) offset=st.size>65536?st.size-65536:0;
-    let f=open(path,'r');
-    if (!f || !f.seek(offset)) { if (f) f.close(); return {ok:false,message:'Не удалось прочитать журнал'}; }
-    if (offset==st.size) { f.close(); return {ok:true,data:'',cursor:offset,token:token,reset:reset,more:false}; }
-    let data=f.read(a.cursor==-2 ? 3072 : 16384); let cursor=f.tell(); f.close();
-    if (data==null) return {ok:false,message:'Ошибка чтения журнала'};
-    return {ok:true,data:b64enc(data),cursor:cursor,token:token,reset:reset,more:cursor<st.size};
-}
-function log_clear(kind) {
-    let path=logpaths[kind];
-    if (!path) return {ok:false,message:'Неизвестный журнал'};
-    // Truncate in place: an active writer keeps its file descriptor.
-    let f=open(path,'w',0o600);
-    if (!f) return {ok:false,message:'Не удалось очистить журнал'};
-    f.close();
-    let marker='/tmp/xray-smart-log-epoch-'+kind;
-    let epoch=int(readfile(marker)||'0')+1;
-    writefile(marker,''+epoch);
-    return {ok:true,message:'Журнал очищен'};
-}
 return {
  'xray-smart': {
-    logRead:{args:{kind:'',cursor:0,token:''},call:function(req){return log_read(req.args);}},
-    clearLog:{args:{kind:''},call:function(req){return log_clear(req.args.kind);}},
     healthSettings:{call:function(){return parse(readfile(root+'health-settings.json')||'{}',{});}},
     setDNS:{args:{data:''},call:function(req){let v=req.args.data;if(type(v)!='string'||length(v)>6144||type(parse(v,null))!='object')return {ok:false,message:'Проверь параметры DNS'};return queued('set-dns',v,null);}},
     setHealthSettings:{args:{data:''},call:function(req){let v=req.args.data;if(type(v)!='string'||length(v)>2048||type(parse(v,null))!='object')return {ok:false,message:'Неверные настройки проверок'};return queued('set-health-settings',v,null);}},
     devices:{call:function(){return parse(command('ucode /usr/libexec/xray-smart/devices.uc list')||'{}',{});}},
     setExclusions:{args:{data:''},call:function(req){let v=req.args.data;if(type(v)!='string'||length(v)>20000||type(parse(v,null))!='array')return {ok:false,message:'Неверные исключения'};return queued('set-exclusions',v,null);}},
-    diagnosticReport:{call:function() { let text=readfile('/tmp/xray-smart-diagnostic.txt'); return text ? {ok:true,report:text} : {ok:false,message:'Сначала запусти диагностику.'}; }},
+    diagnosticReport:{args:{offset:0,token:''},call:function(req){
+        let a=req.args, p='/tmp/xray-smart-diagnostic.txt', st=stat(p);
+        let token=split(readfile('/tmp/xray-smart-diagnostic.meta')||'', '\n')[0];
+        let failed={ok:false,message:'Передача отчёта прервана. Запусти диагностику повторно.'};
+        if (!st || !length(token) || time()-st.mtime>900 || a.offset<0 || a.offset>=st.size ||
+            (a.offset>0 && a.token!=token) || access('/tmp/xray-smart-web-job.lock')) return failed;
+        let f=open(p,'r');
+        if (!f) return failed;
+        if (a.offset && !f.seek(a.offset)) { f.close();return failed; }
+        let piece=f.read(24576);
+        f.close();
+        if (!piece || !length(piece)) return failed;
+        let next=a.offset+length(piece);
+        return {ok:true,chunk:b64enc(piece),offset:next,token:token,more:next<st.size};
+    }},
+    diagnosticSaved:{args:{token:''},call:function(req){
+        let t=req.args.token;
+        if (type(t)!='string'||length(t)!=36||match(t,/[^0-9a-f-]/)||access('/tmp/xray-smart-web-job.lock'))
+            return {ok:false};
+        return {ok:trim(command('/bin/sh /usr/libexec/xray-smart/diagnostics.sh acknowledge '+t)||'')=='cleared'};
+    }},
     status:{args:{detail:0},call:function(req) { return parse(command('/bin/sh /usr/libexec/xray-smart/status.sh'+(req.args.detail==1?'':' brief')) || '{}',{}); }},
     links:{call:function() {
         let path=link_path();
@@ -110,11 +97,6 @@ return {
         let categories={};
         for (let name in ['block','direct','proxy']) categories[name]={geosite:routes[name]?.geosite||[],geoip:routes[name]?.geoip||[]};
         return {ok:true,configuration:parse(raw,{}),configured_categories:categories,pending:access(root+'pending-routes.json')};
-    }},
-    logs:{call:function() {
-        function tail(path) { return substr(command('tail -n 120 '+path)||'',-8000); }
-        return {access:tail('/tmp/xray-smart-access.log'),errors:tail('/tmp/xray-smart-error.log'),
-            manager:tail('/etc/xray-smart/manager.log')+'\nПоследняя операция:\n'+tail('/tmp/xray-smart-web-action.log')};
     }},
     upgrade:{args:{digest:''},call:function(req){
         let v=req.args.digest;

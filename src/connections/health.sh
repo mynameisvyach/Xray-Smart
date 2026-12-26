@@ -151,7 +151,6 @@ apply(){
   /usr/bin/xray api bo --server=127.0.0.1:10085 -b auto-proxy "proxy-ru$(printf %02d "$chosen")" > "$work/api" 2>&1 || return 1
  fi
  if [ "$current" != "$chosen" ];then
-  printf '%s failover: ключ %s → ключ %s (%s)\n' "$(date -Iseconds)" "$current" "$chosen" "$reason" >> "$ROOT/manager.log"
   echo "$now" > /tmp/xray-smart-last-switch
   rm -f /tmp/xray-smart-better-node
  fi
@@ -248,6 +247,7 @@ else
 fi
 # Keep the installed rules on API/firewall errors or a single failed round.
 if best_ready || [ "$current_ok" = yes ];then
+ printf '%s Не удалось применить выбранный узел. Перехват сохранён.\n' "$(date -Iseconds)" >> "$ROOT/manager.log"
  logger -t xray-smart 'Usable node, failed to apply selection. Retaining interception.'
  exit 1
 fi
@@ -263,6 +263,7 @@ rm -f /tmp/xray-smart-active-node /tmp/xray-smart-health-success /tmp/xray-smart
 smart_detach
 echo "$((now+active_interval))" > /tmp/xray-smart-health-next
 printf '%s\n' "$pid" > /tmp/xray-smart-health-pid
+[ -f "$ROOT/degraded" ] || printf '%s Ошибка выбора узла. Перехват отключён.\n' "$(date -Iseconds)" >> "$ROOT/manager.log"
 touch "$ROOT/degraded"
 logger -t xray-smart 'No usable node or API selection failed; interception released, DNS retained.'
 exit 1

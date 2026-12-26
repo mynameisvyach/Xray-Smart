@@ -46,17 +46,38 @@ nft(){ test -f chain; }
         self.assertIn("применены", self.shell(run))
         self.assertEqual("[]", (self.root / "exclusions.json").read_text())
 
-    def test_log_projection(self):
+    def test_full_log_export(self):
         diag = (SRC / "service/diagnostics.sh").read_text()
-        events = "events(){" + diag.split("events(){", 1)[1].split("events 'Управление", 1)[0]
-        (self.root / "sample").write_text(
-            "2026/12/26 03:00:01 from 192.0.2.8 accepted tcp:example.invalid:443 [lan -> proxy-ru01]\n"
-            "TLS timeout https://example.invalid/private\n--- 2026-12-26T03:00:00 · set-exclusions ---\n")
-        result = self.shell(events + "events Test sample")
-        for value in ["03:00:01", "PROXY", "TLS", "timeout", "set-exclusions"]:
-            self.assertIn(value, result)
-        for value in ["192.0.2.8", "example.invalid", "private"]:
-            self.assertNotIn(value, result)
+        functions = "report=" + diag.split("\nreport=", 1)[1].split('if [ "${1:-}" = acknowledge', 1)[0]
+        setup = "ROOT=.\nwork=.\n" + functions.replace("/tmp/", "./")
+        errors = self.root / "xray-smart-error.log"
+        manager = self.root / "manager.log"
+        access = self.root / "xray-smart-access.log"
+        errors.write_text("Ошибка ядра\n" * 5000)
+        manager.write_text("manager failure\n" * 500)
+        access.write_text("private access log")
+        self.shell(setup + """
+echo receipt > meta
+: > final
+snapshot errors errors
+snapshot manager manager
+mv final "$report"
+mv meta "$receipt"
+""")
+        report = (self.root / "xray-smart-diagnostic.txt").read_text()
+        self.assertIn(errors.read_text(), report)
+        self.assertIn(manager.read_text(), report)
+        self.assertNotIn(access.read_text(), report)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(setup + "acknowledge stale")
+        self.assertTrue(manager.stat().st_size)
+        with errors.open("a") as out:
+            out.write("new event\n")
+        self.shell(setup + "acknowledge receipt")
+        self.assertEqual(errors.read_text(), "new event\n")
+        self.assertEqual(manager.read_text(), "")
+        self.assertEqual(access.read_text(), "private access log")
+        self.assertFalse((self.root / "xray-smart-diagnostic.txt").exists())
 
     def shell(self, script):
         return subprocess.run(["sh", "-ec", ". ./runtime.sh\n" + script], cwd=self.root,

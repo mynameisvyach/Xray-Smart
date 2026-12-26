@@ -52,7 +52,7 @@ if [ "$mode" = daily ];then touch /tmp/xray-smart-web-job.lock/owner.$$;fi
 trap 'exit 1' INT TERM HUP
 work=$(mktemp -d /tmp/xray-smart-sub.XXXXXX)
 note(){ printf '%s\n' "$1" > "$work/message"; mv "$work/message" "$state"; echo "$1"; }
-stop(){ note "$1";exit 1; }
+stop(){ note "$1";if [ "$mode" = daily ];then echo "$(date -Iseconds) Подписка · $1" >> "$ROOT/manager.log";fi;exit 1; }
 for lock in update restore core manager-update;do
     [ ! -d "/tmp/xray-smart-$lock.lock" ] || stop 'Дождись завершения текущей операции.'
 done

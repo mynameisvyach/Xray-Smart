@@ -9,6 +9,6 @@ tmp=$(mktemp /tmp/xray-smart-stamp.XXXXXX) || exit 1
 printf '%s\n' "$stamp" > "$tmp" && mv -f "$tmp" "$once" || { rm -f "$tmp"; exit 1; }
 echo "--- $stamp UTC · daily ---"
 SYSTEM=/usr/libexec/xray-smart
-sh "$SYSTEM/github-update.sh" daily
+sh "$SYSTEM/github-update.sh" daily || echo "$(date -Iseconds) Ошибка проверки Xray Smart на GitHub" >> /tmp/xray-smart-manager.log
 sh "$SYSTEM/core.sh" check
 [ ! -s /etc/xray-smart/links.txt ] || sh "$SYSTEM/geo-update.sh"

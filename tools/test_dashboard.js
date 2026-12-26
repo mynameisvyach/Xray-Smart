@@ -120,22 +120,39 @@ async function run(){
     assert.equal(footer.filter(n=>n.tag==='button').length,0);
     assert(footer.some(n=>n.tag==='a'&&allText(n).includes('@mynameisvyach')));
     await click(get('Главная'));await click(get('Настройки'));
-    assert(get('Журналы')&&get('Данные для диагностики'));
-    assert.equal(visible(root).filter(n=>n.tag==='button'&&allText(n)==='Проверить').length,3);
-    assert(get('Экспорт копии')&&get('Импорт копии')&&!get('Показать конфигурацию')&&!get('Конфигурация Xray'));
+    assert(!get('Журналы')&&!get('Данные для диагностики')&&!find('xs-update'));
+    assert(get('Экспорт копии')&&get('Импорт копии')&&get('Сбросить все настройки')&&get('Удалить Xray Smart'));
+    await click(get('Главная'));
+    assert(!get('Журналы'));
+    await click(find('xs-icon xs-restart'));await click(get('Подтвердить'));
+    assert(calls.some(c=>c[0]==='control'&&c[1]==='restart'));
     state.job='Готово: diagnose';
-    db.diagnosticReport={ok:true,report:'offline'};
-    db.configuration={ok:true,configuration:{routing:{}}};
+    db.diagnosticReport={ok:true,chunk:'bG9n',offset:3,token:'receipt',more:false};
     await click(get('Данные для диагностики'));
     assert(calls.some(c=>c[0]==='diagnosticReport'));
     assert(document.body.children.some(n=>n.download==='xray-smart-diagnostic.log'));
+    await click(get('Оставить записи'));
+    assert(!calls.some(c=>c[0]==='diagnosticSaved'));
+    await click(get('Данные для диагностики'));await click(get('Файл сохранён'));
+    assert.deepEqual(calls.filter(c=>c[0]==='diagnosticSaved'),[['diagnosticSaved','receipt']]);
+    global.isSecureContext=true;
+    let closed=false;
+    global.showSaveFilePicker=async()=>({createWritable:async()=>({
+        write:async blob=>{assert.equal(await blob.text(),'log');},close:async()=>{closed=true;}
+    })});
+    await click(get('Данные для диагностики'));
+    assert(closed&&calls.filter(c=>c[0]==='diagnosticSaved').length===2);
+    global.showSaveFilePicker=async()=>({createWritable:async()=>({write:async()=>{},close:async()=>{throw Error('disk full');}})});
+    await click(get('Данные для диагностики'));
+    assert.equal(calls.filter(c=>c[0]==='diagnosticSaved').length,2);
     delete state.job;
-    assert(!get('Установить обновление'));
+    assert.equal(visible(root).filter(n=>n.class==='xs-icon xs-check').length,3);
+    assert(!find('xs-icon xs-install'));
     // All install paths must work with native browser dialogs disabled.
     global.confirm=()=>false;
     state.github={available:true,digest:'a'.repeat(64),version:'example'};
     state.core_offer=true;state.dat_check='available';state.busy=true;
-    await ticks[10]();assert(get('Установить обновление').disabled);
+    await ticks[10]();assert(find('xs-icon xs-install').disabled);
     state.busy=false;await ticks[10]();
     const updateRows=visible(root).filter(n=>n.class==='xs-update');
     const before=calls.length;
@@ -148,14 +165,14 @@ async function run(){
         await click(accept);
     }
     assert.deepEqual(calls.slice(before).filter(c=>['upgrade','control'].includes(c[0])),[
-        ['control','manager-check'],['upgrade',state.github.digest],['control','core-check'],
-        ['control','core-update'],['control','dat-check'],['control','update-geo']]);
-    await click(get('Установить обновление'));
+        ['control','dat-check'],['control','update-geo'],['control','manager-check'],
+        ['upgrade',state.github.digest],['control','core-check'],['control','core-update']]);
+    await click(visible(root).find(n=>n.title==='Установить обновление · Xray Smart'));
     state.github.digest='b'.repeat(64);await ticks[10]();
     await click(visible(root).find(n=>n.tag==='button'&&allText(n)==='Установить'));
     assert.equal(calls.filter(c=>c[0]==='upgrade').length,1);
     global.confirm=()=>true;
-    await click(get('Главная'));await click(find('xs-power'));await click(get('Подтвердить'));
+    await click(find('xs-power'));await click(get('Подтвердить'));
     assert(calls.some(c=>c[0]==='control'&&c[1]==='disable'));
     console.log('Dashboard actions OK');
 }

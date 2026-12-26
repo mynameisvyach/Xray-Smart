@@ -54,7 +54,7 @@ cleanup() {
     if [ "$installed" = yes ] && [ "$committed" != yes ]; then
         if smart_geo_recover;then
             [ "$live" != yes ] || XS_RELOAD=1 /etc/init.d/xray-smart restart >/dev/null 2>&1 || true
-            log 'Предыдущие DAT и конфиг возвращены.'
+            log 'Сбой установки DAT. Предыдущие базы и конфигурация возвращены.'
         else log 'Откат не завершён. Проверь место и запусти диагностику.';fi
     fi
     if [ "$result" != 0 ]; then
@@ -124,7 +124,6 @@ for kind in geosite geoip; do
     budget=$(dat_budget)
     downloaded=no
     for port in $ports; do
-        if [ "$port" = 0 ]; then log "Загрузка $kind.dat напрямую"; else log "Загрузка $kind.dat через VLESS №$((port-10840))"; fi
         rm -f "$TEMP/stream"
         mkfifo "$TEMP/stream"
         # Open the FIFO before curl connects, so connection failures also deliver EOF.
@@ -190,7 +189,6 @@ if [ "$changed" = no ] && [ ! -f "$ROOT/pending-routes.json" ]; then
     done
     echo current > /tmp/xray-smart-dat-check
     date -Iseconds > "$ROOT/last-geo-check"
-    log 'DAT актуальны.'
     exit 0
 fi
 touch /tmp/xray-smart-dat-offer
@@ -251,7 +249,6 @@ for attempt in 1 2; do
     peak_kib=${peak:-0}
     if [ -n "$peak" ]; then peak="$peak КиБ"; else peak='нет замера'; fi
     summary="№$attempt · доступно $available МиБ · GOMEMLIMIT $limit МиБ · пик RSS $peak · код $rc"
-    log "$label $summary"
     metrics="${metrics:+$metrics / }$summary"
     printf '%s\n' "$metrics" > /tmp/xray-smart-dat-memory || true
     [ "$rc" != 0 ] || break
@@ -320,4 +317,3 @@ date -Iseconds > "$ROOT/last-geo-update"
 if [ "$live" = yes ] && [ ! -d /tmp/xray-smart-restore.lock ]; then
     XRAY_GEO_COMMITTED=1 sh "$SYSTEM/installer.sh" check-nodes || log 'Проверка после DAT отложена или не завершена. Повтор в фоне.'
 fi
-log 'DAT обновлены. Правила block → direct → proxy применены.'

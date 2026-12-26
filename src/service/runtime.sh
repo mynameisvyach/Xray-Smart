@@ -143,7 +143,12 @@ smart_trim_log() {
     printf '%s\n' "$((trim_old+1))" > "$trim_epoch" || true
 }
 smart_rotate_logs() {
-    for trim_file in /tmp/xray-smart-access.log /tmp/xray-smart-error.log /tmp/xray-smart-web-action.log /tmp/xray-smart-manager.log /etc/xray-smart/manager.log; do
+    report_time=0
+    [ ! -f /tmp/xray-smart-diagnostic.txt ] || report_time=$(stat -c %Y /tmp/xray-smart-diagnostic.txt 2>/dev/null || echo 0)
+    if [ "$report_time" -gt 0 ] && [ $(( $(date +%s)-report_time )) -gt 900 ];then
+        rm -f /tmp/xray-smart-diagnostic.txt /tmp/xray-smart-diagnostic.meta
+    fi
+    for trim_file in /tmp/xray-smart-access.log /tmp/xray-smart-error.log /tmp/xray-smart-manager.log; do
         smart_trim_log "$trim_file" || true
     done
 }
@@ -196,7 +201,7 @@ smart_geo_recover() (
     sync
     mv "$old" "$stage/discard" || return 1
     rm -rf "$stage/discard"
-    echo 'После прерванного обновления возвращены прежние DAT и настройки.' >> "$base/manager.log"
+    echo 'Ошибка обновления DAT. Восстановлены прежние базы и настройки.' >> "$base/manager.log"
 )
 
 # Use uptime, not wall time (NTP may change abruptly during boot).

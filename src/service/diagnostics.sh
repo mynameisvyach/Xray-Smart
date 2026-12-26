@@ -7,6 +7,61 @@ SYSTEM=/usr/libexec/xray-smart
 work=$(mktemp -d /tmp/xray-smart-diag.XXXXXX) || exit 1
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' INT TERM HUP
+# Export a stable snapshot. Acknowledge only the bytes the browser saved.
+report=/tmp/xray-smart-diagnostic.txt
+receipt=/tmp/xray-smart-diagnostic.meta
+logfile(){
+    case "$1" in
+        manager) echo "$ROOT/manager.log" ;;
+        errors) echo /tmp/xray-smart-error.log ;;
+        *) return 1 ;;
+    esac
+}
+snapshot(){
+    kind=$1
+    file=$(logfile "$kind") || return 1
+    printf '\n===== %s =====\n' "$2" >> "$work/final" || return 1
+    [ -s "$file" ] || return 0
+    size=$(wc -c < "$file") || return 1
+    head -c "$size" "$file" > "$work/log" || return 1
+    [ "$(wc -c < "$work/log")" = "$size" ] || return 1
+    digest=$(sha256sum "$work/log") || return 1
+    epoch=$(cat /tmp/xray-smart-log-epoch-"$kind" 2>/dev/null || echo 0)
+    printf '%s %s %s %s\n' "$kind" "$size" "${digest%% *}" "$epoch" >> "$work/meta" || return 1
+    cat "$work/log" >> "$work/final" || return 1
+    rm -f "$work/log"
+}
+acknowledge(){
+    [ -s "$receipt" ] && [ -f "$report" ] || return 1
+    exec 3< "$receipt" || return 1
+    read -r token <&3 || return 1
+    [ -n "$token" ] && [ "$token" = "$1" ] || return 1
+    ok=yes
+    while read -r kind size digest epoch <&3;do
+        file=$(logfile "$kind") || return 1
+        [ -s "$file" ] || continue
+        [ "$(cat /tmp/xray-smart-log-epoch-"$kind" 2>/dev/null || echo 0)" = "$epoch" ] || { ok=no;continue; }
+        head -c "$size" "$file" > "$work/prefix" || return 1
+        check=$(sha256sum "$work/prefix") || return 1
+        [ "${check%% *}" = "$digest" ] || { ok=no;continue; }
+        # Preserve the inode: Xray appends through a long-lived descriptor.
+        tail -c "+$((size+1))" "$file" > "$work/new" || return 1
+        [ "$(wc -c < "$file")" -eq $((size+$(wc -c < "$work/new"))) ] || { ok=no;continue; }
+        if [ -s "$work/new" ];then cat "$work/new" > "$file" || return 1;else : > "$file" || return 1;fi
+    done
+    rm -f "$report" "$receipt"
+    [ "$ok" = yes ]
+}
+if [ "${1:-}" = acknowledge ];then
+    acknowledge "${2:-}" || exit 1
+    echo cleared
+    exit 0
+fi
+# Capture the logs before running HTTPS probes, which may themselves emit errors.
+cat /proc/sys/kernel/random/uuid > "$work/meta" || exit 1
+snapshot errors 'Ошибки Xray' || exit 1
+snapshot manager 'Управление' || exit 1
+mv "$work/final" "$work/logs" || exit 1
 issues=0
 warn(){ issues=$((issues+1)); echo "• $*" >> "$work/problems"; }
 : > "$work/problems"
@@ -69,45 +124,6 @@ for family in ip ip6;do
             rules++; for(i=1;i<NF;i++) if($i=="packets") hits+=$(i+1)
         } END {print family, "правил исключений",rules+0,"пакетов после применения",hits+0}'
 done
-# Only emit fixed labels and timestamps. Do not copy redacted free text.
-events(){
-    echo "$1"
-    tail -c 32768 "$2" 2>/dev/null | tail -n 25 | awk '
-    NF {
-        line=tolower($0); stamp="-"
-        if(match(line,/^[0-9][0-9][0-9][0-9][-\/][0-9][0-9][-\/][0-9][0-9][ t][0-9][0-9]:[0-9][0-9]:[0-9][0-9]/)) stamp=substr(line,1,19)
-        kind=""; cause=""; route=""
-        if($1=="---" && $4~/^(set-exclusions|set-routes|set-dns|sub-list|sub-apply|sub-json|sub-vless|core-update|update-geo|manager-update|enable|disable|restart|diagnose)$/){
-            kind=$4
-            if($2~/^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/) stamp=substr($2,1,19)
-        }
-        else if(line~/accepted/) kind="accepted"
-        else if(line~/rejected/) kind="rejected"
-        else if(line~/failover/) kind="failover"
-        else if(line~/geo:|geosite|geoip/) kind="DAT"
-        else if(line~/error|failed|ошиб/) kind="error"
-        else if(line~/warning/) kind="warning"
-        if(line~/out of memory|oom-kill|killed/) cause="memory"
-        else if(line~/timeout|timed out|deadline exceeded/) cause="timeout"
-        else if(line~/refused/) cause="refused"
-        else if(line~/reset by peer/) cause="reset"
-        else if(line~/unreachable|no route/) cause="unreachable"
-        else if(line~/no such host|lookup/) cause="lookup"
-        else if(line~/http 429/) cause="rate-limit"
-        else if(line~/certificate|x509/) cause="certificate"
-        else if(line~/eof/) cause="EOF"
-        if(line~/-> direct\]/) route="DIRECT"
-        else if(line~/-> block\]/) route="BLOCK"
-        else if(line~/-> proxy-ru[0-9]+\]/) route="PROXY"
-        if(kind==""&&cause==""&&route=="")next
-        print stamp,kind,(line~/udp:/?"UDP":line~/tcp:/?"TCP":""),
-            (line~/reality/?"Reality":line~/tls/?"TLS":line~/dns/?"DNS":""),cause,route
-        shown++
-    } END {if(!shown) print "Нет распознанных событий"}'
-}
-events 'Управление и операции LuCI' "$ROOT/manager.log"
-events 'Ошибки ядра' /tmp/xray-smart-error.log
-events 'Подключения' /tmp/xray-smart-access.log
 if [ -s /tmp/xray-smart-sub-trace ]; then
     echo 'Последняя загрузка подписки'
     tail -18 /tmp/xray-smart-sub-trace
@@ -117,7 +133,6 @@ if [ -s /tmp/xray-smart-dat-comparison ]; then
         "\($k) до → кандидат (байт): \(if .old==null then "?" else ([.old[]]|add // 0) end) → \([.new[]]|add // 0); категорий \(.new|length); пропущено по умолчанию \(.covered|length); 5 крупнейших (байт): \([.new[]]|sort|reverse|.[:5])")' /tmp/xray-smart-dat-comparison || true
 fi
 if [ -s /tmp/xray-smart-dat-memory ]; then echo "Последняя проверка Xray для DAT: $(cat /tmp/xray-smart-dat-memory)"; fi
-echo "Последние 200 строк: переключения $(tail -200 "$ROOT/manager.log" 2>/dev/null|grep -c failover), сбои DAT $(tail -200 "$ROOT/manager.log" 2>/dev/null|grep -Ec 'Killed|geo: .*сохранены'), отказы Reality $(tail -200 /tmp/xray-smart-error.log 2>/dev/null|grep -ic 'reality verification failed')"
 count=$(awk 'NF{n++} END{print n+0}' "$ROOT/links.txt")
 case "$count" in [1-9]|[1-5][0-9]|6[0-4]) ;; *) warn 'Нет допустимого списка узлов.';count=0;;esac
 [ ! -f "$ROOT/core-repair" ] || warn 'Ядро было возвращено после ошибки. Требуется проверка пакета через LuCI.'
@@ -166,7 +181,8 @@ if [ -s "$ROOT/config.json" ];then
         routing:{rules:(.routing.rules|length),balancers:(.routing.balancers|length),domainRules:([.routing.rules[]?|select(.domain)]|length),ipRules:([.routing.rules[]?|select(.ip)]|length)}}' "$ROOT/config.json" || warn 'Не удалось прочитать конфигурацию Xray.'
 fi
 } > "$work/body" 2>/dev/null
-{ echo "Замечаний: $issues";cat "$work/problems" "$work/body"; } > "$work/final"
-mv "$work/final" /tmp/xray-smart-diagnostic.txt || exit 1
+{ echo "Замечаний: $issues";cat "$work/problems" "$work/body"; } > "$work/final" || exit 1
+cat "$work/logs" >> "$work/final" || exit 1
+mv "$work/final" "$report" && mv "$work/meta" "$receipt" || exit 1
 echo "Диагностика завершена. Замечаний: $issues"
 
