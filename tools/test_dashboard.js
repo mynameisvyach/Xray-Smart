@@ -131,9 +131,7 @@ async function run(){
     await click(get('Данные для диагностики'));
     assert(calls.some(c=>c[0]==='diagnosticReport'));
     assert(document.body.children.some(n=>n.download==='xray-smart-diagnostic.log'));
-    await click(get('Оставить записи'));
-    assert(!calls.some(c=>c[0]==='diagnosticSaved'));
-    await click(get('Данные для диагностики'));await click(get('Файл сохранён'));
+    assert(!get('Оставить записи')&&!get('Файл сохранён'));
     assert.deepEqual(calls.filter(c=>c[0]==='diagnosticSaved'),[['diagnosticSaved','receipt']]);
     global.isSecureContext=true;
     let closed=false;

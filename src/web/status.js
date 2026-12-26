@@ -3,7 +3,7 @@
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='v1.1.1';
+var UI_VERSION='v1.1.2';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), deleteLink=call('deleteLink',['index','expected']);
@@ -778,10 +778,9 @@ return view.extend({
                 await stream.write(file);await stream.close();stream=null;
             }else{
                 download('xray-smart-diagnostic.log',file);
-                if(!await ask('Проверь, что файл скачался. Удалить из журналов ошибок ядра и управления записи из отчёта?', 'Файл сохранён — очистить журналы','Оставить записи'))return;
             }
             var saved=await diagnosticSaved(token);
-            notify({ok:saved.ok,message:saved.ok?'Отчёт сохранён. Выгруженные записи очищены.':'Отчёт сохранён. Очистка не подтверждена, журналы могли измениться.'});
+            if(!saved.ok)notify({ok:false,message:'Не удалось подтвердить очистку журналов.'});
         }catch(e){
             if(stream)try{await stream.abort();}catch(ignore){}
             notify({ok:false,message:'Не удалось завершить выгрузку. '+String(e)});

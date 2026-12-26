@@ -4018,7 +4018,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='v1.1.1';
+var UI_VERSION='v1.1.2';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), deleteLink=call('deleteLink',['index','expected']);
@@ -4793,10 +4793,9 @@ return view.extend({
                 await stream.write(file);await stream.close();stream=null;
             }else{
                 download('xray-smart-diagnostic.log',file);
-                if(!await ask('Проверь, что файл скачался. Удалить из журналов ошибок ядра и управления записи из отчёта?', 'Файл сохранён — очистить журналы','Оставить записи'))return;
             }
             var saved=await diagnosticSaved(token);
-            notify({ok:saved.ok,message:saved.ok?'Отчёт сохранён. Выгруженные записи очищены.':'Отчёт сохранён. Очистка не подтверждена, журналы могли измениться.'});
+            if(!saved.ok)notify({ok:false,message:'Не удалось подтвердить очистку журналов.'});
         }catch(e){
             if(stream)try{await stream.abort();}catch(ignore){}
             notify({ok:false,message:'Не удалось завершить выгрузку. '+String(e)});
@@ -5179,9 +5178,9 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
-    printf '%s\n' 'v1.1.1' > "$ROOT/version"
+    printf '%s\n' 'v1.1.2' > "$ROOT/version"
     date -Iseconds > "$ROOT/last-smart-update"
-    echo 2026122602 > "$ROOT/release-sequence"
+    echo 2026122603 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
