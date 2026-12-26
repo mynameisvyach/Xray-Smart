@@ -14,6 +14,26 @@ LAST_OK=$(cat /tmp/xray-smart-healthy 2>/dev/null || echo 0)
 NOW=$(date +%s)
 [ "$LAST_OK" -gt 0 ] && [ "$NOW" -ge "$LAST_OK" ] &&
     [ $((NOW - LAST_OK)) -le 180 ] || nft list table ip xray_smart >/dev/null 2>&1 || { [ "${XRAY_APPLY_EXCLUSIONS:-0}" != 1 ] || exit 1;exit 0; }
+if [ "${XRAY_EXCLUSIONS_ONLY:-0}" != 1 ] || [ ! -f /tmp/xray-smart-endpoints/4.nft ] || [ ! -f /tmp/xray-smart-endpoints/6.nft ]; then
+    sh /usr/libexec/xray-smart/endpoints.sh || fw_error "Не удалось получить адреса серверов VPN."
+fi
+FW_CANDIDATE=$(mktemp /tmp/xray-smart-fw.XXXXXX) || exit 1
+fw_owned=no
+fw_cleanup(){
+    [ "$fw_owned" != yes ] || smart_fw_unlock
+    rm -f "$FW_CANDIDATE" "$FW_CANDIDATE.4" "$FW_CANDIDATE.6"
+}
+trap fw_cleanup EXIT
+trap 'exit 1' HUP INT TERM
+# set_exclusions already owns the transaction through commit or rollback.
+if [ "${XRAY_APPLY_EXCLUSIONS:-0}" = 1 ];then
+    case "${XRAY_FW_OWNER:-}" in ''|*[!0-9]*) fw_error "Нет владельца операции LAN.";; esac
+    [ -f "/tmp/xray-smart-fw.lock/owner.$XRAY_FW_OWNER" ] || fw_error "Прервана операция LAN."
+else
+    smart_fw_lock || fw_error "Занята запись правил LAN."
+    fw_owned=yes
+    [ -f /etc/xray-smart/enabled ] && [ ! -f /etc/xray-smart/degraded ] && smart_running || exit 0
+fi
 rules=$(ip rule show) || exit 1
 if printf '%s\n' "$rules" | grep -q '^167:'; then
     printf '%s\n' "$rules" | grep -Eq '^167:.*fwmark 0x67(/0xffffffff)?[[:space:]]+lookup 167([[:space:]]|$)' || exit 1
@@ -27,11 +47,6 @@ LAN_IF=$(ubus call network.interface.lan status 2>/dev/null | jq -r '.l3_device 
 [ -n "$LAN_IF" ] || LAN_IF=$(uci -q get network.lan.device || echo br-lan)
 case "$LAN_IF" in ''|*[!a-zA-Z0-9_.:-]*) exit 1 ;; esac
 
-if [ "${XRAY_EXCLUSIONS_ONLY:-0}" != 1 ] || [ ! -f /tmp/xray-smart-endpoints/4.nft ] || [ ! -f /tmp/xray-smart-endpoints/6.nft ]; then
-    sh /usr/libexec/xray-smart/endpoints.sh || fw_error "Не удалось получить адреса серверов VPN."
-fi
-FW_CANDIDATE=$(mktemp /tmp/xray-smart-fw.XXXXXX) || exit 1
-trap 'rm -f "$FW_CANDIDATE" "$FW_CANDIDATE.4" "$FW_CANDIDATE.6"' EXIT
 ucode /usr/libexec/xray-smart/devices.uc rules 4 > "$FW_CANDIDATE.4" || fw_error "Не удалось собрать исключения IPv4."
 ucode /usr/libexec/xray-smart/devices.uc rules 6 > "$FW_CANDIDATE.6" || fw_error "Не удалось собрать исключения IPv6."
 {

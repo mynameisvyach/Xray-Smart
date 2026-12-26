@@ -46,6 +46,47 @@ nft(){ test -f chain; }
         self.assertIn("применены", self.shell(run))
         self.assertEqual("[]", (self.root / "exclusions.json").read_text())
 
+    def test_exclusion_during_active_probe(self):
+        for path in ["service/actions.sh", "network/firewall.sh"]:
+            data = (SRC / path).read_text().replace("/tmp/", "./").replace(
+                "/etc/xray-smart", ".").replace("/usr/libexec/xray-smart", ".")
+            (self.root / Path(path).name).write_text(data)
+        self.shell("""
+export PATH="$PWD:$PATH"
+mkdir xray-smart-endpoints
+touch enabled xray-smart-endpoints/4.nft xray-smart-endpoints/6.nft
+date +%s > xray-smart-healthy
+echo '[]' > exclusions.json
+echo '{}' > config.json
+echo '[{"id":"192.0.2.229","until":0}]' > input
+echo 'smart_running(){ return 0; }' >> runtime.sh
+echo 'smart_storage_ready(){ return 0; }' >> runtime.sh
+echo 'exit 1' > endpoints.sh
+echo 'exit 0' > ip
+echo 'echo br-lan' > uci
+echo 'echo "{}"' > ubus
+cat > ucode <<'UC'
+case "$2:$3" in
+  validate:*) cp "$3" "$4";;
+  rules:4) jq -r '.[]|"  ip saddr "+.id+" counter return"' exclusions.json;;
+esac
+UC
+cat > nft <<'NFT'
+if [ "$1" = -f ];then cp "$2" applied;fi
+exit 0
+NFT
+chmod +x ucode nft ip uci ubus
+smart_health_lock
+sh actions.sh set-exclusions input
+test -f xray-smart-health.lock/owner.$$
+test ! -d xray-smart-fw.lock
+cmp input exclusions.json
+grep -Fq 'ip saddr 192.0.2.229 counter return' applied
+smart_health_unlock
+XRAY_EXCLUSIONS_ONLY=1 sh firewall.sh
+test ! -d xray-smart-fw.lock
+""")
+
     def test_diagnostic_details(self):
         script = (SRC / "service/diagnostics.sh").read_text()
         functions = script[script.index("routing_details(){"):script.index("issues=0")]

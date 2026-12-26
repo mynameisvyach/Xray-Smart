@@ -569,6 +569,26 @@ LAST_OK=$(cat /tmp/xray-smart-healthy 2>/dev/null || echo 0)
 NOW=$(date +%s)
 [ "$LAST_OK" -gt 0 ] && [ "$NOW" -ge "$LAST_OK" ] &&
     [ $((NOW - LAST_OK)) -le 180 ] || nft list table ip xray_smart >/dev/null 2>&1 || { [ "${XRAY_APPLY_EXCLUSIONS:-0}" != 1 ] || exit 1;exit 0; }
+if [ "${XRAY_EXCLUSIONS_ONLY:-0}" != 1 ] || [ ! -f /tmp/xray-smart-endpoints/4.nft ] || [ ! -f /tmp/xray-smart-endpoints/6.nft ]; then
+    sh /usr/libexec/xray-smart/endpoints.sh || fw_error "Не удалось получить адреса серверов VPN."
+fi
+FW_CANDIDATE=$(mktemp /tmp/xray-smart-fw.XXXXXX) || exit 1
+fw_owned=no
+fw_cleanup(){
+    [ "$fw_owned" != yes ] || smart_fw_unlock
+    rm -f "$FW_CANDIDATE" "$FW_CANDIDATE.4" "$FW_CANDIDATE.6"
+}
+trap fw_cleanup EXIT
+trap 'exit 1' HUP INT TERM
+# set_exclusions already owns the transaction through commit or rollback.
+if [ "${XRAY_APPLY_EXCLUSIONS:-0}" = 1 ];then
+    case "${XRAY_FW_OWNER:-}" in ''|*[!0-9]*) fw_error "Нет владельца операции LAN.";; esac
+    [ -f "/tmp/xray-smart-fw.lock/owner.$XRAY_FW_OWNER" ] || fw_error "Прервана операция LAN."
+else
+    smart_fw_lock || fw_error "Занята запись правил LAN."
+    fw_owned=yes
+    [ -f /etc/xray-smart/enabled ] && [ ! -f /etc/xray-smart/degraded ] && smart_running || exit 0
+fi
 rules=$(ip rule show) || exit 1
 if printf '%s\n' "$rules" | grep -q '^167:'; then
     printf '%s\n' "$rules" | grep -Eq '^167:.*fwmark 0x67(/0xffffffff)?[[:space:]]+lookup 167([[:space:]]|$)' || exit 1
@@ -582,11 +602,6 @@ LAN_IF=$(ubus call network.interface.lan status 2>/dev/null | jq -r '.l3_device 
 [ -n "$LAN_IF" ] || LAN_IF=$(uci -q get network.lan.device || echo br-lan)
 case "$LAN_IF" in ''|*[!a-zA-Z0-9_.:-]*) exit 1 ;; esac
 
-if [ "${XRAY_EXCLUSIONS_ONLY:-0}" != 1 ] || [ ! -f /tmp/xray-smart-endpoints/4.nft ] || [ ! -f /tmp/xray-smart-endpoints/6.nft ]; then
-    sh /usr/libexec/xray-smart/endpoints.sh || fw_error "Не удалось получить адреса серверов VPN."
-fi
-FW_CANDIDATE=$(mktemp /tmp/xray-smart-fw.XXXXXX) || exit 1
-trap 'rm -f "$FW_CANDIDATE" "$FW_CANDIDATE.4" "$FW_CANDIDATE.6"' EXIT
 ucode /usr/libexec/xray-smart/devices.uc rules 4 > "$FW_CANDIDATE.4" || fw_error "Не удалось собрать исключения IPv4."
 ucode /usr/libexec/xray-smart/devices.uc rules 6 > "$FW_CANDIDATE.6" || fw_error "Не удалось собрать исключения IPv6."
 {
@@ -661,9 +676,9 @@ smart_source() {
 smart_profile_active() { [ "$(smart_source)" != keys ]; }
 
 # Never remove a lock held by another live process or a legacy installer.
-smart_health_lock() {
-    xs_lock=/tmp/xray-smart-health.lock
-    if ! mkdir -m 700 "$xs_lock" 2>/dev/null; then
+smart_try_lock() {
+    xs_lock=$1
+    if ! (umask 077; mkdir "$xs_lock") 2>/dev/null; then
         [ ! -L "$xs_lock" ] && [ -d "$xs_lock" ] || return 1
         for marker in "$xs_lock"/owner.*; do
             [ -f "$marker" ] || return 1
@@ -673,13 +688,28 @@ smart_health_lock() {
             rm "$marker" 2>/dev/null && rmdir "$xs_lock" 2>/dev/null || return 1
             break
         done
-        mkdir -m 700 "$xs_lock" 2>/dev/null || return 1
+        (umask 077; mkdir "$xs_lock") 2>/dev/null || return 1
     fi
     touch "$xs_lock/owner.$$" || { rmdir "$xs_lock" 2>/dev/null || true; return 1; }
 }
+smart_health_lock() { smart_try_lock /tmp/xray-smart-health.lock; }
 smart_health_unlock() {
     rm /tmp/xray-smart-health.lock/owner.$$ 2>/dev/null &&
         rmdir /tmp/xray-smart-health.lock 2>/dev/null || true
+}
+
+# nft transactions must serialize with each other, not with DNS or HTTPS probes.
+smart_fw_lock() {
+    xs_attempt=0
+    while ! smart_try_lock /tmp/xray-smart-fw.lock;do
+        xs_attempt=$((xs_attempt+1))
+        [ "$xs_attempt" -lt 6 ] || return 1
+        sleep 1
+    done
+}
+smart_fw_unlock() {
+    rm /tmp/xray-smart-fw.lock/owner.$$ 2>/dev/null &&
+        rmdir /tmp/xray-smart-fw.lock 2>/dev/null || true
 }
 
 # Reserve capacity for forwarding. Go and shell probes share the same budget.
@@ -755,13 +785,15 @@ smart_running() {
     ubus call service list '{"name":"xray-smart"}' 2>/dev/null |
         jq -e '.["xray-smart"].instances.main.running == true' >/dev/null 2>&1
 }
-smart_detach() {
+smart_detach() (
+    smart_fw_lock || return 1
+    trap 'smart_fw_unlock' EXIT
     nft delete table ip xray_smart 2>/dev/null || true
     nft delete table ip6 xray_smart 2>/dev/null || true
     ip rule del pref 167 fwmark 0x67 lookup 167 2>/dev/null || true
     ip -6 rule del pref 167 fwmark 0x67 lookup 167 2>/dev/null || true
     rm -f /tmp/xray-smart-active-node /tmp/xray-smart-health-success /tmp/xray-smart-exclusions-active /tmp/xray-smart-health-next /tmp/xray-smart-health-pid /tmp/xray-smart-reserve-last /tmp/xray-smart-better-node /tmp/xray-smart-last-switch /tmp/xray-smart-healthy
-}
+)
 smart_wait() {
     for attempt in 1 2 3 4 5 6 7 8 9 10; do
         smart_running && return 0
@@ -4113,7 +4145,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='v1.1.4';
+var UI_VERSION='v1.1.5';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), deleteLink=call('deleteLink',['index','expected']);
@@ -5279,9 +5311,9 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
-    printf '%s\n' 'v1.1.4' > "$ROOT/version"
+    printf '%s\n' 'v1.1.5' > "$ROOT/version"
     date -Iseconds > "$ROOT/last-smart-update"
-    echo 2026122605 > "$ROOT/release-sequence"
+    echo 2026122606 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }
@@ -5551,13 +5583,8 @@ for lock in /tmp/xray-smart-update.lock /tmp/xray-smart-restore.lock /tmp/xray-s
 done
 set_exclusions() {
     smart_storage_ready || { echo 'Не удалось проверить место или свободно менее 1 МиБ.';return 1; }
-    tries=0
-    while ! smart_health_lock;do
-        [ "$tries" -lt 30 ] || { echo 'Проверка узлов занята более 30 секунд.';return 1; }
-        tries=$((tries+1));sleep 1
-    done
     tmp=''
-    trap 'rm -rf "$tmp";smart_health_unlock' EXIT
+    trap 'rm -rf "$tmp"' EXIT
     tmp=$(mktemp -d /tmp/xray-smart-exclusions.XXXXXX) || { echo 'Нет места в /tmp.';return 1; }
     if ! ucode "$SYSTEM/devices.uc" validate "$1" "$tmp/new" 2>"$tmp/error";then
         reason=$(grep -Eo 'Неверный список устройств|До 64 исключений|Неверное устройство|Проверь адрес VPN|Неверный срок|Нужен MAC, IPv4 или IPv4/CIDR|Неверный IP|Нет места|Имя содержит непечатаемые символы' "$tmp/error" | head -1)
@@ -5570,6 +5597,9 @@ set_exclusions() {
     if jq -e --slurpfile old "$tmp/old" 'def vpn:map(select(.id|startswith("vpn:"))|[.id,.until])|sort; vpn==($old[0]|vpn)' "$tmp/new" >/dev/null;then
         devices_only=1
     fi
+    smart_fw_lock || { echo 'Занята запись правил LAN. Прежние исключения сохранены.';return 1; }
+    trap 'smart_fw_unlock;rm -rf "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
     cp "$tmp/new" "$ROOT/exclusions.json.new" && mv -f "$ROOT/exclusions.json.new" "$ROOT/exclusions.json" || {
         rm -f "$ROOT/exclusions.json.new";echo 'Не удалось записать список исключений.';return 1
     }
@@ -5582,7 +5612,7 @@ set_exclusions() {
         echo 'Сохранено. Перехват сейчас выключен, правила применятся при его запуске.'
         return 0
     fi
-    if ! XRAY_EXCLUSIONS_ONLY=$devices_only XRAY_APPLY_EXCLUSIONS=1 sh "$FW" > "$tmp/fw" 2>&1;then
+    if ! XRAY_FW_OWNER=$$ XRAY_EXCLUSIONS_ONLY=$devices_only XRAY_APPLY_EXCLUSIONS=1 sh "$FW" > "$tmp/fw" 2>&1;then
         cp "$tmp/old" "$ROOT/exclusions.json.new" && mv -f "$ROOT/exclusions.json.new" "$ROOT/exclusions.json" || {
             echo 'Ошибка применения и возврата списка. Проверь свободное место.';return 1
         }

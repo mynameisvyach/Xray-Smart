@@ -14,9 +14,9 @@ smart_source() {
 smart_profile_active() { [ "$(smart_source)" != keys ]; }
 
 # Never remove a lock held by another live process or a legacy installer.
-smart_health_lock() {
-    xs_lock=/tmp/xray-smart-health.lock
-    if ! mkdir -m 700 "$xs_lock" 2>/dev/null; then
+smart_try_lock() {
+    xs_lock=$1
+    if ! (umask 077; mkdir "$xs_lock") 2>/dev/null; then
         [ ! -L "$xs_lock" ] && [ -d "$xs_lock" ] || return 1
         for marker in "$xs_lock"/owner.*; do
             [ -f "$marker" ] || return 1
@@ -26,13 +26,28 @@ smart_health_lock() {
             rm "$marker" 2>/dev/null && rmdir "$xs_lock" 2>/dev/null || return 1
             break
         done
-        mkdir -m 700 "$xs_lock" 2>/dev/null || return 1
+        (umask 077; mkdir "$xs_lock") 2>/dev/null || return 1
     fi
     touch "$xs_lock/owner.$$" || { rmdir "$xs_lock" 2>/dev/null || true; return 1; }
 }
+smart_health_lock() { smart_try_lock /tmp/xray-smart-health.lock; }
 smart_health_unlock() {
     rm /tmp/xray-smart-health.lock/owner.$$ 2>/dev/null &&
         rmdir /tmp/xray-smart-health.lock 2>/dev/null || true
+}
+
+# nft transactions must serialize with each other, not with DNS or HTTPS probes.
+smart_fw_lock() {
+    xs_attempt=0
+    while ! smart_try_lock /tmp/xray-smart-fw.lock;do
+        xs_attempt=$((xs_attempt+1))
+        [ "$xs_attempt" -lt 6 ] || return 1
+        sleep 1
+    done
+}
+smart_fw_unlock() {
+    rm /tmp/xray-smart-fw.lock/owner.$$ 2>/dev/null &&
+        rmdir /tmp/xray-smart-fw.lock 2>/dev/null || true
 }
 
 # Reserve capacity for forwarding. Go and shell probes share the same budget.
@@ -108,13 +123,15 @@ smart_running() {
     ubus call service list '{"name":"xray-smart"}' 2>/dev/null |
         jq -e '.["xray-smart"].instances.main.running == true' >/dev/null 2>&1
 }
-smart_detach() {
+smart_detach() (
+    smart_fw_lock || return 1
+    trap 'smart_fw_unlock' EXIT
     nft delete table ip xray_smart 2>/dev/null || true
     nft delete table ip6 xray_smart 2>/dev/null || true
     ip rule del pref 167 fwmark 0x67 lookup 167 2>/dev/null || true
     ip -6 rule del pref 167 fwmark 0x67 lookup 167 2>/dev/null || true
     rm -f /tmp/xray-smart-active-node /tmp/xray-smart-health-success /tmp/xray-smart-exclusions-active /tmp/xray-smart-health-next /tmp/xray-smart-health-pid /tmp/xray-smart-reserve-last /tmp/xray-smart-better-node /tmp/xray-smart-last-switch /tmp/xray-smart-healthy
-}
+)
 smart_wait() {
     for attempt in 1 2 3 4 5 6 7 8 9 10; do
         smart_running && return 0

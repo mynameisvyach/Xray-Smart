@@ -240,13 +240,8 @@ for lock in /tmp/xray-smart-update.lock /tmp/xray-smart-restore.lock /tmp/xray-s
 done
 set_exclusions() {
     smart_storage_ready || { echo 'Не удалось проверить место или свободно менее 1 МиБ.';return 1; }
-    tries=0
-    while ! smart_health_lock;do
-        [ "$tries" -lt 30 ] || { echo 'Проверка узлов занята более 30 секунд.';return 1; }
-        tries=$((tries+1));sleep 1
-    done
     tmp=''
-    trap 'rm -rf "$tmp";smart_health_unlock' EXIT
+    trap 'rm -rf "$tmp"' EXIT
     tmp=$(mktemp -d /tmp/xray-smart-exclusions.XXXXXX) || { echo 'Нет места в /tmp.';return 1; }
     if ! ucode "$SYSTEM/devices.uc" validate "$1" "$tmp/new" 2>"$tmp/error";then
         reason=$(grep -Eo 'Неверный список устройств|До 64 исключений|Неверное устройство|Проверь адрес VPN|Неверный срок|Нужен MAC, IPv4 или IPv4/CIDR|Неверный IP|Нет места|Имя содержит непечатаемые символы' "$tmp/error" | head -1)
@@ -259,6 +254,9 @@ set_exclusions() {
     if jq -e --slurpfile old "$tmp/old" 'def vpn:map(select(.id|startswith("vpn:"))|[.id,.until])|sort; vpn==($old[0]|vpn)' "$tmp/new" >/dev/null;then
         devices_only=1
     fi
+    smart_fw_lock || { echo 'Занята запись правил LAN. Прежние исключения сохранены.';return 1; }
+    trap 'smart_fw_unlock;rm -rf "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
     cp "$tmp/new" "$ROOT/exclusions.json.new" && mv -f "$ROOT/exclusions.json.new" "$ROOT/exclusions.json" || {
         rm -f "$ROOT/exclusions.json.new";echo 'Не удалось записать список исключений.';return 1
     }
@@ -271,7 +269,7 @@ set_exclusions() {
         echo 'Сохранено. Перехват сейчас выключен, правила применятся при его запуске.'
         return 0
     fi
-    if ! XRAY_EXCLUSIONS_ONLY=$devices_only XRAY_APPLY_EXCLUSIONS=1 sh "$FW" > "$tmp/fw" 2>&1;then
+    if ! XRAY_FW_OWNER=$$ XRAY_EXCLUSIONS_ONLY=$devices_only XRAY_APPLY_EXCLUSIONS=1 sh "$FW" > "$tmp/fw" 2>&1;then
         cp "$tmp/old" "$ROOT/exclusions.json.new" && mv -f "$ROOT/exclusions.json.new" "$ROOT/exclusions.json" || {
             echo 'Ошибка применения и возврата списка. Проверь свободное место.';return 1
         }
