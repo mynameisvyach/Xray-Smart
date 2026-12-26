@@ -1071,6 +1071,86 @@ cat /proc/sys/kernel/random/uuid > "$work/meta" || exit 1
 snapshot errors 'Ошибки Xray' || exit 1
 snapshot manager 'Управление' || exit 1
 mv "$work/final" "$work/logs" || exit 1
+# Read-only checks. Never change selection, restart Xray or download DAT.
+routing_details(){
+    jq -c '
+      .routing as $r |
+      {strategy:$r.domainStrategy,defaultExit:.outbounds[0].tag,
+       observer:(.observatory.subjectSelector//[]),interval:.observatory.probeInterval},
+      ($r.balancers[]?|{group:.tag,strategy:.strategy.type,selectors:.selector,fallback:.fallbackTag}),
+      (($r.rules//[])|to_entries[]|.key as $n|.value|
+        {order:($n+1),to:(.balancerTag//.outboundTag),
+         conditions:(del(.type,.ruleTag,.balancerTag,.outboundTag)|keys)}
+        + (if .inboundTag then {input:.inboundTag} else {} end)
+        + (if .network then {network} else {} end)
+        + (if .domain then {domains:(.domain|length)} else {} end)
+        + (if .ip then {ips:(.ip|length)} else {} end))
+    ' "$ROOT/config.json" || warn 'Не удалось прочитать порядок правил.'
+    [ "$running" = yes ] || return 0
+    jq -r '.routing.balancers[]?.tag' "$ROOT/config.json" > "$work/groups"
+    while read -r group;do
+        case "$group" in auto-proxy|profile-[0-9]|profile-[0-9][0-9]) ;; *) continue;;esac
+        if /usr/bin/xray api bi --server=127.0.0.1:10085 --timeout=2 "$group" > "$work/bi" 2>&1 && grep -q 'Selects:' "$work/bi";then
+            selected=$(awk '/Selects:/{show=1;next} show&&$2~/^(proxy-ru[0-9]+|profile-loop-[0-9]+|direct|block)$/{print $2}' "$work/bi" | tr '\n' ' ')
+            echo "API $group · выбор при проверке ${selected:-пусто}"
+        else echo "API $group · нет данных о выборе";fi
+    done < "$work/groups"
+}
+dat_details(){
+    mixed=''
+    [ "$source_mode" = keys ] || mixed=mixed
+    ucode "$SYSTEM/routes.uc" categories "$routes" "$work/categories" "$mixed" || return 1
+    smart_profile_categories "${1:-/dev/null}" > "$work/profile" || return 1
+    echo '[]' > "$work/empty"
+    for kind in geosite geoip;do
+        file=$ROOT/geo/$kind.dat
+        if [ -s "$file" ];then
+            ucode "$SYSTEM/geo-compact.uc" "$file" /dev/null "$work/empty" "$work/catalog" >/dev/null ||
+                { warn "Не удалось прочитать категории $kind.";continue; }
+        else echo '[]' > "$work/catalog";fi
+        jq -c --arg k "$kind" --slurpfile p "$work/profile" --slurpfile have "$work/catalog" '
+          def codes:map(ascii_upcase)|unique;
+          (.[$k]|codes) as $router | ($p[0][$k]|codes) as $profile |
+          {dat:$k,installed:($have[0]|length),missingLocal:($router-$have[0]),missingProfile:($profile-$have[0])}
+        ' "$work/categories" || return 1
+    done
+}
+exclusion_details(){
+    ucode "$SYSTEM/devices.uc" list > "$work/devices" || return 1
+    endpoints=/tmp/xray-smart-endpoints/addresses.json
+    [ -s "$endpoints" ] || endpoints=/dev/null
+    jq -r --slurpfile ep "$endpoints" '
+      .clients as $clients | .now as $now | .exclusions | to_entries[] |
+      (.key+1|tostring) as $n | .value | .id as $id |
+      if .until>0 and .until<=$now then [$n,"expired","-"]
+      elif ($id|startswith("vpn:")) then
+         ($id|split(":")) as $v | [$n,"VPN",([$ep[0][]?|select(.host==$v[2] and (.port|tostring)==$v[3] and .proto==$v[1])|.ip+"-"+.proto+"-"+(.port|tostring)]|unique|join(","))]
+      elif ($id|contains(":")) then [$n,"MAC",([$id,($clients[]?|select(.mac==$id)|.ip)]|join(","))]
+      else [$n,"IPv4",($id|rtrimstr("/32"))] end | @tsv
+    ' "$work/devices" > "$work/mapping" || return 1
+    awk 'FILENAME==ARGV[1]{kind[$1]=$2; count[$1]=split($3,ids,",");for(i=1;i<=count[$1];i++)key[$1,i]=ids[i];n=$1;next}
+      $2=="saddr"||($2=="daddr"&&$5=="dport"){
+        id=$3; if($2=="daddr")id=id "-" $4 "-" $6
+        for(i=1;i<NF;i++)if($i=="packets"){seen[id]++;hits[id]+=$(i+1)}
+      }
+      END{for(j=1;j<=n;j++){
+        matched=0;total=0
+        for(i=1;i<=count[j];i++){k=key[j,i];matched+=seen[k];total+=hits[k]}
+        print "Исключение №" j,kind[j],"правил",matched,"пакетов",total
+      }}' "$work/mapping" "$work/ip" "$work/ip6"
+}
+probe_https(){
+    probe_result=$(curl -q -4 -sS --proto '=https' --noproxy '' --socks5-hostname "127.0.0.1:$1" --connect-timeout 3 --max-time "$3" -o /dev/null -w '%{http_code} %{time_total}' "$2" 2>/dev/null)
+    probe_rc=$?
+    case "$probe_rc" in
+      0) probe_reason=HTTP;;6) probe_reason=DNS;;7) probe_reason=connect;;28) probe_reason=timeout;;
+      35) probe_reason=TLS;;60) probe_reason=certificate;;52) probe_reason=empty;;56) probe_reason=receive;;
+      97) probe_reason=SOCKS;;*) probe_reason=curl;;
+    esac
+    case "$2" in *cloudflare*) target=Cloudflare;; *) target=Google;;esac
+    echo "$target curl=$probe_rc ($probe_reason) HTTP/сек ${probe_result:-нет}"
+    [ "$probe_rc" = 0 ] && [ "${probe_result%% *}" = 204 ]
+}
 issues=0
 warn(){ issues=$((issues+1)); echo "• $*" >> "$work/problems"; }
 : > "$work/problems"
@@ -1086,6 +1166,12 @@ smart_running && running=yes
 nft list table ip xray_smart 2>/dev/null | grep -q tproxy && fw=yes
 active=$(cat /tmp/xray-smart-active-node 2>/dev/null || true)
 case "$active" in [1-9]|[1-5][0-9]|6[0-4]) ;; *) active=0;;esac
+source_mode=$(smart_source)
+[ "$source_mode" = keys ] || active='выбор профиля'
+empty_tags=$(grep -c 'balancing strategy returns empty tag' "$work/logs" || true)
+echo "Ошибок пустого выбора балансировщика в журнале · $empty_tags"
+[ "$empty_tags" = 0 ] || warn 'В журнале есть пустой выбор балансировщика. Сверь время, резервный выход и пробы узлов.'
+if [ -s "$ROOT/config.json" ];then routing_details;fi
 echo "Включено=$enabled процесс=$running TPROXY=$fw активный=$active"
 diag_workers=$(smart_probes)
 echo "Параллельных проверок сейчас: $diag_workers"
@@ -1126,13 +1212,17 @@ routes=$ROOT/routes.json
 if [ -f "$ROOT/pending-routes.json" ];then routes=$ROOT/pending-routes.json;warn 'Есть ожидающие DAT маршруты.';fi
 jq -c '{fallback:(.fallback|select(.=="proxy" or .=="direct" or .=="block")),counts:([.proxy,.direct,.block]|map([.geosite,.geoip,.domains,.ips]|map(length)))}' "$routes" 2>/dev/null
 echo 'counts: Proxy, Direct, Block. Внутри GeoSite, GeoIP, домены, IP.'
+profile_file=/dev/null
+[ ! -s "$ROOT/profile.json" ] || profile_file=$ROOT/profile.json
+dat_details "$profile_file" || warn 'Не удалось сравнить локальные категории DAT.'
 echo "Исключения $(jq length "$ROOT/exclusions.json" 2>/dev/null), адресов VPN $(jq length /tmp/xray-smart-endpoints/addresses.json 2>/dev/null)"
 for family in ip ip6;do
-    nft list chain "$family" xray_smart lan 2>/dev/null | awk -v family="$family" '
+    nft list chain "$family" xray_smart lan 2>/dev/null | tee "$work/$family" | awk -v family="$family" '
         /(ether|ip) saddr .*counter packets .*return/ {
             rules++; for(i=1;i<NF;i++) if($i=="packets") hits+=$(i+1)
         } END {print family, "правил исключений",rules+0,"пакетов после применения",hits+0}'
 done
+if [ "$fw" = yes ];then exclusion_details || echo 'Нет детализации исключений';fi
 if [ -s /tmp/xray-smart-sub-trace ]; then
     echo 'Последняя загрузка подписки'
     tail -18 /tmp/xray-smart-sub-trace
@@ -1145,44 +1235,46 @@ if [ -s /tmp/xray-smart-dat-memory ]; then echo "Последняя провер
 count=$(awk 'NF{n++} END{print n+0}' "$ROOT/links.txt")
 case "$count" in [1-9]|[1-5][0-9]|6[0-4]) ;; *) warn 'Нет допустимого списка узлов.';count=0;;esac
 [ ! -f "$ROOT/core-repair" ] || warn 'Ядро было возвращено после ошибки. Требуется проверка пакета через LuCI.'
-source_mode=$(smart_source)
-if [ "$source_mode" != keys ]; then
-case "$source_mode" in json) echo "Ручной JSON. Узлов $count. Сначала действуют локальные правила.";; subscription) echo "Подписка. Узлов $count. Выход выбирают правила профиля.";; *) warn 'Ошибка профиля.';; esac
+case "$source_mode" in
+ json) echo "Ручной JSON. Узлов $count.";;
+ subscription) echo "Подписка. Узлов $count. Выход выбирают правила профиля.";;
+ keys) echo "Ручные VLESS. Узлов $count.";;
+ *) warn 'Ошибка профиля.';;
+esac
 if [ "$running" = yes ];then
-    ok=no
-    for url in https://cp.cloudflare.com/generate_204 https://www.gstatic.com/generate_204;do
-        reply=$(curl -q -fsS --proto '=https' --noproxy '' --socks5-hostname 127.0.0.1:10808 --connect-timeout 3 --max-time 7 -o /dev/null -w '%{http_code} %{time_total}' "$url" 2>/dev/null) || continue
-        case "$reply" in "204 "*) echo "HTTPS через правила профиля: $reply с. Возможен прямой маршрут.";ok=yes;break;;esac
-    done
-    [ "$ok" = yes ] || warn 'Нет HTTPS 204 через локальный SOCKS профиля. Возможен запрет контрольных адресов правилами.'
-fi
-else
-echo "Узлов $count. Проверка HTTPS 204 через SOCKS. Пауза в секундах."
-if [ "$running" = yes ];then
-index=1
-while [ "$index" -le "$count" ]; do
-    (
-        port=$((10840+index))
-        result=''
-        for url in https://cp.cloudflare.com/generate_204 https://www.gstatic.com/generate_204; do
-            result=$(curl -q -4 -fsS --proto '=https' --noproxy '' --socks5-hostname "127.0.0.1:$port" --connect-timeout 3 --max-time 7 -o /dev/null -w '%{http_code} %{time_total}' "$url" 2>/dev/null) && case "$result" in "204 "*) break;; esac
-            result=''
+    if [ "$source_mode" != keys ];then
+        echo 'HTTPS через локальный SOCKS профиля, возможен прямой маршрут'
+        ok=no
+        for url in https://cp.cloudflare.com/generate_204 https://www.gstatic.com/generate_204;do
+            if probe_https 10808 "$url" 7;then ok=yes;break;fi
         done
-        printf '%s\n' "$result" > "$work/node-$index"
-    ) &
-    if [ $((index%diag_workers)) -eq 0 ];then wait;fi
-    index=$((index+1))
-done
-wait
-index=1; good=0
-while [ "$index" -le "$count" ]; do
-    result=$(cat "$work/node-$index")
-    if [ -n "$result" ]; then echo "Ключ $index (пауза $(smart_remaining "$index")): HTTPS $result с"; good=$((good+1)); else warn "Ключ $index: оба HTTPS-запроса не прошли (это не ICMP ping)."; fi
-    index=$((index+1))
-done
-[ "$good" -gt 0 ] || warn 'Нет узлов, прошедших проверку. Перехват принудительно не включался.'
-if [ "$good" -gt 0 ] && [ "$active" = 0 ];then warn 'Есть ответы HTTPS без активного ключа. Проверь паузы, API и применение nft.';fi
-fi
+        [ "$ok" = yes ] || warn 'Нет HTTPS 204 по правилам профиля. Сравни с отдельными узлами.'
+    fi
+    echo 'Разовые HTTPS-пробы через отдельные выходы. Выбор службы не меняется.'
+    index=1
+    while [ "$index" -le "$count" ];do
+        (
+            port=$((10840+index))
+            if probe_https "$port" https://cp.cloudflare.com/generate_204 5 ||
+               probe_https "$port" https://www.gstatic.com/generate_204 5;then
+                touch "$work/pass-$index"
+            fi
+        ) > "$work/node-$index" &
+        if [ $((index%diag_workers)) -eq 0 ];then wait;fi
+        index=$((index+1))
+    done
+    wait
+    index=1;good=0
+    while [ "$index" -le "$count" ];do
+        printf 'Узел №%s ' "$index"
+        if [ "$source_mode" = keys ];then printf '(пауза %s с) ' "$(smart_remaining "$index")";fi
+        cat "$work/node-$index"
+        if [ -f "$work/pass-$index" ];then good=$((good+1));fi
+        index=$((index+1))
+    done
+    echo "HTTPS 204 · $good из $count"
+    [ "$good" -gt 0 ] || warn 'Ни один узел не вернул HTTPS 204.'
+    if [ "$good" -gt 0 ] && [ "$active" = 0 ];then warn 'Есть ответы HTTPS без активного ключа. Проверь паузы, API и применение nft.';fi
 fi
 if [ -s "$ROOT/config.json" ];then
     echo 'Конфигурация Xray (сводка без адресов и ключей)'
@@ -4018,7 +4110,7 @@ XRAY_WEB
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='v1.1.2';
+var UI_VERSION='v1.1.3';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), deleteLink=call('deleteLink',['index','expected']);
@@ -5178,9 +5270,9 @@ XRAY_LUCI_ACL
     rm -f /tmp/luci-indexcache*
     rm -rf /tmp/luci-modulecache
     if [ "$rpc_changed" = yes ];then /etc/init.d/rpcd restart >/dev/null 2>&1 || true;fi
-    printf '%s\n' 'v1.1.2' > "$ROOT/version"
+    printf '%s\n' 'v1.1.3' > "$ROOT/version"
     date -Iseconds > "$ROOT/last-smart-update"
-    echo 2026122603 > "$ROOT/release-sequence"
+    echo 2026122604 > "$ROOT/release-sequence"
     if [ -s "$ROOT/github-offer.json" ] && ! jq -e --argjson current "$(cat "$ROOT/release-sequence")" '.sequence>$current' "$ROOT/github-offer.json" >/dev/null;then rm -f "$ROOT/github-offer.json";fi
     rm -f /tmp/xray-smart-github.json
 }

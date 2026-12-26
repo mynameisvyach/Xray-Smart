@@ -46,6 +46,31 @@ nft(){ test -f chain; }
         self.assertIn("применены", self.shell(run))
         self.assertEqual("[]", (self.root / "exclusions.json").read_text())
 
+    def test_diagnostic_details(self):
+        script = (SRC / "service/diagnostics.sh").read_text()
+        functions = script[script.index("routing_details(){"):script.index("issues=0")]
+        (self.root / "config.json").write_text(json.dumps({
+            "outbounds": [{"tag": "proxy-ru01"}],
+            "routing": {"rules": [{"domain": ["domain:example.invalid"], "balancerTag": "profile-0"}],
+                        "balancers": [{"tag": "profile-0", "selector": ["proxy-ru01"],
+                                       "strategy": {"type": "leastPing"}}]}}))
+        result = self.shell(functions + """
+ROOT=.
+work=.
+running=no
+routing_details
+mixed=''
+source_mode=subscription
+routes=routes.json
+ucode(){ echo '{"geosite":["test"],"geoip":[]}' > "$4"; }
+dat_details /dev/null
+curl(){ echo '000 0.1';return 97; }
+probe_https 10808 test 5 || :
+""")
+        for value in ['"order":1', 'leastPing', '"missingLocal":["TEST"]', 'curl=97 (SOCKS)']:
+            self.assertIn(value, result)
+        self.assertNotIn("example.invalid", result)
+
     def test_full_log_export(self):
         diag = (SRC / "service/diagnostics.sh").read_text()
         functions = "report=" + diag.split("\nreport=", 1)[1].split('if [ "${1:-}" = acknowledge', 1)[0]

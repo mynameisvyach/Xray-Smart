@@ -3,7 +3,7 @@
 'require rpc';
 'require poll';
 'require ui';
-var UI_VERSION='v1.1.2';
+var UI_VERSION='v1.1.3';
 var call = function(method, params) { return rpc.declare({object:'xray-smart',method:method,params:params||[]}); };
 var statusCall=call('status',['detail']), routesCall=call('categories'), linksCall=call('links');
 var selectLink=call('selectLink',['index']), controlCall=call('control',['action']), setLink=call('setLink',['index','link']), deleteLink=call('deleteLink',['index','expected']);
